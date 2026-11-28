@@ -91,9 +91,17 @@ _NOT_DONE_SQL = """
           AND g.upload_status='UPLOADED' AND g.outcome <> 'FAILED'
           AND (g.original_filename = f.original_filename OR (f.sha256 IS NOT NULL AND g.sha256 = f.sha256)))
     UNION ALL
-    -- BULK: an upload left open, never submitted, with files still waiting.
+    -- BULK: an upload left open, never submitted. It says what is true of its files: none of
+    -- them reached storage (they are to be uploaded again), or some are in storage and wait
+    -- for Submit (28 Nov 2026: "16 file(s) waiting" was shown for files that never arrived).
     SELECT 'BULK', u.bulk_id::text, COALESCE(NULLIF(u.folder, ''), 'Bulk upload'),
-           count(f.file_id)::text || ' file(s) waiting: the bulk upload was never submitted.',
+           CASE WHEN count(*) FILTER (WHERE f.upload_status = 'UPLOADED') = 0
+                THEN 'None of the ' || count(f.file_id)::text
+                     || ' file(s) reached Verigence. Open Bulk upload and upload them again.'
+                ELSE count(*) FILTER (WHERE f.upload_status = 'UPLOADED')::text || ' of '
+                     || count(f.file_id)::text
+                     || ' file(s) are uploaded but not submitted. Open Bulk upload and submit.'
+           END,
            NULL::uuid, NULL, u.created_at_utc
     FROM auditcore.p2_bulk_uploads u
     JOIN auditcore.p2_bulk_files f ON f.tenant_id=u.tenant_id AND f.bulk_id=u.bulk_id AND f.outcome='PENDING'
