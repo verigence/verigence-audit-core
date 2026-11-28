@@ -539,3 +539,153 @@ def test_unnumbered_matches_the_names_numbered_gives():
     for name in ("Abit Khan.pdf", "Anjana Mishra Booking .pdf", "Usman Khan,Doc.pdf", "scan", "a.b.pdf"):
         assert bulk_upload.unnumbered(bulk_upload.numbered(name, 2)) == name
         assert bulk_upload.unnumbered(name) == name
+
+
+# --------------------------------------------------------------------------- an open drop
+# Product owner, 28 Nov 2026 (bodhisundar2003, Aditya Motors - Cuttack): 16 files picked on a
+# weak connection, none reached storage, the page reopened, and the drop stayed "Not submitted"
+# with 16 files "Waiting" and no way on. The drop on the server is what the screen works from.
+
+def test_the_list_says_what_an_open_drop_holds_and_that_todays_upload_goes_on_with_it(s):
+    created = s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()
+    added = s.client.post(f"{s.base}/{created['bulkId']}/files", json={"files": [
+        {"filename": "Anath Palei Booking .pdf", "contentType": "application/pdf", "sizeBytes": 10},
+        {"filename": "Anshuman Dash Booking .pdf", "contentType": "application/pdf", "sizeBytes": 12}]}).json()["files"]
+    # Only the first file reached storage.
+    s.bucket.objects[added[0]["objectKey"]] = b"0123456789"
+    assert s.client.post(f"{s.base}/{created['bulkId']}/files/{added[0]['fileId']}/complete").status_code == 200
+    [item] = s.client.get(s.base).json()["items"]
+    assert (item["status"], item["source"], item["continues"], item["uploadedCount"]) == ("OPEN", "WEB", True, 1)
+    assert {f["filename"]: f["uploaded"] for f in item["files"]} == {
+        "Anath Palei Booking .pdf": True, "Anshuman Dash Booking .pdf": False}
+    # The page reopened: the same drop is the one a new upload goes on with, and the file
+    # still missing is given its own record and a new link, not a "(2)" copy.
+    again = s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()
+    assert again["bulkId"] == created["bulkId"] and again["uploadedCount"] == 1
+    [retry] = s.client.post(f"{s.base}/{created['bulkId']}/files", json={"files": [
+        {"filename": "Anshuman Dash Booking .pdf", "contentType": "application/pdf", "sizeBytes": 12}]}).json()["files"]
+    assert retry["fileId"] == added[1]["fileId"] and not retry["alreadyUploaded"] and retry["uploadUrl"]
+
+
+def test_an_open_drop_of_an_earlier_day_is_not_the_one_todays_upload_goes_on_with(s):
+    created = s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text("UPDATE auditcore.p2_bulk_uploads SET folder = folder || '-earlier' WHERE tenant_id=:t "
+                       "AND bulk_id=:b"), {"t": s.journey.tenant_id, "b": created["bulkId"]})
+    s.client.post(f"{s.base}/{created['bulkId']}/files", json={"files": [
+        {"filename": "left.pdf", "contentType": "application/pdf", "sizeBytes": 10}]})
+    [item] = s.client.get(s.base).json()["items"]
+    assert item["status"] == "OPEN" and not item["continues"] and item["uploadedCount"] == 0
+    assert s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()["bulkId"] != created["bulkId"]
+
+
+def test_an_open_drop_is_discarded_and_its_files_are_uploaded_again_under_their_own_names(s):
+    created = s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()
+    [first] = s.client.post(f"{s.base}/{created['bulkId']}/files", json={"files": [
+        {"filename": "Asha Das.pdf", "contentType": "application/pdf", "sizeBytes": 10}]}).json()["files"]
+    discarded = s.client.post(f"{s.base}/{created['bulkId']}/discard")
+    assert discarded.status_code == 200 and discarded.json()["status"] == "DISCARDED"
+    assert s.client.post(f"{s.base}/{created['bulkId']}/discard").status_code == 200  # asked twice
+    # Not listed, nothing more is taken into it, nothing of it is submitted.
+    assert s.client.get(s.base).json()["items"] == []
+    assert s.client.post(f"{s.base}/{created['bulkId']}/submit").status_code == 409
+    assert s.client.post(f"{s.base}/{created['bulkId']}/files", json={"files": [
+        {"filename": "more.pdf", "contentType": "application/pdf", "sizeBytes": 10}]}).status_code == 409
+    # The same file again, the same day: a new drop, and its own name (no " (2)").
+    fresh = s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()
+    assert fresh["bulkId"] != created["bulkId"]
+    [second] = s.client.post(f"{s.base}/{fresh['bulkId']}/files", json={"files": [
+        {"filename": "Asha Das.pdf", "contentType": "application/pdf", "sizeBytes": 10}]}).json()["files"]
+    assert second["objectKey"] == first["objectKey"] == f"{fresh['folder']}/Asha Das.pdf"
+
+
+def test_a_submitted_drop_is_not_discarded(s):
+    bulk_id = _drop(s, {"Asha Das.pdf": b"%PDF one"})
+    assert s.client.post(f"{s.base}/{bulk_id}/discard").status_code == 409
+    [item] = s.client.get(s.base).json()["items"]
+    assert item["status"] == "SUBMITTED" and not item["continues"]
+
+
+# --------------------------------------------------------------------------- a settle ends
+# 28 Nov 2026: two drops (Shivarao4u, premsworuppani) stayed "Processing" for more than a day.
+# The journey each file was read on had its delivery completed before the drop was settled; its
+# pages were carried to the customer's booking, the deletion of the read journey was refused
+# ("a closed journey cannot be deleted") before any record of it was written, the file stayed
+# READING and the settle was asked again every few seconds: 5,692 jobs in 24 hours.
+
+def _close(s, journey_id) -> None:
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text(
+            "INSERT INTO auditcore.journey_stage_states (tenant_id, journey_id, stage_code, business_status, "
+            "business_completed_at_utc) VALUES (:t, :j, 'DELIVERY', 'DELIVERY_COMPLETED', now()) "
+            "ON CONFLICT (tenant_id, journey_id, stage_code) DO UPDATE SET business_status='DELIVERY_COMPLETED', "
+            "first_started_at_utc=NULL, business_completed_at_utc=now()"), {"t": s.journey.tenant_id, "j": journey_id})
+
+
+def _carried_to(s, journey_id) -> int:
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        return c.execute(text("SELECT count(*) FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND journey_id=:j "
+                              "AND client_upload_id LIKE 'dup-merge-%'"),
+                         {"t": s.journey.tenant_id, "j": journey_id}).scalar_one()
+
+
+def test_a_read_journey_already_closed_is_kept_not_joined_and_the_drop_is_done(s):
+    bulk_id, file = _joinable_drop(s)
+    _close(s, file["journey_id"])
+    result = _settle(s, bulk_id)
+    assert result["settled"] == {"KEPT_FOR_REVIEW": 1} and result["done"]
+    [file] = _files(s, bulk_id)
+    assert file["outcome"] == "KEPT_FOR_REVIEW" and file["placed_journey_id"] == file["journey_id"]
+    assert "already closed" in file["detail"]
+    # Asked before anything was carried: its pages are on one booking, and it is still there.
+    assert _exists(s, file["journey_id"]) and _carried_to(s, s.journey.journey_id) == 0
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        assert c.execute(text("SELECT status FROM auditcore.p2_bulk_uploads WHERE tenant_id=:t AND bulk_id=:b"),
+                         {"t": s.journey.tenant_id, "b": bulk_id}).scalar_one() == "DONE"
+        waiting = c.execute(text("SELECT count(*) FROM auditcore.p2_worker_jobs WHERE job_kind='BULK_SETTLE' "
+                                 "AND tag=:tag AND status='PENDING'"),
+                            {"tag": f"{s.journey.tenant_id}:{bulk_id}"}).scalar_one()
+    assert waiting == 0  # not asked again
+
+
+def test_a_deletion_refused_after_the_pages_were_carried_is_recorded_not_tried_for_ever(s, monkeypatch):
+    from audit_core import uc03_p2_journey_delete
+    from audit_core.errors import ConflictError
+
+    bulk_id, file = _joinable_drop(s)
+
+    def refused(*_args, **_kwargs):
+        raise ConflictError(error_code="VAC-CONFLICT-004", title="Journey is closed",
+                            detail="A closed journey cannot be deleted.")
+
+    monkeypatch.setattr(uc03_p2_journey_delete, "system_delete_journey", refused)
+    result = _settle(s, bulk_id)
+    assert result["settled"] == {"KEPT_FOR_REVIEW": 1} and result["done"]
+    [file] = _files(s, bulk_id)
+    assert "its pages were added there" in file["detail"] and _exists(s, file["journey_id"])
+    assert _carried_to(s, s.journey.journey_id) == 1
+
+
+def test_a_drop_not_settled_a_day_after_it_was_submitted_is_recorded_as_it_stands(s, monkeypatch):
+    from audit_core import uc03_p2_journey_delete
+
+    bulk_id, file = _joinable_drop(s)
+
+    def failing(*_args, **_kwargs):
+        raise uc03_p2_journey_delete.DependencyUnavailableError(detail="Document Intelligence did not answer")
+
+    monkeypatch.setattr(uc03_p2_journey_delete, "system_delete_journey", failing)
+    first = _settle(s, bulk_id)
+    assert first["settled"] == {} and not first["done"]  # tried again while the drop is recent
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text("UPDATE auditcore.p2_bulk_uploads SET submitted_at_utc = now() - interval '25 hours' "
+                       "WHERE tenant_id=:t AND bulk_id=:b"), {"t": s.journey.tenant_id, "b": bulk_id})
+    late = _settle(s, bulk_id)
+    assert late["settled"] == {"KEPT_FOR_REVIEW": 1} and late["done"]
+    [file] = _files(s, bulk_id)
+    assert "could not be removed" in file["detail"]

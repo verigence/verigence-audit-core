@@ -110,7 +110,19 @@ def get_delete_storage() -> P2DocumentStorage:
         ) from exc
 
 
-_SNAPSHOT_SQL = """
+# A journey is closed once its delivery is completed, or its booking was cancelled, found a
+# duplicate or closed with no delivery. One expression for the deletion guard and for whoever
+# must know beforehand that a journey may not be deleted (removal_refusal).
+_IS_CLOSED_SQL = """EXISTS (
+             SELECT 1 FROM auditcore.journey_stage_states st
+             WHERE st.tenant_id=j.tenant_id AND st.journey_id=j.journey_id
+               AND ((st.stage_code='DELIVERY' AND st.business_completed_at_utc IS NOT NULL)
+                    OR (st.stage_code='BOOKING'
+                        AND (st.business_status IN ('BOOKING_CANCELLED','DUPLICATE_BOOKING')
+                             OR st.closure_disposition='NO_DELIVERY')))
+           )"""
+
+_SNAPSHOT_SQL = f"""
     SELECT j.customer_id, j.journey_reference, auditcore.shown_name(c.legal_name, c.display_name) AS customer_name,
            j.dealer_id, d.dealer_name, j.outlet_id, o.outlet_name, o.outlet_code,
            j.created_by_actor_id AS pc_actor_id, j.created_by_display_name AS pc_name,
@@ -119,14 +131,7 @@ _SNAPSHOT_SQL = """
              NULLIF(jp.variant_name_snapshot, ''),
              NULLIF(jp.colour_name_snapshot, '')), '') AS vehicle,
            pr.current_stage, j.created_at_utc,
-           EXISTS (
-             SELECT 1 FROM auditcore.journey_stage_states st
-             WHERE st.tenant_id=j.tenant_id AND st.journey_id=j.journey_id
-               AND ((st.stage_code='DELIVERY' AND st.business_completed_at_utc IS NOT NULL)
-                    OR (st.stage_code='BOOKING'
-                        AND (st.business_status IN ('BOOKING_CANCELLED','DUPLICATE_BOOKING')
-                             OR st.closure_disposition='NO_DELIVERY')))
-           ) AS is_closed
+           {_IS_CLOSED_SQL} AS is_closed
     FROM auditcore.journeys j
     JOIN auditcore.customers c ON c.tenant_id=j.tenant_id AND c.customer_id=j.customer_id
     JOIN auditcore.dealers d ON d.tenant_id=j.tenant_id AND d.dealer_id=j.dealer_id
@@ -183,6 +188,28 @@ _DETAIL_COLUMNS = (
     "deletion_kind", "customer_pan", "customer_aadhaar_masked", "customer_mobile",
     "booking_reference", "model_name", "kept_journey_id", "kept_journey_reference",
 )
+
+
+def removal_refusal(connection: Connection, *, tenant_id: str, journey_id: UUID) -> str | None:
+    """Why this journey may not be deleted -- the guards of ``_check_and_record`` (its documents
+    are marked reviewed, or it is closed), asked before anything is done for a deletion that
+    would then be refused. None when it may be deleted.
+
+    28 Nov 2026: a bulk file's read journey had its delivery completed before the bulk upload
+    was settled. Its pages were carried to the customer's booking, the deletion of the read
+    journey was refused ("a closed journey cannot be deleted") before any record of it was
+    written, and the settle was asked again every few seconds for more than a day."""
+    reviewed = connection.execute(
+        text("SELECT 1 FROM auditcore.p2_stage_document_reviews WHERE tenant_id=:t AND journey_id=:j LIMIT 1"),
+        {"t": tenant_id, "j": journey_id},
+    ).first()
+    if reviewed is not None:
+        return "its documents are marked reviewed"
+    closed = connection.execute(
+        text(f"SELECT {_IS_CLOSED_SQL} FROM auditcore.journeys j WHERE j.tenant_id=:t AND j.journey_id=:j"),
+        {"t": tenant_id, "j": journey_id},
+    ).scalar_one_or_none()
+    return "it is already closed" if closed else None
 
 
 def _check_and_record(
