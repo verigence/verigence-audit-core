@@ -1630,10 +1630,16 @@ def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> DumpP
                 two_things.append((dict(row), jid))
             if trusted_for_fields(kind, dict(row), journey):
                 trusted_rows.append((dict(row), jid))
+    # Why each row left "Not in Verigence" is (2026-11-28, uc03_p2_dms_missing_reasons).
+    from audit_core.uc03_p2_dms_missing_reasons import missing_reasons
+
+    reasons = missing_reasons(connection, tenant_id=tenant_id, kind=kind, dealer_id=dealer_id, index=index,
+                              rows=[dict(r) for r in rows], updates=updates, build_index=build_index)
     for u in updates:
         u.setdefault("jm", None)
         u.setdefault("md", None)
         u.setdefault("ds", None)
+        u["mr"], u["mdt"], u["rj"] = reasons.get(u["n"], (None, None, None))
     by_row = {u["n"]: u for u in updates}
     date_fixes = _sure_match_sync(connection, tenant_id, kind, sure, by_row, dict(dump))
     # The other fields the DMS corrects, on a match the product owner trusts (2026-11-23).
@@ -1670,7 +1676,8 @@ def match_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> dict
                 UPDATE auditcore.p2_dms_dump_rows SET journey_id = CAST(:j AS uuid), match_basis = :b, outcome = :o,
                        outlet_id = CAST(:ol AS uuid), deal_type = :dt, deal_type_basis = :dtb,
                        journey_customer = :jc, name_agrees = :na,
-                       journey_model = :jm, model_differs = :md, date_sync = CAST(:ds AS jsonb)
+                       journey_model = :jm, model_differs = :md, date_sync = CAST(:ds AS jsonb),
+                       missing_reason = :mr, missing_detail = :mdt, related_journey_id = CAST(:rj AS uuid)
                 WHERE tenant_id = :t AND dump_id = :id AND row_no = :n
             """),
             updates,
@@ -1911,7 +1918,15 @@ def _row_json(r: Any) -> dict[str, Any]:
         "dealType": r.get("deal_type"), "dealTypeBasis": r.get("deal_type_basis"),
         "journeyModel": r.get("journey_model"), "modelDiffers": r.get("model_differs"),
         "dateSync": r.get("date_sync"),
+        "missingReason": r.get("missing_reason"), "missingDetail": r.get("missing_detail"),
+        "missingReasonLabel": _missing_label(r.get("missing_reason")),
     }
+
+
+def _missing_label(code: Any) -> str | None:
+    from audit_core.uc03_p2_dms_missing_reasons import REASON_LABELS
+
+    return REASON_LABELS.get(code, code) if code else None
 
 
 @router.get("/dms-dumps/{dump_id}")
@@ -1991,6 +2006,7 @@ _COLUMNS = (
     ("Chassis", "chassis"), ("Invoice no.", "invoiceNumber"), ("Regn. no.", "registrationNumber"),
     ("Model", "model"), ("Variant", "variant"), ("DMS stage", "stage"), ("Consultant", "consultant"),
     ("Journey", "journeyReference"), ("Matched on", "matchBasis"),
+    ("Why not in Verigence", "missingReasonLabel"), ("Which Journey", "missingDetail"),
 )
 NOT_IN_DMS = "NOT_IN_DMS"
 OUTCOME_LABELS = {

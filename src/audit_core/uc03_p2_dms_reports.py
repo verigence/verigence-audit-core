@@ -91,6 +91,16 @@ def _day_dumps(connection: Connection, tenant_id: str, dealer_ids: list[str], da
     ).mappings()]
 
 
+def missing_words(reason: Any, detail: Any) -> str:
+    """What a "Not in Verigence" row says (2026-11-28): why, where a Journey points somewhere."""
+    from audit_core.uc03_p2_dms_missing_reasons import NOT_UPLOADED, REASON_LABELS
+
+    if not reason or reason == NOT_UPLOADED:
+        return "Not in Verigence"
+    label = REASON_LABELS.get(reason, reason)
+    return f"{label}: {detail}" if detail else label
+
+
 def _rows(connection: Connection, tenant_id: str, dealers: list[dict[str, Any]], dumps: list[dict[str, Any]]
           ) -> list[dict[str, Any]]:
     """The dump rows Verigence does not hold, with the PC's mark."""
@@ -115,7 +125,8 @@ def _rows(connection: Connection, tenant_id: str, dealers: list[dict[str, Any]],
                 "bookingNumber": r["booking_number"], "chassis": r["chassis"], "model": r["model"],
                 "consultant": r["consultant"],
                 "inVerigence": ("Booking on file, delivery not uploaded" if r["outcome"] == "NOT_IN_TOOL"
-                                else "Not in Verigence"),
+                                else missing_words(r.get("missing_reason"), r.get("missing_detail"))),
+                "whyNotInVerigence": r.get("missing_reason"),
                 "journeyReference": r["journey_reference"],
                 "dealType": _SCOPE.get(r.get("deal_type") or "", "Pending" if kind == DELIVERY else None),
                 "intimated": state == INTIMATED,
@@ -197,6 +208,12 @@ def compute_report(connection: Connection, *, tenant_id: str, dealers: list[dict
     today = _today(connection, tenant_id)
     report = build_outlet_report(connection, tenant_id=tenant_id, dealers=dealers, day=day, today=today)
     report["rows"] = _rows(connection, tenant_id, dealers, dumps)
+    # Why the rows are not in Verigence, counted (2026-11-28): "not uploaded" apart from the rest.
+    from collections import Counter
+
+    report["figures"]["notInVerigenceWhy"] = dict(Counter(
+        r["whyNotInVerigence"] or "NOT_UPLOADED" for r in report["rows"]
+        if r["inVerigence"] != "Booking on file, delivery not uploaded"))
     report["deliveryScope"] = _delivery_scope_rows(connection, tenant_id, dealers, dumps)
     report["nameDiffers"] = _name_differs(connection, tenant_id, dealers, dumps)
     report["figures"]["nameDiffers"] = len(report["nameDiffers"])
