@@ -51,6 +51,25 @@ jobs:
           test -n "$url"
           echo "::add-mask::$url"
           echo "DB=$url" >> "$GITHUB_ENV"
+      - name: DMS corrections made so far, read-only
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from sqlalchemy import create_engine
+          from audit_core.db import set_tenant_context
+          T = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"
+          e = create_engine(os.environ["DB"].replace("postgresql://", "postgresql+psycopg://", 1))
+          with e.connect() as c:
+              c.exec_driver_sql("SET TRANSACTION READ ONLY")
+              set_tenant_context(c, T)
+              for r in c.exec_driver_sql("""SELECT field_key, count(*) n, count(DISTINCT journey_id) j,
+                       min((changed_at_utc AT TIME ZONE 'Asia/Kolkata')::date) first, max((changed_at_utc AT TIME ZONE 'Asia/Kolkata')::date) last
+                     FROM auditcore.journey_field_change_log WHERE tenant_id=%(t)s AND change_reason='DMS_SYNC'
+                     GROUP BY 1 ORDER BY 2 DESC""", {"t": T}).mappings():
+                  print("CORRECTED", r["field_key"], "|", r["n"], "changes |", r["j"], "journeys |", r["first"], "to", r["last"])
+              c.rollback()
+          PY
       - name: The no-journey and taken rows in detail, read-only
         shell: bash
         run: |
