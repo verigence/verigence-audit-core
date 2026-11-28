@@ -12,7 +12,12 @@ from uuid import uuid4
 import pytest
 from conftest import delete_tenant_data
 from fastapi import HTTPException
-from p2_support import AllowAllAuthorization, add_ready_document, create_p2_journey, database_engine
+from p2_support import (
+    AllowAllAuthorization,
+    add_ready_document,
+    create_p2_journey,
+    database_engine,
+)
 from sqlalchemy import text
 
 from audit_core.db import set_tenant_context

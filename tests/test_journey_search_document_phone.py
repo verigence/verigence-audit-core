@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import delete_tenant_data
-from p2_support import AllowAllAuthorization, add_ready_document, create_p2_journey, database_engine
+from p2_support import (
+    AllowAllAuthorization,
+    add_ready_document,
+    create_p2_journey,
+    database_engine,
+)
 
 from audit_core.uc03_journey_search import search_journeys
 
