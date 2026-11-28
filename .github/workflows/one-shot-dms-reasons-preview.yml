@@ -1,0 +1,81 @@
+name: One-shot DMS missing reasons preview (read-only)
+
+# Read-only: why some DMS booking rows show as not in Verigence. Looked up by short hashes of their
+# OTF and mobile; output is row numbers, dates, outlets, document types and match results only
+# (public repository). Never writes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/dms-reasons-preview]
+    paths:
+      - '.github/workflows/one-shot-dms-reasons-preview.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install -e . 'psycopg[binary]>=3.2,<4'
+          npm install --global @railway/cli@5.70.0
+      - name: Reach the live database
+        shell: bash
+        run: |
+          set -euo pipefail
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          url="$(python - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  print(value)
+                  break
+          PY
+          )"
+          test -n "$url"
+          echo "::add-mask::$url"
+          echo "DB=$url" >> "$GITHUB_ENV"
+      - name: Reasons with the new code, read-only
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from collections import Counter
+          from sqlalchemy import create_engine
+          from audit_core.db import set_tenant_context
+          from audit_core.uc03_p2_dms_dumps import plan_dump
+          T = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"
+          e = create_engine(os.environ["DB"].replace("postgresql://", "postgresql+psycopg://", 1))
+          with e.connect() as c:
+              c.exec_driver_sql("SET TRANSACTION READ ONLY")
+              set_tenant_context(c, T)
+              dumps = c.exec_driver_sql("""SELECT DISTINCT ON (u.dealer_id, u.dump_kind) u.dump_id, u.dump_kind, u.business_date, d.dealer_name
+                     FROM auditcore.p2_dms_dumps u JOIN auditcore.dealers d ON d.tenant_id=u.tenant_id AND d.dealer_id=u.dealer_id
+                     WHERE u.tenant_id=%(t)s AND u.status='ACTIVE' ORDER BY u.dealer_id, u.dump_kind, u.business_date DESC""", {"t": T}).mappings().all()
+              total = Counter()
+              for d in dumps:
+                  plan = plan_dump(c, tenant_id=T, dump_id=d["dump_id"])
+                  why = Counter(u["mr"] for u in plan.updates if u["o"] == "MISSING")
+                  print("DUMP", d["dealer_name"], d["dump_kind"], d["business_date"], "missing", sum(why.values()), dict(why))
+                  for k, n in why.items():
+                      total[(d["dump_kind"], k)] += n
+              for k, n in sorted(total.items()):
+                  print("TOTAL", k[0], k[1], n)
+              c.rollback()
+          PY
