@@ -22,7 +22,7 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       APP_ENV: ci
-      PASSES: '6'
+      PASSES: '7'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

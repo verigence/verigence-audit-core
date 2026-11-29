@@ -853,6 +853,78 @@ def sixth_pass() -> None:
             print("   set:", j(item))
 
 
+# ── seventh pass: a DMS code -> SKU dictionary learned from the bookings whose SKU the papers
+# confirm by price (booking words + price, or invoice words + price). How many DMS codes map to
+# one SKU, and what the dictionary would give the bookings with no price-confirmed SKU ──
+def seventh_pass() -> None:
+    def code(model, variant) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9+.]", " ", f"{model or ''} | {variant or ''}".upper().replace("|", " / "))).strip()
+
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = {str(r["journey_id"]): r for r in c.execute(PASS1, {"t": LIVE}).mappings().all()}
+        dms = c.execute(text("""
+            SELECT DISTINCT ON (r.journey_id, r.dump_kind)
+                   r.journey_id, r.dump_kind, r.model, r.variant, r.match_basis, r.name_agrees
+              FROM auditcore.p2_dms_dump_rows r
+              JOIN auditcore.p2_dms_dumps d ON d.tenant_id = r.tenant_id AND d.dump_id = r.dump_id
+             WHERE r.tenant_id = :t AND d.status = 'ACTIVE' AND r.journey_id IS NOT NULL
+               AND r.outcome IN ('MATCHED', 'NOT_IN_TOOL')
+             ORDER BY r.journey_id, r.dump_kind, d.business_date DESC, d.uploaded_at_utc DESC, r.row_no
+        """), {"t": LIVE}).mappings().all()
+        print(f"\n########## Seventh pass, Mahindra Orissa: DMS code -> SKU dictionary from {len(dms)} DMS rows")
+        confirmed = ("AUTO_MATCHED", "AUTO_INVOICE_MATCHED")
+        sure = ("BOOKING_NUMBER", "ENQUIRY_NUMBER", "CHASSIS")
+        for scope in ("DELIVERY", "BOOKING", "BOTH"):
+            learned: dict[str, Counter] = {}
+            for d in dms:
+                r = rows.get(str(d["journey_id"]))
+                if r is None or (scope != "BOTH" and d["dump_kind"] != scope):
+                    continue
+                if not str(d["variant"] or "").strip():
+                    continue
+                if r["product_sku_id"] and r["match_basis"] in confirmed and d["match_basis"] in sure and d["name_agrees"]:
+                    learned.setdefault(code(d["model"], d["variant"]), Counter())[f"{r['sku_model']} / {r['sku_variant']}"] += 1
+            clean = {k: v.most_common(1)[0][0] for k, v in learned.items()
+                     if sum(v.values()) >= 2 and v.most_common(1)[0][1] / sum(v.values()) >= 0.9}
+            once = {k: v.most_common(1)[0][0] for k, v in learned.items() if sum(v.values()) == 1}
+            mixed = {k: v for k, v in learned.items() if sum(v.values()) >= 2 and k not in clean}
+            pairs = sum(sum(v.values()) for v in learned.values())
+            print(f"\n== learned from {scope} rows: {pairs} confirmed pairs, {len(learned)} DMS codes: "
+                  f"{len(clean)} map to one SKU (seen 2+ times, 90%+ the same), {len(once)} seen once, {len(mixed)} mixed; "
+                  f"pairs under a clean code: {sum(sum(learned[k].values()) for k in clean)}")
+            for k, v in sorted(mixed.items(), key=lambda kv: -sum(kv[1].values()))[:14]:
+                print("   mixed:", k, "->", j(dict(v.most_common(4))))
+            # what the dictionary gives the bookings whose SKU no paper confirms by price
+            out: Counter = Counter()
+            changes = []
+            for d in dms:
+                r = rows.get(str(d["journey_id"]))
+                if r is None or (scope != "BOTH" and d["dump_kind"] != scope):
+                    continue
+                if r["product_sku_id"] and r["match_basis"] in (*confirmed, "PC_CONFIRMED", "TL_APPROVED"):
+                    continue
+                state = "NO SKU" if not r["product_sku_id"] else str(r["match_basis"])
+                k = code(d["model"], d["variant"])
+                if not str(d["variant"] or "").strip():
+                    out[f"{state}: DMS row gives no variant"] += 1
+                elif k in clean:
+                    same = r["product_sku_id"] and clean[k] == f"{r['sku_model']} / {r['sku_variant']}"
+                    out[f"{state}: dictionary names a SKU" + (" (the same)" if same else "")] += 1
+                    if not same and len(changes) < 12:
+                        changes.append({"ref": r["journey_reference"], "dms": k, "sku": clean[k],
+                                        "was": f"{r['sku_model']} / {r['sku_variant']}" if r["product_sku_id"] else None})
+                elif k in once:
+                    out[f"{state}: code seen once only"] += 1
+                elif k in mixed:
+                    out[f"{state}: code is mixed"] += 1
+                else:
+                    out[f"{state}: code never seen beside a confirmed SKU"] += 1
+            print("   rows of bookings with no price-confirmed SKU:", j(dict(sorted(out.items()))))
+            for item in changes:
+                print("   e.g.", j(item))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -866,3 +938,5 @@ if "5" in PASSES:
     fifth_pass()
 if "6" in PASSES:
     sixth_pass()
+if "7" in PASSES:
+    seventh_pass()
