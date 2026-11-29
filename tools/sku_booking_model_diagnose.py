@@ -1026,6 +1026,28 @@ def ninth_pass() -> None:
         print("open SKU / model tasks left on those bookings:", j([dict(x) for x in open_tasks]))
 
 
+# ── tenth pass: the bookings with no SKU, by month ──
+def tenth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(text("""
+            SELECT to_char(b.booking_date, 'YYYY-MM') AS booked, to_char(j.created_at_utc + interval '330 minutes', 'YYYY-MM') AS uploaded,
+                   left(j.journey_reference, 3) AS dealer,
+                   EXISTS (SELECT 1 FROM auditcore.journey_stage_states s WHERE s.tenant_id = j.tenant_id
+                            AND s.journey_id = j.journey_id AND s.stage_code = 'DELIVERY') AS delivery
+              FROM auditcore.journeys j
+              LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
+              LEFT JOIN auditcore.bookings b ON b.tenant_id = j.tenant_id AND b.journey_id = j.journey_id
+             WHERE j.tenant_id = :t AND jp.product_sku_id IS NULL"""), {"t": LIVE}).mappings().all()
+        print(f"\n########## Tenth pass, Mahindra Orissa: {len(rows)} bookings with no SKU")
+        print("by booking date month:", j(dict(sorted(Counter(r["booked"] or "no booking date" for r in rows).items()))))
+        print("by month uploaded (IST):", j(dict(sorted(Counter(r["uploaded"] for r in rows).items()))))
+        print("by dealer prefix:", j(dict(Counter(r["dealer"] for r in rows).most_common())))
+        print("delivery stage started:", j(dict(Counter("delivery started" if r["delivery"] else "booking only" for r in rows))))
+        print("booking month x delivery:", j(dict(sorted(Counter(
+            f"{r['booked'] or 'no date'} {'delivery' if r['delivery'] else 'booking only'}" for r in rows).items()))))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -1045,3 +1067,5 @@ if "8" in PASSES:
     eighth_pass()
 if "9" in PASSES:
     ninth_pass()
+if "A" in PASSES:
+    tenth_pass()
