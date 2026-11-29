@@ -751,7 +751,8 @@ def test_opted_lines_read_the_billing_documents_never_the_booking_form(journey):
     assert view["discounts"][0]["opted"] == {"taken": False, "source": None}
     # Not confirmed in-house: shown, kept out of the deal (2026-11-02).
     assert view["insurance"] == {"source": "INHOUSE", "decidedBy": "DEFAULT", "decidedAt": None, "actorId": None,
-                                 "basis": None, "invoiceOnFile": False, "vehicleInvoiced": False, "inDeal": False}
+                                 "basis": None, "invoiceOnFile": False, "vehicleInvoiced": False, "inDeal": False,
+                                 "pcAnswer": None, "pcMayDecide": True}
 
     with journey.engine.begin() as connection:
         set_tenant_context(connection, journey.tenant_id)

@@ -1001,15 +1001,15 @@ def _write_discount_row(
 def _grid_tier(connection: Connection, *, tenant_id: str, journey_id: UUID) -> str:
     """Which dealer-grid tier the deal sits in: BASE (no in-house insurance or
     EW), WITH_INSURANCE, or WITH_EW_INSURANCE. In-house insurance only when
-    the PC confirmed Inhouse or the deal bills a premium; EW only when the deal
-    bills one -- never assumed (the grid is a cap on the dealer's discount)."""
+    the insurance rule decides it (the documents, else the PC's confirmation:
+    uc03_insurance_source.resolve) or the deal bills a premium; EW only when the
+    deal bills one -- never assumed (the grid is a cap on the dealer's discount)."""
+    from audit_core.uc03_insurance_source import resolve
+
     row = connection.execute(
         text(
             """
             SELECT
-              (SELECT insurance_source FROM auditcore.insurance_records
-                WHERE tenant_id = :t AND journey_id = :j AND insurance_source IS NOT NULL
-                ORDER BY updated_at_utc DESC LIMIT 1) AS insurance_source,
               (SELECT actual_amount FROM auditcore.commercial_lines
                 WHERE tenant_id = :t AND journey_id = :j AND component_key = 'insurance_amount') AS insurance,
               (SELECT actual_amount FROM auditcore.commercial_lines
@@ -1018,19 +1018,12 @@ def _grid_tier(connection: Connection, *, tenant_id: str, journey_id: UUID) -> s
         ),
         {"t": tenant_id, "j": journey_id},
     ).mappings().one()
-    source = str(row["insurance_source"] or "").upper()
-    if not source:
-        # Not confirmed by the PC: what the documents show, read where the Deal
-        # reads it (uc03_insurance_source.document_verdict) -- in-house on the
-        # dealer's Agent / MISP code or the NDC's premium; the customer's own
-        # when the NDC says so, or is read and charges no premium. Until
-        # 2026-11-26 the last case was not read here, so a premium written on
-        # the booking form put the deal in the with-insurance tier while the
-        # Deal itself said Self (live: ADI-BM-261114-009).
-        from audit_core.uc03_insurance_source import document_verdict
-
-        verdict = document_verdict(connection, tenant_id=tenant_id, journey_id=journey_id)
-        source = str(verdict["source"]) if verdict is not None else ""
+    # The one insurance rule, read where the Deal reads it. The documents decide before the
+    # PC's confirmation (product owner 2026-11-29); until 2026-11-26 the documents' Self was
+    # not read here at all, so a premium written on the booking form put the deal in the
+    # with-insurance tier while the Deal itself said Self (live: ADI-BM-261114-009).
+    decision = resolve(connection, tenant_id=tenant_id, journey_id=journey_id)
+    source = str(decision["source"]) if decision["decidedBy"] in ("DOCUMENT", "PC") else ""
     inhouse = source == "INHOUSE" or (source != "SELF" and (_to_decimal(row["insurance"]) or 0) > 0)
     ew = (_to_decimal(row["ew"]) or 0) > 0
     if inhouse and ew:
