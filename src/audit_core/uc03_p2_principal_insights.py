@@ -978,6 +978,37 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
                             for a, b in zip(mine, units, strict=False)],
         })
     overlap = [m for m in own_months if m in months]
+
+    # The state the dealerships sell in: the maker's registrations there, and each dealership against them.
+    state = None
+    if figures.get("state"):
+        raw = figures["state"]
+        state_months = raw["months"]
+        blocks = []
+        for seg in raw["segments"]:
+            segment = seg["segment"]
+            home_units = next((m["units"] for m in seg["makers"] if m["maker"] == home_maker), [None] * len(state_months))
+            all_own = [sum(own.get((d, m, segment), 0) for d in {x for x, _m, _s in own}) for m in state_months]
+
+            def share(units: list[int], *, base: list[int | None] = home_units, whole: list[int] = all_own,
+                      ) -> list[float | None]:
+                return [round(100.0 * a / b, 1) if b and total >= MARKET_MIN_UNITS else None
+                        for a, b, total in zip(units, base, whole, strict=False)]
+            rows = []
+            for dealer in sorted({d for d, _m, _s in own}):
+                units = [own.get((dealer, m, segment), 0) for m in state_months]
+                if any(units):
+                    rows.append({"dealer": dealer, "units": [u or None for u in units], "sharePercent": share(units)})
+            blocks.append({
+                "segment": segment, "label": seg["label"], "totalLabel": seg["totalLabel"], "total": seg["total"],
+                "makers": seg["makers"], "home": home_units,
+                "homeSharePercent": [round(100.0 * a / b, 1) if a is not None and b else None
+                                     for a, b in zip(home_units, seg["total"], strict=False)],
+                "homeChangePercent": change(home_units),
+                "dealers": rows, "dealerships": [u or None for u in all_own], "dealershipsSharePercent": share(all_own),
+            })
+        state = {"geography": raw["geography"], "collectedOn": raw["collectedOn"], "monthToDate": raw["monthToDate"],
+                 "months": state_months, "source": raw["source"], "segments": blocks}
     return {
         "basis": {
             "publishedMonths": months, "deliveryMonths": own_months, "monthsInBoth": overlap,
@@ -989,9 +1020,11 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
         "industry": industry,
         "home": home,
         "dealers": dealers,
+        "state": state,
         "sources": figures["sources"],
         "notes": [
             *figures["notes"],
+            *((figures.get("state") or {}).get("notes") or []),
             ("A dealership's line is its deliveries in Verigence (VIN on file) by delivery month: passenger "
              "vehicles and EVs under PV, commercial vehicles under CV, a delivery with no model set yet under "
              "Other. The current month is to date."),

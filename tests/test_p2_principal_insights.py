@@ -208,6 +208,12 @@ def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deli
             {"segment": "PV", "month": "2026-10", "maker": "Mahindra & Mahindra", "units": 60000, "sharePercent": 12.0},
         ],
     }
+    figures["state"] = {
+        "geography": "Odisha", "collectedOn": "2026-11-29", "monthToDate": "2026-11", "months": ["2026-09", "2026-10", "2026-11"],
+        "source": {"title": "VAHAN", "url": "https://example.org"}, "notes": ["state note"],
+        "segments": [{"segment": "PV", "label": "Cars", "totalLabel": "Makers listed", "total": [4000, 5000, 3000],
+                      "makers": [{"maker": "Mahindra & Mahindra", "units": [1000, 1200, 900]}]}],
+    }
     deliveries = ([_fact(deliveryDate=date(2026, 9, 29))]      # the programme's first, part month
                   + [_fact(deliveryDate=date(2026, 10, 9)) for _ in range(60)]
                   + [_fact(deliveryDate=date(2026, 11, 9), category="EV") for _ in range(90)]
@@ -221,6 +227,12 @@ def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deli
     # One delivery in September is no base to measure October's change or a rate from.
     assert pv["dealerships"] == [1, 60, 90] and pv["dealershipsChangePercent"] == [None, None, 50.0]
     assert pv["perThousand"] == [None, 1.0, None]
+    # In the state: the maker's registrations, and the dealerships' deliveries as a share of them.
+    odisha = body["state"]["segments"][0]
+    assert odisha["home"] == [1000, 1200, 900] and odisha["homeSharePercent"] == [25.0, 24.0, 30.0]
+    assert odisha["dealerships"] == [1, 60, 90] and odisha["dealershipsSharePercent"] == [None, 5.0, 10.0]
+    assert odisha["dealers"] == [{"dealer": "Dealer A", "units": [1, 60, 90], "sharePercent": [None, 5.0, 10.0]}]
+    assert "state note" in body["notes"]
     a = next(d for d in body["dealers"] if d["dealer"] == "Dealer A")
     assert a["total"] == [1, 60, 90] and a["segments"] == [{"segment": "PV", "units": [1, 60, 90]}]
 
@@ -228,6 +240,10 @@ def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deli
 def test_the_published_figures_on_file_are_whole_and_named():
     figures = principal.market_figures()
     assert figures["geography"] == "India" and figures["sources"]
+    state = figures["state"]
+    for segment in state["segments"]:
+        assert len(segment["total"]) == len(state["months"])
+        assert all(len(m["units"]) == len(state["months"]) for m in segment["makers"])
     for row in figures["series"]:
         assert row["segment"] in ("PV", "CV") and row["units"] > 0 and len(row["month"]) == 7
     months = {row["month"] for row in figures["series"]}

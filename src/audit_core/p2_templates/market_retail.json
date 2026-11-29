@@ -3,67 +3,638 @@
   "collectedOn": "2026-11-29",
   "notes": [
     "Industry figures are FADA's monthly Vehicle Retail Data: retail registrations collated from the Government's VAHAN portal, all India, as published by FADA and reported in the trade press (the source of each month is listed below). Passenger vehicles (PV) and commercial vehicles (CV) are FADA's own segments.",
-    "A maker is shown for the months its figure was published in the sources read; a blank is a figure not read, not zero. Mahindra's CV figure adds Mahindra & Mahindra and Mahindra Last Mile Mobility where FADA lists them apart.",
-    "State-wise, maker-wise registrations (Odisha) are on the VAHAN dashboard itself, which refuses connections from servers outside India (checked 2026-11-29 from the build server: connection reset). They are not in these figures yet."
+    "A maker is shown for the months its figure was published in the sources read; a blank is a figure not read, not zero. Mahindra's CV figure adds Mahindra & Mahindra and Mahindra Last Mile Mobility where FADA lists them apart."
   ],
   "sources": [
-    {"month": "2026-07", "segment": "PV", "title": "FADA: Passenger Vehicle Retails Cross 4 Lakh Units as Stock Levels Rise (Autocar Professional, 6 Aug 2026)", "url": "https://www.autocarpro.in/news/fada-passenger-vehicle-retails-cross-4-lakh-units-as-stock-levels-rise-133952"},
-    {"month": "2026-07", "segment": "CV", "title": "CV Sales Reaches 99,666 Units on Rural Freight Momentum: FADA (Autocar Professional)", "url": "https://www.autocarpro.in/news/cv-sales-reaches-99666-units-on-rural-freight-momentum-fada-133953"},
-    {"month": "2026-08", "segment": "PV", "title": "Passenger Vehicle Retail Sales Cross 4 Lakh In August 2026: FADA (Autocar Professional, 7 Sep 2026)", "url": "https://www.autocarpro.in/news/passenger-vehicle-retail-sales-cross-4-lakh-in-august-2026-fada-134564"},
-    {"month": "2026-08", "segment": "CV", "title": "FADA CV Retail Sales Aug 2026 (Truck Junction)", "url": "https://trucks.tractorjunction.com/en/news/fada-cv-retail-sales-report-august-2026"},
-    {"month": "2026-09", "segment": "PV", "title": "September 2026 car retail sales: Mahindra beats Tata to second place (Autocar India)", "url": "https://www.autocarindia.com/car-news/september-2026-car-retail-sales-mahindra-beats-tata-to-second-place-440946"},
-    {"month": "2026-09", "segment": "CV", "title": "FADA CV Retail Sales Sep 2026 (Truck Junction)", "url": "https://trucks.tractorjunction.com/en/news/fada-cv-retail-sales-september-2026"},
-    {"month": "2026-10", "segment": "PV", "title": "Passenger Vehicle Retail Sales Fall 14.23% To 5.08 Lakh In October: FADA (Autocar Professional, 6 Nov 2026)", "url": "https://www.autocarpro.in/analysis-sales/passenger-vehicle-retail-sales-fall-1423-percent-to-508-lakh-in-october-fada-135776"},
-    {"month": "2026-10", "segment": "CV", "title": "FADA CV Retail Sales Oct 2026 (Truck Junction)", "url": "https://trucks.tractorjunction.com/en/news/fada-cv-retail-sales-october-2026"}
+    {
+      "month": "2026-07",
+      "segment": "PV",
+      "title": "FADA: Passenger Vehicle Retails Cross 4 Lakh Units as Stock Levels Rise (Autocar Professional, 6 Aug 2026)",
+      "url": "https://www.autocarpro.in/news/fada-passenger-vehicle-retails-cross-4-lakh-units-as-stock-levels-rise-133952"
+    },
+    {
+      "month": "2026-07",
+      "segment": "CV",
+      "title": "CV Sales Reaches 99,666 Units on Rural Freight Momentum: FADA (Autocar Professional)",
+      "url": "https://www.autocarpro.in/news/cv-sales-reaches-99666-units-on-rural-freight-momentum-fada-133953"
+    },
+    {
+      "month": "2026-08",
+      "segment": "PV",
+      "title": "Passenger Vehicle Retail Sales Cross 4 Lakh In August 2026: FADA (Autocar Professional, 7 Sep 2026)",
+      "url": "https://www.autocarpro.in/news/passenger-vehicle-retail-sales-cross-4-lakh-in-august-2026-fada-134564"
+    },
+    {
+      "month": "2026-08",
+      "segment": "CV",
+      "title": "FADA CV Retail Sales Aug 2026 (Truck Junction)",
+      "url": "https://trucks.tractorjunction.com/en/news/fada-cv-retail-sales-report-august-2026"
+    },
+    {
+      "month": "2026-09",
+      "segment": "PV",
+      "title": "September 2026 car retail sales: Mahindra beats Tata to second place (Autocar India)",
+      "url": "https://www.autocarindia.com/car-news/september-2026-car-retail-sales-mahindra-beats-tata-to-second-place-440946"
+    },
+    {
+      "month": "2026-09",
+      "segment": "CV",
+      "title": "FADA CV Retail Sales Sep 2026 (Truck Junction)",
+      "url": "https://trucks.tractorjunction.com/en/news/fada-cv-retail-sales-september-2026"
+    },
+    {
+      "month": "2026-10",
+      "segment": "PV",
+      "title": "Passenger Vehicle Retail Sales Fall 14.23% To 5.08 Lakh In October: FADA (Autocar Professional, 6 Nov 2026)",
+      "url": "https://www.autocarpro.in/analysis-sales/passenger-vehicle-retail-sales-fall-1423-percent-to-508-lakh-in-october-fada-135776"
+    },
+    {
+      "month": "2026-10",
+      "segment": "CV",
+      "title": "FADA CV Retail Sales Oct 2026 (Truck Junction)",
+      "url": "https://trucks.tractorjunction.com/en/news/fada-cv-retail-sales-october-2026"
+    }
   ],
   "series": [
-    {"segment": "PV", "month": "2026-07", "maker": "Industry", "units": 416555, "sharePercent": 100},
-    {"segment": "PV", "month": "2026-07", "maker": "Maruti Suzuki", "units": 161873, "sharePercent": 38.86},
-    {"segment": "PV", "month": "2026-07", "maker": "Tata Motors", "units": 58774, "sharePercent": 14.11},
-    {"segment": "PV", "month": "2026-07", "maker": "Mahindra & Mahindra", "units": 56219, "sharePercent": 13.5},
-    {"segment": "PV", "month": "2026-07", "maker": "Hyundai", "units": 47853, "sharePercent": 11.49},
-
-    {"segment": "PV", "month": "2026-08", "maker": "Industry", "units": 402398, "sharePercent": 100},
-    {"segment": "PV", "month": "2026-08", "maker": "Maruti Suzuki", "units": 165200, "sharePercent": 41.05},
-    {"segment": "PV", "month": "2026-08", "maker": "Tata Motors", "units": 57841, "sharePercent": 14.37},
-    {"segment": "PV", "month": "2026-08", "maker": "Mahindra & Mahindra", "units": 50245, "sharePercent": 12.49},
-    {"segment": "PV", "month": "2026-08", "maker": "Hyundai", "units": 46987, "sharePercent": 11.68},
-    {"segment": "PV", "month": "2026-08", "maker": "Toyota", "units": 24856, "sharePercent": 6.18},
-
-    {"segment": "PV", "month": "2026-09", "maker": "Industry", "units": 427213, "sharePercent": 100},
-    {"segment": "PV", "month": "2026-09", "maker": "Maruti Suzuki", "units": 169132, "sharePercent": 39.59},
-    {"segment": "PV", "month": "2026-09", "maker": "Mahindra & Mahindra", "units": 57343, "sharePercent": 13.42},
-    {"segment": "PV", "month": "2026-09", "maker": "Tata Motors", "units": 57254, "sharePercent": 13.4},
-    {"segment": "PV", "month": "2026-09", "maker": "Hyundai", "units": 50201, "sharePercent": 11.75},
-    {"segment": "PV", "month": "2026-09", "maker": "Toyota", "units": 28050, "sharePercent": 6.57},
-    {"segment": "PV", "month": "2026-09", "maker": "Kia", "units": 26663, "sharePercent": 6.24},
-
-    {"segment": "PV", "month": "2026-10", "maker": "Industry", "units": 507768, "sharePercent": 100},
-    {"segment": "PV", "month": "2026-10", "maker": "Maruti Suzuki", "units": 211996, "sharePercent": 41.75},
-    {"segment": "PV", "month": "2026-10", "maker": "Tata Motors", "units": 73449, "sharePercent": 14.47},
-    {"segment": "PV", "month": "2026-10", "maker": "Mahindra & Mahindra", "units": 64982, "sharePercent": 12.8},
-    {"segment": "PV", "month": "2026-10", "maker": "Hyundai", "units": 58099, "sharePercent": 11.44},
-    {"segment": "PV", "month": "2026-10", "maker": "Kia", "units": 30799, "sharePercent": 6.07},
-    {"segment": "PV", "month": "2026-10", "maker": "Toyota", "units": 28727, "sharePercent": 5.66},
-
-    {"segment": "CV", "month": "2026-07", "maker": "Industry", "units": 99666, "sharePercent": 100},
-    {"segment": "CV", "month": "2026-07", "maker": "Tata Motors", "units": 34733, "sharePercent": 34.85},
-    {"segment": "CV", "month": "2026-07", "maker": "Mahindra & Mahindra", "units": 26055, "sharePercent": 26.14},
-    {"segment": "CV", "month": "2026-07", "maker": "Ashok Leyland", "units": 17691, "sharePercent": 17.75},
-
-    {"segment": "CV", "month": "2026-08", "maker": "Industry", "units": 90769, "sharePercent": 100},
-    {"segment": "CV", "month": "2026-08", "maker": "Tata Motors", "units": 30338, "sharePercent": 33.42},
-    {"segment": "CV", "month": "2026-08", "maker": "Mahindra & Mahindra", "units": 23998, "sharePercent": 26.44},
-    {"segment": "CV", "month": "2026-08", "maker": "Ashok Leyland", "units": 16649, "sharePercent": 18.34},
-
-    {"segment": "CV", "month": "2026-09", "maker": "Industry", "units": 103557, "sharePercent": 100},
-    {"segment": "CV", "month": "2026-09", "maker": "Tata Motors", "units": 35931, "sharePercent": 34.7},
-    {"segment": "CV", "month": "2026-09", "maker": "Mahindra & Mahindra", "units": 27677, "sharePercent": 26.73},
-    {"segment": "CV", "month": "2026-09", "maker": "Ashok Leyland", "units": 19223, "sharePercent": 18.56},
-
-    {"segment": "CV", "month": "2026-10", "maker": "Industry", "units": 115140, "sharePercent": 100},
-    {"segment": "CV", "month": "2026-10", "maker": "Tata Motors", "units": 39914, "sharePercent": 34.67},
-    {"segment": "CV", "month": "2026-10", "maker": "Mahindra & Mahindra", "units": 31500, "sharePercent": 27.36},
-    {"segment": "CV", "month": "2026-10", "maker": "Ashok Leyland", "units": 20774, "sharePercent": 18.04}
-  ]
+    {
+      "segment": "PV",
+      "month": "2026-07",
+      "maker": "Industry",
+      "units": 416555,
+      "sharePercent": 100
+    },
+    {
+      "segment": "PV",
+      "month": "2026-07",
+      "maker": "Maruti Suzuki",
+      "units": 161873,
+      "sharePercent": 38.86
+    },
+    {
+      "segment": "PV",
+      "month": "2026-07",
+      "maker": "Tata Motors",
+      "units": 58774,
+      "sharePercent": 14.11
+    },
+    {
+      "segment": "PV",
+      "month": "2026-07",
+      "maker": "Mahindra & Mahindra",
+      "units": 56219,
+      "sharePercent": 13.5
+    },
+    {
+      "segment": "PV",
+      "month": "2026-07",
+      "maker": "Hyundai",
+      "units": 47853,
+      "sharePercent": 11.49
+    },
+    {
+      "segment": "PV",
+      "month": "2026-08",
+      "maker": "Industry",
+      "units": 402398,
+      "sharePercent": 100
+    },
+    {
+      "segment": "PV",
+      "month": "2026-08",
+      "maker": "Maruti Suzuki",
+      "units": 165200,
+      "sharePercent": 41.05
+    },
+    {
+      "segment": "PV",
+      "month": "2026-08",
+      "maker": "Tata Motors",
+      "units": 57841,
+      "sharePercent": 14.37
+    },
+    {
+      "segment": "PV",
+      "month": "2026-08",
+      "maker": "Mahindra & Mahindra",
+      "units": 50245,
+      "sharePercent": 12.49
+    },
+    {
+      "segment": "PV",
+      "month": "2026-08",
+      "maker": "Hyundai",
+      "units": 46987,
+      "sharePercent": 11.68
+    },
+    {
+      "segment": "PV",
+      "month": "2026-08",
+      "maker": "Toyota",
+      "units": 24856,
+      "sharePercent": 6.18
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Industry",
+      "units": 427213,
+      "sharePercent": 100
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Maruti Suzuki",
+      "units": 169132,
+      "sharePercent": 39.59
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Mahindra & Mahindra",
+      "units": 57343,
+      "sharePercent": 13.42
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Tata Motors",
+      "units": 57254,
+      "sharePercent": 13.4
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Hyundai",
+      "units": 50201,
+      "sharePercent": 11.75
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Toyota",
+      "units": 28050,
+      "sharePercent": 6.57
+    },
+    {
+      "segment": "PV",
+      "month": "2026-09",
+      "maker": "Kia",
+      "units": 26663,
+      "sharePercent": 6.24
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Industry",
+      "units": 507768,
+      "sharePercent": 100
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Maruti Suzuki",
+      "units": 211996,
+      "sharePercent": 41.75
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Tata Motors",
+      "units": 73449,
+      "sharePercent": 14.47
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Mahindra & Mahindra",
+      "units": 64982,
+      "sharePercent": 12.8
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Hyundai",
+      "units": 58099,
+      "sharePercent": 11.44
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Kia",
+      "units": 30799,
+      "sharePercent": 6.07
+    },
+    {
+      "segment": "PV",
+      "month": "2026-10",
+      "maker": "Toyota",
+      "units": 28727,
+      "sharePercent": 5.66
+    },
+    {
+      "segment": "CV",
+      "month": "2026-07",
+      "maker": "Industry",
+      "units": 99666,
+      "sharePercent": 100
+    },
+    {
+      "segment": "CV",
+      "month": "2026-07",
+      "maker": "Tata Motors",
+      "units": 34733,
+      "sharePercent": 34.85
+    },
+    {
+      "segment": "CV",
+      "month": "2026-07",
+      "maker": "Mahindra & Mahindra",
+      "units": 26055,
+      "sharePercent": 26.14
+    },
+    {
+      "segment": "CV",
+      "month": "2026-07",
+      "maker": "Ashok Leyland",
+      "units": 17691,
+      "sharePercent": 17.75
+    },
+    {
+      "segment": "CV",
+      "month": "2026-08",
+      "maker": "Industry",
+      "units": 90769,
+      "sharePercent": 100
+    },
+    {
+      "segment": "CV",
+      "month": "2026-08",
+      "maker": "Tata Motors",
+      "units": 30338,
+      "sharePercent": 33.42
+    },
+    {
+      "segment": "CV",
+      "month": "2026-08",
+      "maker": "Mahindra & Mahindra",
+      "units": 23998,
+      "sharePercent": 26.44
+    },
+    {
+      "segment": "CV",
+      "month": "2026-08",
+      "maker": "Ashok Leyland",
+      "units": 16649,
+      "sharePercent": 18.34
+    },
+    {
+      "segment": "CV",
+      "month": "2026-09",
+      "maker": "Industry",
+      "units": 103557,
+      "sharePercent": 100
+    },
+    {
+      "segment": "CV",
+      "month": "2026-09",
+      "maker": "Tata Motors",
+      "units": 35931,
+      "sharePercent": 34.7
+    },
+    {
+      "segment": "CV",
+      "month": "2026-09",
+      "maker": "Mahindra & Mahindra",
+      "units": 27677,
+      "sharePercent": 26.73
+    },
+    {
+      "segment": "CV",
+      "month": "2026-09",
+      "maker": "Ashok Leyland",
+      "units": 19223,
+      "sharePercent": 18.56
+    },
+    {
+      "segment": "CV",
+      "month": "2026-10",
+      "maker": "Industry",
+      "units": 115140,
+      "sharePercent": 100
+    },
+    {
+      "segment": "CV",
+      "month": "2026-10",
+      "maker": "Tata Motors",
+      "units": 39914,
+      "sharePercent": 34.67
+    },
+    {
+      "segment": "CV",
+      "month": "2026-10",
+      "maker": "Mahindra & Mahindra",
+      "units": 31500,
+      "sharePercent": 27.36
+    },
+    {
+      "segment": "CV",
+      "month": "2026-10",
+      "maker": "Ashok Leyland",
+      "units": 20774,
+      "sharePercent": 18.04
+    }
+  ],
+  "state": {
+    "geography": "Odisha",
+    "collectedOn": "2026-11-29",
+    "monthToDate": "2026-11",
+    "months": [
+      "2026-01",
+      "2026-02",
+      "2026-03",
+      "2026-04",
+      "2026-05",
+      "2026-06",
+      "2026-07",
+      "2026-08",
+      "2026-09",
+      "2026-10",
+      "2026-11"
+    ],
+    "source": {
+      "title": "VAHAN dashboard, Ministry of Road Transport and Highways: Odisha, Maker by Month Wise, calendar year 2026, by vehicle category",
+      "url": "https://vahan.parivahan.gov.in/vahan4dashboard/vahan/view/reportview.xhtml"
+    },
+    "segments": [
+      {
+        "segment": "PV",
+        "label": "Cars and SUVs (VAHAN: Light Motor Vehicle)",
+        "totalLabel": "The ten car makers listed",
+        "total": [
+          8097,
+          6471,
+          7141,
+          7490,
+          7249,
+          7481,
+          7624,
+          7153,
+          7943,
+          11059,
+          7406
+        ],
+        "makers": [
+          {
+            "maker": "Maruti Suzuki",
+            "units": [
+              3292,
+              2187,
+              2259,
+              2650,
+              2664,
+              2942,
+              2631,
+              2600,
+              2782,
+              4545,
+              2622
+            ]
+          },
+          {
+            "maker": "Tata Motors",
+            "units": [
+              1067,
+              1103,
+              1323,
+              1228,
+              1286,
+              1228,
+              1334,
+              1237,
+              1471,
+              1748,
+              1329
+            ]
+          },
+          {
+            "maker": "Mahindra & Mahindra",
+            "units": [
+              1104,
+              1055,
+              1105,
+              1086,
+              1023,
+              1043,
+              1126,
+              1103,
+              1146,
+              1515,
+              997
+            ]
+          },
+          {
+            "maker": "Hyundai",
+            "units": [
+              1164,
+              896,
+              989,
+              1080,
+              983,
+              901,
+              1043,
+              971,
+              1012,
+              1499,
+              987
+            ]
+          },
+          {
+            "maker": "Kia",
+            "units": [
+              559,
+              538,
+              587,
+              543,
+              498,
+              549,
+              546,
+              506,
+              648,
+              765,
+              642
+            ]
+          },
+          {
+            "maker": "Toyota",
+            "units": [
+              441,
+              283,
+              346,
+              370,
+              305,
+              330,
+              404,
+              307,
+              307,
+              437,
+              307
+            ]
+          },
+          {
+            "maker": "JSW MG Motor",
+            "units": [
+              125,
+              102,
+              176,
+              146,
+              172,
+              154,
+              188,
+              142,
+              267,
+              133,
+              144
+            ]
+          },
+          {
+            "maker": "Skoda Volkswagen",
+            "units": [
+              135,
+              122,
+              147,
+              182,
+              145,
+              139,
+              127,
+              109,
+              119,
+              161,
+              151
+            ]
+          },
+          {
+            "maker": "Honda",
+            "units": [
+              119,
+              98,
+              131,
+              119,
+              78,
+              95,
+              148,
+              95,
+              107,
+              143,
+              118
+            ]
+          },
+          {
+            "maker": "Renault",
+            "units": [
+              91,
+              87,
+              78,
+              86,
+              95,
+              100,
+              77,
+              83,
+              84,
+              113,
+              109
+            ]
+          }
+        ]
+      },
+      {
+        "segment": "CV",
+        "label": "Light goods vehicles (VAHAN: Light Goods Vehicle)",
+        "totalLabel": "All makers of light goods vehicles",
+        "total": [
+          2028,
+          2011,
+          2068,
+          1847,
+          1825,
+          1604,
+          1823,
+          1727,
+          1750,
+          2450,
+          1848
+        ],
+        "makers": [
+          {
+            "maker": "Mahindra & Mahindra",
+            "units": [
+              915,
+              874,
+              849,
+              781,
+              753,
+              704,
+              801,
+              742,
+              699,
+              1150,
+              856
+            ]
+          },
+          {
+            "maker": "Tata Motors",
+            "units": [
+              516,
+              486,
+              560,
+              490,
+              488,
+              462,
+              507,
+              527,
+              576,
+              708,
+              449
+            ]
+          },
+          {
+            "maker": "Ashok Leyland",
+            "units": [
+              158,
+              177,
+              186,
+              139,
+              141,
+              131,
+              151,
+              143,
+              146,
+              190,
+              139
+            ]
+          },
+          {
+            "maker": "Maruti Suzuki",
+            "units": [
+              30,
+              28,
+              29,
+              28,
+              32,
+              24,
+              25,
+              21,
+              22,
+              33,
+              29
+            ]
+          }
+        ]
+      }
+    ],
+    "notes": [
+      "Odisha figures are vehicle registrations read from the Government's VAHAN dashboard on 29 Nov 2026 (State: Odisha, Maker by Month Wise, calendar year 2026), with the vehicle category set to Light Motor Vehicle for cars and SUVs and to Light Goods Vehicle for pick-ups and small trucks. The dashboard refuses connections from servers outside India, so it is read from a browser in India and kept here; it does not refresh by itself.",
+      "A maker's figure adds its companies as VAHAN lists them: Mahindra & Mahindra Limited with Mahindra Electric Automobile for cars and SUVs (the tractor and Swaraj entries are left out); Tata Motors Passenger Vehicles with Tata Passenger Electric Mobility. The car total is of the ten makers listed, not of every maker registered in the state.",
+      "A dealership's share is its deliveries in Verigence over the maker's registrations in Odisha that month. A vehicle is registered some days after it is delivered, a customer may register in another state, and Verigence holds the files uploaded to it, so the share is a guide, not a market share audited to the unit."
+    ]
+  }
 }

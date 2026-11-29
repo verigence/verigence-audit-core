@@ -68,6 +68,9 @@ def head(report, b):
                         "outletsWithPin": sum(1 for o in b["map"]["outlets"] if o["pin"]),
                         "boundaries": [x["key"] for x in b["map"]["boundaries"]]}}
     return {"basis": b["basis"], "months": b["months"], "home": b["home"], "dealers": b["dealers"],
+            "state": [(x["segment"], x["home"], x["dealerships"], x["dealershipsSharePercent"],
+                       [(r["dealer"], r["units"][-2:], r["sharePercent"][-2:]) for r in x["dealers"]])
+                      for x in (b["state"] or {}).get("segments", [])],
             "industry": [(i["segment"], i["total"], [(m["maker"], m["units"]) for m in i["makers"][:4]]) for i in b["industry"]]}
 
 
