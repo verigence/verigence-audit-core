@@ -18,7 +18,6 @@ from sqlalchemy import create_engine, text
 
 from audit_core.db import set_tenant_context
 from audit_core.uc03_account_statement import (
-    _DISCOUNTS,
     KIND_FORM,
     _amount,
     _label,
@@ -78,6 +77,23 @@ def left_out(printed, charges, discounts, old, tolerance):
     return None
 
 
+def counted_in_receipts(total, money, discounts, tolerance):
+    """The discount keys the NDC counts in the Total Receipts it prints, beside its payment rows:
+    a tuple (may be empty: none counted), or None when no combination agrees."""
+    keys = sorted(discounts)
+    for size in range(len(keys) + 1):
+        for inside in combinations(keys, size):
+            if abs(total - (money + sum((discounts[k] for k in inside), ZERO))) <= tolerance:
+                return inside
+    return None
+
+
+def size(amount: Decimal) -> str:
+    amount = abs(amount)
+    return ("up to Rs 1,000" if amount <= 1000 else "Rs 1,000-10,000" if amount <= 10000
+            else "Rs 10,000-1 lakh" if amount <= 100000 else "above Rs 1 lakh")
+
+
 def band(gap: Decimal) -> str:
     return "short" if gap <= -100 else "over" if gap > 1 else "agrees"
 
@@ -93,10 +109,8 @@ with engine.connect() as c:
         WHERE g.tenant_id=:t AND g.stage_code='DELIVERY' AND g.gate_key='MONEY_EQUALS_BILLED'
           AND COALESCE(g.details->>'state', '') <> 'NOT_A_DELIVERY'
         ORDER BY md5(CAST(g.journey_id AS text))"""), {"t": T}).mappings().all()
-    print("Diagnose deliveries with the money gate stored:", len(rows), j(Counter((r["details"] or {}).get("state") for r in rows)))
-    print("Diagnose stored detail keys:", j(Counter(k for r in rows for k in (r["details"] or {}))))
-    shape, sides, effect, effect10, cash_rows, cash_hit, unmapped, held = (Counter() for _ in range(8))
-    second, second_dealer, charge_hit, unresolved_gap, cr_unresolved = (Counter() for _ in range(5))
+    both, by_b, effect, over_size, disc_row, why_short, why_dealer, same_row, relation = (Counter() for _ in range(9))
+    has_total, proof = Counter(), Counter()
     started, done = time.monotonic(), 0
     for row in rows:
         if time.monotonic() - started > 600:
@@ -109,130 +123,98 @@ with engine.connect() as c:
                 if statement_kind(lines) == KIND_FORM:
                     forms.append((document, lines))
             if not forms:
-                shape["no NDC form"] += 1
                 continue
             read, copies = combine_statements(forms)
             document = copies.primary
             if read is None or document is None:
-                shape["no NDC form"] += 1
+                continue
+            fields = document["fields"]
+            printed = statement_total(fields, read)
+            if printed is None:
                 continue
             done += 1
-            fields = document["fields"]
             lines = line_rows(fields.get("line_items"))
-            for item in read.unmapped:
-                unmapped[mask(str(item.get("label") or ""))] += 1
-            if read.unmapped or read.conflicts:
-                held[f"{dealer} / held: rows unmapped or in conflict"] += 1
-            received_stored, gap_stored = dec(stored.get("received")), dec(stored.get("difference"))
-            cash = []
-            for line_row, amount in read.received:
-                label = _label(line_row.get("particulars_raw"))
-                if re.fullmatch(r"CASH [A-Z].*", label):
-                    side = _side_amount(line_row)
-                    cash_rows[f"{dealer} / {mask(label)} / {side[0] if side else '?'}"] += 1
-                    cash.append(amount)
-                    if gap_stored is not None and abs(-gap_stored - amount) <= 1:
-                        cash_hit[mask(label)] += 1
-            printed = statement_total(fields, read)
             given = sum(read.discounts.values(), ZERO)
             charges = sum(read.components.values(), ZERO)
             old = read.old_vehicle_value or ZERO
-            side_of: dict[str, set[str]] = {}
-            for line_row in lines:
-                label = _label(line_row.get("particulars_raw"))
-                key = next((k for k, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
-                if key is None and line_row.get("discount_detail"):
-                    key = "OTHER_SCHEME"
-                side = _side_amount(line_row)
-                if key and side:
-                    side_of.setdefault(key, set()).add("DETAIL" if line_row.get("discount_detail") else side[0])
-            if printed is None:
-                shape[f"{dealer} / no net value printed"] += 1
+            total = _amount(fields.get("total_receipts"))
+            balance = _amount(fields.get("balance_amount"))
+            money = read.receipts
+            has_total[f"{dealer} / Total Receipts printed: {'yes' if total else 'no'}"] += 1
+            a = left_out(printed, charges, read.discounts, old, TEN) if read.discounts else ((), False)
+            b = counted_in_receipts(total, money, read.discounts, TEN) if (total and read.discounts) else None
+            if read.discounts:
+                if a is not None and b is not None:
+                    both["the two proofs agree" if set(a[0]) == set(b) else
+                         f"the two proofs differ: net value leaves out {len(a[0])}, Total Receipts counts {len(b)}"] += 1
+                proof[f"{dealer} / " + ("net value arithmetic" if a is not None else
+                                        "Total Receipts arithmetic only" if b is not None else "neither")] += 1
+                if a is None and b is not None:
+                    by_b[f"{dealer} / Total Receipts counts: {'+'.join(b) or 'no discount'}"] += 1
+            outside = a[0] if a is not None else b
+            received_stored = dec(stored.get("received"))
+            if received_stored is None or read.unmapped or read.conflicts:
                 continue
-            if not read.discounts:
-                shape[f"{dealer} / no discount rows"] += 1
+            today = printed - given if (given > 0 and abs(printed - charges) <= 1 and abs(printed - (charges - given)) > 1) else printed
+            new = printed - sum((read.discounts[k] for k in outside), ZERO) if outside else printed
+            before, after = band(received_stored - today), band(received_stored - new)
+            effect[f"{before} -> {after}"] += 1
+            if before != after and after == "over":
+                over_size[f"{before} -> over by {size(received_stored - new)}"] += 1
+            gap = received_stored - new
+            if gap > -100:
                 continue
-            found = left_out(printed, charges, read.discounts, old, ONE)
-            found10 = found or left_out(printed, charges, read.discounts, old, TEN)
-            if found10 is None:
-                shape[f"{dealer} / arithmetic not followed"] += 1
-                best = min((abs(printed - (charges - given + sum((read.discounts[k] for k in combo), ZERO)))
-                            for size in range(len(read.discounts) + 1) for combo in combinations(sorted(read.discounts), size)),
-                           default=None)
-                unresolved_gap["nearest within Rs 100" if best is not None and best <= 100 else
-                               "nearest within Rs 1,000" if best is not None and best <= 1000 else
-                               "nearest within Rs 10,000" if best is not None and best <= 10000 else "further"] += 1
-                on_credit = sum((v for k, v in read.discounts.items() if side_of.get(k) and side_of[k] <= {"CR", "DETAIL"}), ZERO)
-                if gap_stored is not None and gap_stored <= -100 and on_credit > 0:
-                    cr_unresolved["short by exactly the credit-side discounts" if abs(-gap_stored - on_credit) <= 1
-                                  else "short, credit-side discounts are another figure"] += 1
+            shortfall = -gap
+            hit = next((k for k, v in read.discounts.items() if abs(v - shortfall) <= 1), None)
+            if hit is not None:
+                state = ("form shows it already off the net value" if (outside is not None and hit not in outside)
+                         else "form's arithmetic cannot be followed")
+                disc_row[f"{dealer} / {hit} / {state}"] += 1
+                why = "= a discount row"
+            elif given > 0 and abs(given - shortfall) <= 1:
+                disc_row[f"{dealer} / ALL / " + ("form shows them off" if outside is not None else "arithmetic cannot be followed")] += 1
+                why = "= all discount rows together"
             else:
-                outside, old_off = found10
-                kind = ("all discounts already off" if not outside else
-                        "no discount off (net value = charges)" if len(outside) == len(read.discounts) else
-                        "some left out: " + "+".join(outside))
-                shape[f"{dealer} / {kind}{' / old vehicle off too' if old_off else ''}{'' if found else ' (within Rs 10 only)'}"] += 1
-                for key in read.discounts:
-                    for side in sorted(side_of.get(key) or {"?"}):
-                        sides[f"{key} / written {side} / {'NOT in net value' if key in outside else 'in net value'}"] += 1
-            # what the rule compares today, and what it would compare
-            if received_stored is not None and not read.unmapped and not read.conflicts:
-                today = printed - given if (given > 0 and abs(printed - charges) <= 1 and abs(printed - (charges - given)) > 1) else printed
-                for tolerance, counter, result in ((ONE, effect, found), (TEN, effect10, found10)):
-                    new = printed - sum((read.discounts[k] for k in result[0]), ZERO) if result else printed
-                    before, after = band(received_stored - today), band(received_stored - new)
-                    counter[f"{before} -> {after}"] += 1
-                new = printed - sum((read.discounts[k] for k in found10[0]), ZERO) if found10 else printed
-                gap = received_stored - new
-                if gap <= -100:
-                    shortfall = -gap
-                    paid_rows = [a for _, a in read.received]
-                    listed = sum(paid_rows, ZERO) + (read.financer or ZERO) + old
-                    balance = _amount(fields.get("balance_amount"))
-                    charge = next((k for k, v in read.components.items() if abs(v - shortfall) <= 1), None)
-                    if cash and any(abs(a - shortfall) <= 1 for a in cash):
-                        why = "= a row starting CASH read as a payment"
-                    elif any(abs(v - shortfall) <= 1 for v in read.discounts.values()):
-                        why = "= a discount row (form arithmetic does not show it left out)"
-                    elif any(abs(a + b - shortfall) <= 1 for a, b in combinations(list(read.discounts.values()), 2)):
-                        why = "= two discount rows together"
-                    elif any(abs(a - shortfall) <= 1 for a in paid_rows):
-                        why = "= one NDC payment row"
-                    elif any(abs(a + b - shortfall) <= 1 for a, b in combinations(paid_rows[:12], 2)):
-                        why = "= two NDC payment rows together"
-                    elif read.financer and abs(read.financer - shortfall) <= 1:
-                        why = "= the NDC financier row"
-                    elif old and abs(old - shortfall) <= 1:
-                        why = "= the old vehicle value"
-                    elif charge is not None:
-                        why = "= a charge row"
-                        charge_hit[charge] += 1
-                    elif any(abs(dec(f.get("amount")) - shortfall) <= 1 for f in read.free_rows if dec(f.get("amount")) is not None):
-                        why = "= a row written FREE"
-                    elif balance is not None and abs(abs(balance) - shortfall) <= 1:
-                        why = "= the balance the NDC itself prints"
-                    elif abs(listed - new) <= TEN:
-                        why = "NDC's own payment rows cover its net value; money on file is less"
-                    elif abs((new - listed) - shortfall) <= TEN:
-                        why = "NDC's own payment rows are short of its net value by the same figure"
-                    elif not paid_rows and not read.financer:
-                        why = "NDC lists no payment rows"
-                    else:
-                        why = "none of these"
-                    second[why] += 1
-                    second_dealer[f"{dealer} / {why}"] += 1
+                why = None
+            matches = []
+            for line_row in lines:
+                side = _side_amount(line_row)
+                if side and abs(side[1] - shortfall) <= 1:
+                    matches.append(f"{mask(_label(line_row.get('particulars_raw')))} / {side[0]}")
+            for name in ("total_cost", "total_receipts", "net_value", "gross_value", "balance_amount"):
+                value = _amount(fields.get(name))
+                if value is not None and abs(abs(value) - shortfall) <= 1:
+                    matches.append(f"printed figure {name}")
+            for match in matches:
+                same_row[match] += 1
+            if total:
+                if abs((new - total) - shortfall) <= TEN and abs(total - money) <= TEN:
+                    rel = "NDC's Total Receipts = its payment rows, and is short of its net value by the same figure"
+                elif abs((total - money) - shortfall) <= TEN:
+                    rel = "NDC's Total Receipts counts the same figure more than its payment rows as read"
+                elif abs(total - new) <= TEN:
+                    rel = "NDC's Total Receipts = its net value; its payment rows as read are another figure"
+                else:
+                    rel = "Total Receipts fits none"
+            else:
+                rel = "no Total Receipts printed"
+            on_file = ("money on file = NDC's payment rows" if abs(received_stored - money) <= TEN or abs(received_stored - money - old) <= TEN
+                       else "money on file is less than NDC's payment rows" if received_stored < money else "money on file is more than NDC's payment rows")
+            if why is None:
+                why = "= a row or printed figure of the NDC" if matches else "no row of that figure"
+            why_short[why] += 1
+            why_dealer[f"{dealer} / {why}"] += 1
+            relation[f"{rel} / {on_file}"] += 1
         except Exception as error:  # noqa: BLE001
-            shape[f"error {type(error).__name__}"] += 1
-    print("Diagnose NDC forms read:", done, "seconds", int(time.monotonic() - started))
-    print("Diagnose net value against the form's own rows:", j(dict(shape.most_common(60))))
-    print("Diagnose discount row side against the arithmetic:", j(dict(sides.most_common(60))))
-    print("Diagnose arithmetic not followed, how far:", j(unresolved_gap), "short ones:", j(cr_unresolved))
-    print("Diagnose effect of reading the arithmetic (to Re 1):", j(dict(effect.most_common())))
-    print("Diagnose effect of reading the arithmetic (to Rs 10):", j(dict(effect10.most_common())))
-    print("Diagnose rows starting CASH read as money received:", j(dict(cash_rows.most_common(60))))
-    print("Diagnose of those, the stored shortfall equals the row:", j(dict(cash_hit.most_common(30))))
-    print("Diagnose files held for unmapped rows:", j(held))
-    print("Diagnose unmapped row words:", j(dict(unmapped.most_common(70))))
-    print("Diagnose still short after it, against the NDC's rows:", j(dict(second.most_common())))
-    print("Diagnose still short, by dealership:", j(dict(second_dealer.most_common(60))))
-    print("Diagnose still short = a charge row, which:", j(dict(charge_hit.most_common())))
+            effect[f"error {type(error).__name__}"] += 1
+    print("Diagnose NDCs with a net value read:", done, "seconds", int(time.monotonic() - started))
+    print("Diagnose Total Receipts printed:", j(has_total))
+    print("Diagnose which arithmetic shows where the discounts sit:", j(proof))
+    print("Diagnose where both can be followed:", j(both))
+    print("Diagnose shown by Total Receipts only:", j(dict(by_b.most_common(30))))
+    print("Diagnose effect of both readings:", j(dict(effect.most_common())))
+    print("Diagnose files that become over, by how much:", j(over_size))
+    print("Diagnose still short by a discount row:", j(dict(disc_row.most_common(30))))
+    print("Diagnose still short, class:", j(dict(why_short.most_common())), j(dict(why_dealer.most_common(20))))
+    print("Diagnose still short, the NDC row or figure of the same amount:", j(dict(same_row.most_common(60))))
+    print("Diagnose still short, the NDC's own totals:", j(dict(relation.most_common(30))))
