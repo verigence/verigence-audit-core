@@ -22,7 +22,8 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      LABEL: ndc-discounts-after-net-2026-11-29-commit
+      LABEL: insurance-documents-first-2026-11-29
+      WHICH: pc-insurance
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,13 +62,23 @@ jobs:
           import json, os, time, psycopg
           tag = f"{os.environ['TENANT']}:{os.environ['LABEL']}"
           with psycopg.connect(os.environ["DB"], autocommit=True) as c:
+              # WHICH=pc-insurance: the bookings with a PC insurance confirmation, read here at run
+              # time (no booking is named in this repository or in this log). Otherwise the job's
+              # own scope: the open deliveries.
+              references = []
+              if os.environ.get("WHICH") == "pc-insurance":
+                  references = [r[0] for r in c.execute(
+                      "SELECT j.journey_reference FROM auditcore.insurance_records r "
+                      "JOIN auditcore.journeys j ON j.tenant_id=r.tenant_id AND j.journey_id=r.journey_id "
+                      "WHERE r.tenant_id=%s AND r.insurance_source IS NOT NULL ORDER BY 1", (os.environ["TENANT"],)).fetchall()]
+                  print("BOOKINGS", len(references))
               done = c.execute("SELECT job_id, status FROM auditcore.p2_worker_jobs WHERE job_kind='STAGE_RESETTLE' AND tag=%s", (tag,)).fetchone()
               if done:
                   job_id = done[0]
                   print("ALREADY", done[1])
               else:
                   job_id = c.execute("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
-                                     "VALUES ('STAGE_RESETTLE', %s, ARRAY[]::text[], 'claude-github-actions') RETURNING job_id", (tag,)).fetchone()[0]
+                                     "VALUES ('STAGE_RESETTLE', %s, %s, 'claude-github-actions') RETURNING job_id", (tag, references)).fetchone()[0]
                   print("ENQUEUED")
               for _ in range(200):
                   status, detail = c.execute("SELECT status, detail FROM auditcore.p2_worker_jobs WHERE job_id=%s", (job_id,)).fetchone()
