@@ -33,14 +33,12 @@ one document with a variant or price from another):
   5. DMS dump (product owner 2026-11-29: "use DMS dump for model discovery"):
      when no document on file names one SKU and none is on the Journey, the
      dealership's DMS booking / delivery dump row matched to the Journey is
-     read the same way. Its words naming exactly one SKU set it
-     (AUTO_DMS_MATCHED) -- on a match that names the booking on its own (the
-     OTF / B-number, the enquiry number or the chassis, the customer's name
-     not differing); on a weaker match (mobile, name) only when the booking
-     form's own ex-showroom is that SKU's master price, or the booking and
-     the delivery rows name the same SKU. Rows naming different SKUs set
-     nothing. A booking form or a vehicle invoice that names a SKU later
-     replaces it, as it replaces any automatic pin.
+     read the same way. Its words naming exactly one SKU whose master
+     ex-showroom is the price the booking form quotes set it
+     (AUTO_DMS_MATCHED). The DMS's variant codes are not the price list's
+     ("SPT" for SPORTEQ, "_CG" for CNG), so its words alone are not taken
+     (``_dms_target``). A booking form or a vehicle invoice that names a SKU
+     later replaces it, as it replaces any automatic pin.
 
 Price never picks a variant, fuel, gearbox, Private/Commercial or EV/ICE.
 Automatic pins are TENTATIVE (``journey_products.match_basis`` says how they
@@ -138,7 +136,7 @@ BASIS_LABELS = {
     BASIS_AUTO_INVOICE: "Set by the vehicle invoice (words and price agree)",
     BASIS_AUTO_LEGACY: "Matched automatically before 20 Oct 2026 -- to be re-checked",
     BASIS_AUTO_UNCONFIRMED: "Matched automatically, but the documents do not name it -- PC to confirm or set",
-    BASIS_AUTO_DMS: "Set from the dealership's DMS dump (the documents on file do not name one SKU)",
+    BASIS_AUTO_DMS: "Set from the dealership's DMS dump; the booking form's price agrees",
     BASIS_PC: "Confirmed by the PC",
     BASIS_TL: "Approved by the Team Lead",
 }
@@ -730,9 +728,10 @@ def invoice_ex_showroom(fields: dict[str, Any], document_type: str = "customer_i
 
 
 # ── the DMS dump (2026-11-29) ─────────────────────────────────────────────────
-# A dump row matched on one of these names the booking on its own; a mobile or a
-# name can be another booking of the same customer (live 2026-11-29: a BE 6 row
-# matched on the mobile to a MAXX HD booking).
+# A dump row matched on one of these names the booking on its own (kept on the
+# evidence for the Team Lead); a mobile or a name can be another booking of the
+# same customer (live 2026-11-29: a BE 6 row matched on the mobile to a MAXX HD
+# booking).
 _DMS_SURE_MATCH = frozenset({"BOOKING_NUMBER", "ENQUIRY_NUMBER", "CHASSIS"})
 _DMS_DOCUMENT_TYPE = {"BOOKING": "dms_booking_dump", "DELIVERY": "dms_delivery_dump"}
 
@@ -772,39 +771,35 @@ def _dms_readings(connection: Connection, *, tenant_id: str, journey_id: UUID) -
 def _dms_target(
     dms: list[tuple[dict[str, Any], WordResult]], bookings: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """The SKU the DMS sets, or None. Each row's words must name exactly one
-    SKU. A sure match stands by itself; a weaker one (mobile, name) only when
-    the booking form's own ex-showroom is that SKU's master price, or the
-    booking row and the delivery row name the same SKU. Rows that may set a
-    SKU and name different ones set nothing. The delivery row is the one
-    recorded when both name it (the vehicle delivered)."""
-    named = [(reading, res) for reading, res in dms if res.identified]
-    if not named:
-        return None
+    """The SKU the DMS sets, or None: a row's words name exactly one SKU AND
+    that SKU's master ex-showroom is the price the booking form quotes.
+
+    The price is what makes the DMS's words safe to take. The DMS prints its
+    own variant codes, and some carry a word the price list spells another
+    way or not at all: in the live dry run of 29 Nov 2026 "BE 6 / SPT TWO B59
+    R19 NCH" (a BE 6 SPORTEQ) word-matched the plain BE 6 Two, "AX5 PM MT
+    BS6.2_CG" (CNG) the petrol AX5, "CLASSIC S" the 5-seater for a booked
+    S 9-seater -- 41 of 159 rows, every one at another price than the booking
+    form's. The 113 whose price agreed are the ones set. The price picks
+    nothing: the words name the SKU and the price confirms it, as for a
+    booking form (AUTO_MATCHED).
+
+    A row whose customer name is not the Journey's is not read. Rows that
+    name different SKUs set nothing. The delivery row is the one recorded
+    when both name it (the vehicle delivered)."""
     offered = [b.get("exShowroom") for b in bookings if b.get("exShowroom") is not None]
-    by_sku: dict[str, set[str]] = {}
-    for reading, res in named:
-        by_sku.setdefault(str(res.row["product_sku_id"]), set()).add(str(reading.get("dumpKind")))
-    allowed: list[tuple[dict[str, Any], WordResult, str, str]] = []
-    for reading, res in named:
+    allowed: list[tuple[dict[str, Any], WordResult]] = []
+    for reading, res in dms:
+        if not res.identified or reading.get("nameAgrees") is False:
+            continue
         master = _to_decimal(res.row.get("master_ex_showroom"))
-        check = next((c for c in (price_check(master, o) for o in offered) if c == "MATCH"),
-                     "DIFFERS" if offered else "MISSING")
-        if reading.get("sure"):
-            why = "the match names the booking on its own"
-        elif reading.get("nameAgrees") is False:
-            continue
-        elif check == "MATCH":
-            why = "the booking form's ex-showroom is this SKU's master price"
-        elif len(by_sku[str(res.row["product_sku_id"])]) > 1:
-            why = "the booking and the delivery rows name the same SKU"
-        else:
-            continue
-        allowed.append((reading, res, check, why))
-    if len({str(res.row["product_sku_id"]) for _, res, _, _ in allowed}) != 1:
+        if any(price_check(master, o) == "MATCH" for o in offered):
+            allowed.append((reading, res))
+    if len({str(res.row["product_sku_id"]) for _, res in allowed}) != 1:
         return None
-    reading, res, check, why = min(allowed, key=lambda item: item[0].get("dumpKind") != "DELIVERY")
-    return {"reading": reading, "result": res, "check": check, "why": why}
+    reading, res = min(allowed, key=lambda item: item[0].get("dumpKind") != "DELIVERY")
+    return {"reading": reading, "result": res, "check": "MATCH",
+            "why": "its words name one SKU and the booking form's ex-showroom is that SKU's master price"}
 
 
 def _resolution_inputs(
@@ -2097,7 +2092,8 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
       pin is cleared and the PC gets MODEL_NOT_IDENTIFIED with the closest
       SKU of the named model;
     DMS_PIN -- no document names one SKU and the DMS dump row matched to the
-      Journey does (``_dms_target``, 2026-11-29): pinned AUTO_DMS_MATCHED; a
+      Journey does, at the booking form's price (``_dms_target``,
+      2026-11-29): pinned AUTO_DMS_MATCHED; a
       SKU the DMS set earlier follows what the DMS names now;
     NOT_IDENTIFIED -- no SKU and none named: MODEL_NOT_IDENTIFIED;
     SKIP -- nothing to resolve."""

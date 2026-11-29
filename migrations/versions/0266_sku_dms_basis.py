@@ -4,9 +4,9 @@ Product owner, 29 Nov 2026: "use DMS dump for model discovery". 616 of the live 
 2,838 bookings carried no SKU: the booking form's words did not name one (dealer shorthand,
 a model box misread, several SKUs fitting) and no document did. The DMS booking / delivery
 dump row matched to the booking names the vehicle in the dealership's own typed words; where
-those name exactly one SKU of the price list it is now set, as ``AUTO_DMS_MATCHED``
-(uc03_model_resolution, ladder step 5) -- tentative like every automatic SKU, replaced by a
-booking form or a vehicle invoice that names one.
+those name exactly one SKU of the price list, at the price the booking form quotes, it is now
+set as ``AUTO_DMS_MATCHED`` (uc03_model_resolution, ladder step 5) -- tentative like every
+automatic SKU, replaced by a booking form or a vehicle invoice that names one.
 
 Only the list of values ``journey_products.match_basis`` may hold changes.
 """
