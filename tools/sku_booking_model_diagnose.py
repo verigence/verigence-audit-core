@@ -999,6 +999,33 @@ def eighth_pass() -> None:
         print("verdicts:", j(dict(sorted(verdicts.items()))))
 
 
+# ── ninth pass: where the SKUs stand after the DMS job, and the job's own rows ──
+def ninth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        print(f"\n########## Ninth pass, Mahindra Orissa: {len(rows)} bookings after the DMS job")
+        print("SKU by how it was set:", j(dict(Counter(
+            str(r["match_basis"]) if r["product_sku_id"] else "NO SKU" for r in rows).most_common())))
+        dms_set = [r for r in rows if r["match_basis"] == "AUTO_DMS_MATCHED"]
+        replaced = [r for r in dms_set if isinstance(r["match_evidence"], dict) and r["match_evidence"].get("replaced")]
+        print(f"set from the DMS: {len(dms_set)}; of them replacing an earlier SKU: {len(replaced)}; "
+              f"price check on all: {j(dict(Counter(str((r['match_evidence'] or {}).get('priceCheck')) for r in dms_set)))}")
+        print("by the minute set (UTC):", j(dict(sorted(Counter(str(r["pin_updated"])[:15] + "0" for r in dms_set).items()))))
+        for job in c.execute(text("""
+            SELECT tag, status, requested_by, requested_at_utc, finished_at_utc, cardinality(reports) AS n, left(detail, 260) AS detail
+              FROM auditcore.p2_worker_jobs WHERE job_kind = 'DMS_SKU_DISCOVERY' ORDER BY requested_at_utc"""), {}).mappings():
+            print("job:", j({k: (str(v)[-70:] if k == "tag" else v) for k, v in dict(job).items()}))
+        open_tasks = c.execute(text("""
+            SELECT t.task_type, count(*) AS n FROM auditcore.p2_tasks t
+              JOIN auditcore.journey_products jp ON jp.tenant_id = t.tenant_id AND jp.journey_id = t.journey_id
+             WHERE t.tenant_id = :t AND jp.match_basis = 'AUTO_DMS_MATCHED'
+               AND t.task_status IN ('READY', 'IN_PROGRESS', 'RETURNED')
+               AND (t.task_type LIKE 'SKU%' OR t.title ILIKE '%model%' OR t.title ILIKE '%SKU%')
+             GROUP BY 1 ORDER BY 2 DESC"""), {"t": LIVE}).mappings().all()
+        print("open SKU / model tasks left on those bookings:", j([dict(x) for x in open_tasks]))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -1016,3 +1043,5 @@ if "7" in PASSES:
     seventh_pass()
 if "8" in PASSES:
     eighth_pass()
+if "9" in PASSES:
+    ninth_pass()
