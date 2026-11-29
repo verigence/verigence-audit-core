@@ -119,12 +119,8 @@ def _open_finding(c) -> bool:
 def test_the_dms_row_sets_the_sku_the_booking_form_could_not_name(journey):
     c = journey
     lx, _ax, _b6 = _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})  # fits LX and AX
-=======
     # "ZX9" is no word of the price list: the form names the model, not a SKU
     _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     _sync(c)
     assert _no_sku(c) and _open_finding(c)
 
@@ -138,11 +134,7 @@ def test_the_dms_row_sets_the_sku_the_booking_form_could_not_name(journey):
     evidence = v["match_evidence"]
     assert evidence["source"] == "DMS" and evidence["documentType"] == "dms_booking_dump"
     assert evidence["priceCheck"] == "MATCH" and evidence["documentExShowroom"] == "1400000"
-<<<<<<< HEAD
-    assert evidence["dms"]["matchBasis"] == "BOOKING_NUMBER" and evidence["bookingFormRead"] == "THAR"
-=======
     assert evidence["dms"]["matchBasis"] == "BOOKING_NUMBER" and evidence["bookingFormRead"] == "THAR / ZX9"
->>>>>>> claude/sku-price-picks-receipt-date
     assert not _open_finding(c)
     assert mr.BASIS_LABELS["AUTO_DMS_MATCHED"] == "Set from the dealership's DMS dump; the booking form's price agrees"
 
@@ -159,11 +151,7 @@ def test_the_dms_sets_nothing_when_no_booking_form_gives_a_price(journey):
 def test_any_match_is_taken_only_at_the_booking_forms_price(journey):
     c = journey
     lx, _ax, _b6 = _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1250000"})
-=======
     doc = _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1250000"})
->>>>>>> claude/sku-price-picks-receipt-date
     _dms_row(c, basis="BOOKING_NUMBER")
     _sync(c)
     assert _no_sku(c) and _open_finding(c)
@@ -177,11 +165,7 @@ def test_any_match_is_taken_only_at_the_booking_forms_price(journey):
 def test_a_sure_key_with_another_customers_name_sets_nothing(journey):
     c = journey
     _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
-=======
     _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     _dms_row(c, name=False)
     _sync(c)
     assert _no_sku(c)
@@ -191,11 +175,7 @@ def test_a_sure_key_with_another_customers_name_sets_nothing(journey):
 def test_a_superseded_dump_is_not_read(journey):
     c = journey
     _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
-=======
     _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     dump = _dms_row(c)
     c.execute(text("UPDATE auditcore.p2_dms_dumps SET status='SUPERSEDED' WHERE tenant_id=:t AND dump_id=:d"),
               {"t": c.tenant_id, "d": dump})
@@ -220,11 +200,7 @@ def test_the_dms_sku_stays_when_the_booking_form_reads_another_model(journey):
 def test_a_newer_dump_naming_another_sku_at_the_forms_price_moves_the_dms_sku(journey):
     c = journey
     lx, ax, _b6 = _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
-=======
     doc = _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     _dms_row(c, day="CURRENT_DATE - 3")
     _sync(c)
     assert _vehicle(c)["product_sku_id"] == lx
@@ -238,11 +214,7 @@ def test_a_newer_dump_naming_another_sku_at_the_forms_price_moves_the_dms_sku(jo
 def test_a_booking_form_that_names_a_sku_replaces_the_dms_sku(journey):
     c = journey
     lx, ax, _b6 = _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
-=======
     doc = _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     _dms_row(c)
     _sync(c)
     assert _vehicle(c)["product_sku_id"] == lx
@@ -296,12 +268,8 @@ def test_a_sku_the_forms_words_and_price_agree_on_is_not_revalidated_away(journe
 def test_a_sku_the_documents_do_not_name_is_confirmed_by_the_dms_at_the_forms_price(journey):
     c = journey
     lx, _ax, _b6 = _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})  # fits LX and AX
-=======
     # "ZX9" is no word of the price list: the form names the model, not a SKU
     _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     mr._pin_sku(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=lx,
                 method="MODEL_RESOLUTION_WORDS_V2", basis="AUTO_UNCONFIRMED", evidence={})
     _dms_row(c)
@@ -314,11 +282,7 @@ def test_a_sku_the_documents_do_not_name_is_confirmed_by_the_dms_at_the_forms_pr
 def test_a_sku_a_person_set_is_never_touched_by_the_dms(journey):
     c = journey
     _lx, ax, _b6 = _seed_price_list(c, _LIST)
-<<<<<<< HEAD
-    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
-=======
     _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
->>>>>>> claude/sku-price-picks-receipt-date
     mr._pin_human(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=ax,
                   method="MODEL_RESOLUTION_PC_PICK_V1", basis="PC_CONFIRMED", evidence={})
     _dms_row(c)
@@ -338,8 +302,6 @@ def test_a_dumps_match_queues_its_bookings_without_a_sku_once(journey):
     assert job["job_kind"] == JOB and job["reports"] == [str(c.journey_id)] and job["status"] == "PENDING"
     assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=dump, journey_ids=[str(c.journey_id)]) is False
     assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=uuid4(), journey_ids=[]) is False
-<<<<<<< HEAD
-=======
 
 
 def test_a_dms_code_fitting_two_skus_is_settled_by_the_booking_forms_price(journey):
@@ -409,4 +371,3 @@ def test_a_booking_date_on_file_is_never_replaced_by_a_receipts(journey):
     _receipt(c, "CURRENT_DATE - 30")
     today = c.execute(text("SELECT CURRENT_DATE")).scalar_one()
     assert (today - journey_pricing_date(c, tenant_id=c.tenant_id, journey_id=c.journey_id)).days == 10
->>>>>>> claude/sku-price-picks-receipt-date

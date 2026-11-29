@@ -47,15 +47,11 @@ one document with a variant or price from another):
      and price agree on, one a vehicle invoice set and one a person set are
      never replaced by the DMS.
 
-<<<<<<< HEAD
-Price never picks a variant, fuel, gearbox, Private/Commercial or EV/ICE.
-=======
 Price (2026-11-29, replacing "price never picks a variant"): when a
 document's words fit several SKUs, its own ex-showroom picks the one of them
 at that price (``_pick_by_price``). Two at the price, or none: nothing is
 picked and the PC is asked. The price never reaches past the SKUs the words
 fit.
->>>>>>> claude/sku-price-picks-receipt-date
 Automatic pins are TENTATIVE (``journey_products.match_basis`` says how they
 were made, ``match_evidence`` keeps the document, words and prices compared)
 and later evidence or a direct PC pick replaces them; a PC or TL decision is
@@ -813,15 +809,11 @@ def _dms_target(
     offered = [b.get("exShowroom") for b in bookings if b.get("exShowroom") is not None]
     allowed: list[tuple[dict[str, Any], WordResult]] = []
     for reading, res in dms:
-<<<<<<< HEAD
-        if not res.identified or reading.get("nameAgrees") is False:
-=======
         if reading.get("nameAgrees") is False:
             continue
         # The DMS's code fits two or more SKUs ("XUV 7XO AX7L DSL AT": 6- and 7-seater):
         # the one at the booking form's price is the one (``_pick_by_price``).
         if not res.identified and not _pick_by_price(res, offered):
->>>>>>> claude/sku-price-picks-receipt-date
             continue
         master = _to_decimal(res.row.get("master_ex_showroom"))
         if any(price_check(master, o) == "MATCH" for o in offered):

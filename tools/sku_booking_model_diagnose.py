@@ -1137,7 +1137,7 @@ def eleventh_pass() -> None:
                 print("    ", j(item))
 
 
-# ── twelfth pass: the price-pick and receipt-date rules as built, on EVERY booking: what the
+# ── twelfth pass: the price-pick and receipt-date rules as built (b2c8466), on EVERY booking: what the
 # ladder would decide now against the SKU on file. Read only ──
 def twelfth_pass() -> None:
     with engine.connect() as c:
