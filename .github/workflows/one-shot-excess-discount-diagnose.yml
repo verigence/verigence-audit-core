@@ -22,13 +22,19 @@ jobs:
   diagnose:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS: '4'
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       # Mahindra Orissa, the live Project.
       TENANT_ID: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      SCAN_SECONDS: '780'
+      SCAN_SECONDS: '900'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
