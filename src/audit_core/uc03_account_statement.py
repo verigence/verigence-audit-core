@@ -252,16 +252,41 @@ SCRAPPAGE_COD_KEY = "SCRAPPAGE_BONUS_COD"
 # amounts given; no GST is added to them.
 _DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (key, re.compile(pattern)) for key, pattern in (
-        ("CASH_DISCOUNT", r"(SCHEME DISCOUNT|CONSUMER OFFER|CONSUMER SCHEME)( .*)?"),
+        # "CONSUMER DISCOUNT" too (2026-11-29: left unmapped, the file held for it)
+        ("CASH_DISCOUNT", r"(SCHEME DISCOUNT|CONSUMER OFFER|CONSUMER SCHEME|CONSUMER DISCOUNT)( .*)?"),
         ("CORPORATE_PRIVILEGE", r"CORPORATE (DISCOUNT|OFFER)( .*)?"),
         # "EXCHANGE CLAIM" is the exchange bonus (product owner 2026-10-29, the
         # Aditya form; written "EXCHANNGE CLAIM" on it, and read "EXCHANNG
         # CLAIM"); "EXCHANGE LOYALITY" is the loyalty bonus misspelt.
         # "EXCHANGE LOYALLY BONUS" too (2026-11-05, the rows against the printed totals).
         ("EXCHANGE_BONUS", r"EXCHAN+GE? ?[ /] ?(LOYAL(I?TY|LY)|BONUS|CLAIM)( .*)?"),
-        ("ADDITIONAL_DISCOUNT", r"(OTHER DISCOUNT( ?\(IF ANY\))?|CASH DISCOUNT|ADDITIONAL DISCOUNT)( .*)?"),
+        # "DEALER DISCOUNT" is the dealer's own too (2026-11-29: left unmapped)
+        ("ADDITIONAL_DISCOUNT", r"(OTHER DISCOUNT( ?\(IF ANY\))?|CASH DISCOUNT|ADDITIONAL DISCOUNT|DEALER DISCOUNT)( .*)?"),
     )
 )
+# Aditya's form prints "Cash" among its payment rows, and the dealer writes on the row what it
+# is. Written as a benefit it is not money received (live 2026-11-29, the rows read as payments
+# across 1,231 NDCs: "Cash Bonus" 2, "Cash CR Note" 1, "Cash Dealer Discount" 1, "Cash Cash
+# Discount" 1, "Cash Loyalty" 1 -- each then asked for as a payment receipt that cannot exist, and
+# two of them the exact shortfall of the money against the NDC). A discount named on the row is
+# the dealer's own cash discount; a bonus, a loyalty or a credit note is a benefit whose type the
+# row does not say, counted as the statement's other discount (as the discount box's unnamed
+# rows are). Any other word on the row ("Cash PhonePe", "Cash deposit to bank", "Cash shortage")
+# leaves it what it was.
+_CASH_ROW = re.compile(r"CASH\b[ (:./-]*(?P<written>.+)")
+_WRITTEN_DISCOUNT = re.compile(r"\bDISC(OUNT)?\b")
+_WRITTEN_BENEFIT = re.compile(r"\b(BONUS|BONOUS|LOYALI?TY|CR\.? ?NOTE|CREDIT ?NOTE)\b")
+
+
+def _cash_row_benefit(label: str) -> str | None:
+    """The benefit a "Cash" payment row is written as: the discount type, or None when the row
+    is money (or anything else)."""
+    row = _CASH_ROW.fullmatch(label)
+    if row is None:
+        return None
+    if _WRITTEN_DISCOUNT.search(row["written"]):
+        return "ADDITIONAL_DISCOUNT"
+    return "OTHER_SCHEME" if _WRITTEN_BENEFIT.search(row["written"]) else None
 # The total the statement prints for what the customer owes (product owner,
 # 2026-10-26: every dealer's statement has one): "Net Value" (Aditya, Shivnath),
 # "NET RECEIVABLE (A+B)" (Utkal) -- and "Final price", which he also named.
@@ -780,6 +805,13 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             # type matches ("Loyalty Govt Corporate", "Accessory MR"): a
             # discount all the same, counted as the statement's other discount.
             give("DISCOUNT", "OTHER_SCHEME", amount, label)
+            continue
+        if (benefit := _cash_row_benefit(label)) is not None:
+            # "Cash Bonus", "Cash CR Note", "Cash Dealer Discount": a benefit written on the
+            # form's cash row, not money received. The dealer's own discount is one line with
+            # the "Other discount" row (the same figure written on both is one discount; two
+            # figures are left for a person, as any line read with two amounts).
+            give("DISCOUNT", benefit, amount, "" if benefit == "ADDITIONAL_DISCOUNT" else label)
             continue
         if _PRINTED_TOTAL.fullmatch(label):
             give("TOTAL", "printed_total", amount)

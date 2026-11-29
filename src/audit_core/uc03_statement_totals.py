@@ -168,6 +168,58 @@ def _difference(label: str, printed: Decimal, ways: list[Decimal]) -> dict[str, 
     return {"total": label, "printed": printed, "rows": nearest, "difference": printed - nearest}
 
 
+# How the form's own figures show it, for the reason shown to people.
+SHOWN_BY_NET_VALUE = "NET_VALUE"
+SHOWN_BY_TOTAL_RECEIPTS = "TOTAL_RECEIPTS"
+
+
+def discounts_after_net_value(fields: dict[str, Any], read: StatementRead, printed: Decimal) -> dict[str, Any] | None:
+    """Which of the discounts an NDC prints it gives AFTER its net value -- among its credits,
+    beside the money received -- so that the customer owes the net value less them. Shown by the
+    form's own figures only, never assumed from a row's name or side:
+
+    1. the net value: the charges as read, less some of the discounts (and the old vehicle where
+       the form deducts it), give the printed net value -- the other discounts are not in it;
+    2. where that cannot be followed (a charge row misread), the Total Receipts the form prints:
+       its payment rows as read plus some of the discounts give it -- the form counts those
+       discounts as credits, beside the money, so its net value is before them.
+
+    The fewest discounts that explain the figure. Returns ``{"keys", "amount", "shownBy"}``
+    (``keys`` empty: every discount is already in the net value), or None when the form's figures
+    show neither -- then the net value stands as printed.
+
+    Live 2026-11-29 (Mahindra Orissa, 780 NDCs with a net value): Aditya's form writes its "Other
+    discount (if any)" / "Cash discount" below the net value on 249 of 265 NDCs whose charges add
+    up (the scheme discount, in it on 155 of 156); (1) could be followed on 321 NDCs with
+    discounts, (2) alone on 160 more; where both could, they agreed on 213 of 230, and (1) stands.
+    Against the money on file, (1) turned 58 deliveries short of the NDC into agreeing with it and
+    3 agreeing into over; (2) 27 more into agreeing and none the other way."""
+    discounts = dict(list(read.discounts.items())[:_MAX_SPLIT])
+    if not discounts:
+        return None
+    given = sum(discounts.values(), Decimal(0))
+    charges = sum(read.components.values(), Decimal(0))
+    old = read.old_vehicle_value or Decimal(0)
+    keys = sorted(discounts)
+
+    def shown(outside: tuple[str, ...], by: str) -> dict[str, Any]:
+        return {"keys": outside, "amount": sum((discounts[k] for k in outside), Decimal(0)), "shownBy": by}
+
+    for size in range(len(keys) + 1):
+        for outside in itertools.combinations(keys, size):
+            taken_off = given - sum((discounts[k] for k in outside), Decimal(0))
+            if any(abs(printed - (charges - taken_off - o)) <= ADDS_UP_TOLERANCE for o in {Decimal(0), old}):
+                return shown(outside, SHOWN_BY_NET_VALUE)
+    total = _amount(fields.get("total_receipts"))
+    if total is None or total <= 0 or read.receipts <= 0:
+        return None
+    for size in range(len(keys) + 1):
+        for counted in itertools.combinations(keys, size):
+            if abs(total - (read.receipts + sum((discounts[k] for k in counted), Decimal(0)))) <= ADDS_UP_TOLERANCE:
+                return shown(counted, SHOWN_BY_TOTAL_RECEIPTS)
+    return None
+
+
 def _unnamed(read: StatementRead, side: str) -> list[Decimal]:
     """The amounts of the rows of one side the reader took into no line; none
     when there are too many to try."""

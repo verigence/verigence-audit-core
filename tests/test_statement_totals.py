@@ -23,6 +23,7 @@ from audit_core.uc03_statement_totals import (
     TASK_TYPE,
     cost_sheet_differences,
     describe,
+    discounts_after_net_value,
     statement_differences,
     sync_statement_totals,
 )
@@ -363,3 +364,43 @@ def test_the_copies_whose_charges_do_not_add_up_are_in_doubt(monkeypatch):
     monkeypatch.setattr(st, "copies_not_adding_up", lambda *a, **k: (2, copies))
     doubt = st.charges_in_doubt(None, tenant_id="t", journey_id=None)
     assert list(doubt) == ["a"] and "Net Value printed Rs 12,10,000" in doubt["a"]
+
+
+# ── which discounts an NDC gives after its net value (2026-11-29) ────────────
+_NDC = [
+    {"particulars_raw": "Ex-showroom price of vehicle", "debit_amount": "1000000"},
+    {"particulars_raw": "Insurance cost", "debit_amount": "40000"},
+    {"particulars_raw": "Registration cost", "debit_amount": "100000"},
+    {"particulars_raw": "Scheme Discount", "credit_amount": "20000"},
+    {"particulars_raw": "Corporate Discount", "credit_amount": "8000"},
+    {"particulars_raw": "Other Discount (if any)", "credit_amount": "5000"},
+    {"particulars_raw": "MR No 1", "credit_amount": "1107000"},
+]
+
+
+def _after(net: str, lines: list[dict] = _NDC, **fields) -> dict | None:
+    return discounts_after_net_value(fields, read_statement(lines), D(net))
+
+
+def test_the_net_value_shows_which_discounts_it_has_not_taken_off() -> None:
+    assert _after("1107000") == {"keys": (), "amount": D(0), "shownBy": "NET_VALUE"}  # all three in it
+    assert _after("1112000") == {"keys": ("ADDITIONAL_DISCOUNT",), "amount": D(5000), "shownBy": "NET_VALUE"}
+    assert _after("1120005") == {"keys": ("ADDITIONAL_DISCOUNT", "CORPORATE_PRIVILEGE"), "amount": D(13000),
+                                 "shownBy": "NET_VALUE"}  # within Rs 10
+    after = _after("1140000")  # the charges alone
+    assert after["amount"] == D(33000) and len(after["keys"]) == 3
+
+
+def test_the_old_vehicle_deducted_before_the_net_value_is_followed_too() -> None:
+    lines = [*_NDC, {"particulars_raw": "Less: Exchanged Vehicle", "credit_amount": "300000"}]
+    assert _after("812000", lines) == {"keys": ("ADDITIONAL_DISCOUNT",), "amount": D(5000), "shownBy": "NET_VALUE"}
+
+
+def test_a_net_value_the_charges_do_not_give_is_shown_by_the_total_receipts_or_not_at_all() -> None:
+    assert _after("1150000") is None  # no Total Receipts printed: nothing shown
+    assert _after("1150000", total_receipts="1112000") == {
+        "keys": ("ADDITIONAL_DISCOUNT",), "amount": D(5000), "shownBy": "TOTAL_RECEIPTS"}
+    assert _after("1150000", total_receipts="1107000") == {"keys": (), "amount": D(0), "shownBy": "TOTAL_RECEIPTS"}
+    assert _after("1150000", total_receipts="1111111") is None  # fits no way of adding them
+    assert _after("1150000", [row for row in _NDC if "Discount" not in row["particulars_raw"]],
+                  total_receipts="1107000") is None  # no discount rows: nothing to place
