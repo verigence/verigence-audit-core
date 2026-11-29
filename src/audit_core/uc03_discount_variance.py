@@ -44,7 +44,6 @@ from audit_core.security_authorization import (
     get_security_authorization_client,
 )
 from audit_core.uc03_p2_access import authorize_p2
-from audit_core.uc03_p2_journey360 import _dec
 from audit_core.uc03_p2_journey_classification import LABELS as _DEAL_TYPE_LABELS
 
 router = APIRouter(prefix="/p2/v1/tenants/{tenant_id}", tags=["uc03-phase2-discount-variance"])
@@ -55,23 +54,6 @@ OVER, UNDER, UNKNOWN, KIT_AS_CASH = dg.OVER, dg.UNDER, dg.UNKNOWN, dg.KIT_AS_CAS
 IF_NOT_INHOUSE = dg.IF_NOT_INHOUSE
 FIGURES_DISAGREE = dg.FIGURES_DISAGREE
 READING_IN_DOUBT = dg.READING_IN_DOUBT
-
-
-def _vehicle_price_read(view: dict[str, Any]) -> bool:
-    for group in view.get("categories") or []:
-        for row in group.get("components") or []:
-            if row.get("key") == "ex_showroom_price":
-                return _dec(row.get("current")) is not None
-    return False
-
-
-def _tallied(view: dict[str, Any]) -> bool:
-    summary = view.get("summary") or {}
-    if summary.get("billedSource") == "ACCOUNT_STATEMENT":
-        # The account statement is this Project's source of truth: no vehicle
-        # invoice is read into its Deal, so none is required here.
-        return True
-    return bool(summary.get("vehicleInvoiceOnFile")) and _vehicle_price_read(view)
 
 
 def _readings(row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -98,19 +80,19 @@ def _offer(row: dict[str, Any], item: dict[str, Any], kit_row: dict[str, Any] | 
 def discount_variance_rows(view: dict[str, Any], in_doubt: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """The discounts of this Deal given above or below their entitlement.
 
-    Read exactly as the EXCESS_DISCOUNT and KIT_GIVEN_AS_CASH rules read them
-    (``uc03_discount_given.assess``): a line nothing gives a figure on is not
-    a discount; a line with no master to compare with is ENTITLEMENT_UNKNOWN
-    with the reason, never zero; the part of a consumer offer the unused
-    accessories kit covers is KIT_AS_CASH, and only what is above the
-    entitlement and the kit is OVER_ENTITLEMENT (product owner 2026-11-06).
+    Read exactly as the EXCESS_DISCOUNT rule, the Deal's tag and the Audit
+    Summary read them (``uc03_discount_given.assess_view``, the one judgment):
+    a line nothing gives a figure on is not a discount; a line with no master
+    to compare with is ENTITLEMENT_UNKNOWN with the reason, never zero; a
+    consumer offer above the scheme's cash is OVER_ENTITLEMENT, except the part
+    the deal charges for and takes off in kind (product owner 2026-11-29).
     ``invoice`` keeps its name for the screens and is the amount given;
     ``givenDocument`` says which document it came from."""
-    if not _tallied(view) or not dg.standards_known(view):
+    if not dg.tallied(view) or not dg.standards_known(view):
         return []
     rows: list[dict[str, Any]] = []
     kit_row = next((r for r in view.get("discounts") or [] if r.get("key") == dg.KIT_KEY), None)
-    for item in dg.assess(view.get("discounts") or [], in_doubt):
+    for item in dg.assess_view(view, in_doubt):
         if item["status"] == "WITHIN" or (item["status"] == UNKNOWN and item["given"] <= 0):
             continue
         row = item["row"]
