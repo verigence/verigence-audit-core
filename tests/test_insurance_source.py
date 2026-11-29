@@ -1,7 +1,8 @@
 """In-house or external insurance (product owner 2026-10-27): in-house when the
 policy carries the dealer's Agent / MISP code or a dealer invoice bills the
 premium; otherwise a PC task asks, with the code in the comment, and an in-house
-code is remembered for the dealer."""
+code is remembered for the dealer. The documents decide before the PC's answer
+(product owner 2026-11-29)."""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -301,8 +302,11 @@ def test_what_the_documents_show_is_known_whatever_the_pc_confirmed(engine, monk
         with engine.begin() as connection:
             set_tenant_context(connection, journey.tenant_id)
             decided = rule.resolve(connection, tenant_id=journey.tenant_id, journey_id=journey.journey_id)
-            assert (decided["source"], decided["decidedBy"]) == ("SELF", "PC")  # the PC's word still decides the Deal
-            return rule.document_verdict(connection, tenant_id=journey.tenant_id, journey_id=journey.journey_id)
+            shown = rule.document_verdict(connection, tenant_id=journey.tenant_id, journey_id=journey.journey_id)
+            # the PC's word decides the Deal only while the documents do not (2026-11-29)
+            assert (decided["source"], decided["decidedBy"]) == (
+                ("SELF", "PC") if shown is None else (shown["source"], "DOCUMENT"))
+            return shown
 
     monkeypatch.setattr(rule, "premium_on_dealer_statement", lambda *a, **k: None)
     monkeypatch.setattr(rule, "ndc_without_premium", lambda *a, **k: False)
@@ -312,7 +316,8 @@ def test_what_the_documents_show_is_known_whatever_the_pc_confirmed(engine, monk
     assert shown["source"] == "SELF" and "NDC charges no insurance premium" in shown["basis"]
     # The NDC charging the premium shows the opposite of what the PC marked.
     monkeypatch.setattr(rule, "premium_on_dealer_statement", lambda *a, **k: 27505.0)
-    assert verdict() == {"source": "INHOUSE", "basis": "The NDC charges the insurance premium (Rs 27,505)."}
+    assert verdict() == {"source": "INHOUSE", "basis": "The NDC charges the insurance premium (Rs 27,505).",
+                         "onPcWord": False}
 
 
 # The NDC's insurance row saying the customer arranged it (product owner
@@ -440,3 +445,120 @@ def test_own_written_where_the_amount_goes_is_self(engine, monkeypatch) -> None:
     decision = _sync(journey)
     assert (decision["source"], decision["decidedBy"]) == ("SELF", "DOCUMENT")
     assert '"Insurance amount: OWN"' in decision["basis"]
+
+
+# ── product owner 2026-11-29: the documents decide before the PC's answer ──
+def _pc_marked(journey, source: str) -> None:
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        connection.execute(
+            text("UPDATE auditcore.insurance_records SET insurance_source = :s, insurance_source_set_at_utc = now(), "
+                 "insurance_source_set_by_actor_id = 'pc-1' WHERE tenant_id = :t AND journey_id = :j"),
+            {"s": source, "t": journey.tenant_id, "j": journey.journey_id})
+
+
+def test_the_dealers_own_code_on_the_policy_outweighs_a_pc_who_marked_self(engine) -> None:
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _dealer_code(journey)
+    _policy(journey, misp_code=UTKAL_MISP, agent="MIBL")
+    _pc_marked(journey, "SELF")
+    decision = _sync(journey)
+    assert (decision["source"], decision["decidedBy"]) == ("INHOUSE", "DOCUMENT")
+    assert "MISP code" in decision["basis"] and "PC's confirmation (Self) is set aside" in decision["basis"]
+    assert decision["pcAnswer"]["source"] == "SELF" and decision["pcAnswer"]["agrees"] is False
+    assert decision["pcMayDecide"] is False
+
+
+def test_the_premium_on_the_ndc_outweighs_a_pc_who_marked_self(engine, monkeypatch) -> None:
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _policy(journey, agent_code="91063100000001")
+    _pc_marked(journey, "SELF")
+    monkeypatch.setattr(rule, "premium_on_dealer_statement", lambda *a, **k: 41250.0)
+    decision = _sync(journey)
+    assert (decision["source"], decision["decidedBy"]) == ("INHOUSE", "DOCUMENT")
+    assert "NDC charges the insurance premium" in decision["basis"] and decision["pcAnswer"]["agrees"] is False
+
+
+def test_an_ndc_read_with_no_premium_outweighs_a_pc_who_marked_inhouse(engine, monkeypatch) -> None:
+    """Live 2026-11-29: six in-house confirmations on policies without the dealer's code, the NDC
+    printing no insurance row. Neither of the product owner's two signs of the dealership is there."""
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _policy(journey, agent_code="91063100000001")
+    _pc_marked(journey, "INHOUSE")
+    monkeypatch.setattr(rule, "premium_on_dealer_statement", lambda *a, **k: None)
+    monkeypatch.setattr(rule, "ndc_without_premium", lambda *a, **k: True)
+    decision = _sync(journey)
+    assert (decision["source"], decision["decidedBy"]) == ("SELF", "DOCUMENT")
+    assert "PC's confirmation (in-house) is set aside" in decision["basis"]
+    assert decision["pcAnswer"]["agrees"] is False and decision["pcMayDecide"] is False
+
+
+def test_a_pc_the_documents_agree_with_is_shown_as_decided_by_the_documents(engine, monkeypatch) -> None:
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _policy(journey, agent_code="91063100000001")
+    _pc_marked(journey, "SELF")
+    monkeypatch.setattr(rule, "premium_on_dealer_statement", lambda *a, **k: None)
+    monkeypatch.setattr(rule, "ndc_without_premium", lambda *a, **k: True)
+    decision = _sync(journey)
+    assert (decision["source"], decision["decidedBy"]) == ("SELF", "DOCUMENT")
+    assert decision["pcAnswer"]["agrees"] is True and "set aside" not in decision["basis"]
+
+
+def _named_by_a_pc(journey, code: str) -> None:
+    """A code on record as the dealer's only because a PC's in-house answer named it."""
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        dealer_id = connection.execute(text("SELECT dealer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+                                       {"t": journey.tenant_id, "j": journey.journey_id}).scalar_one()
+        connection.execute(text("INSERT INTO auditcore.dealer_insurance_codes (tenant_id, dealer_id, normalized_code, "
+                                "code_as_entered, confirmed_by_actor_id, journey_id, task_id) "
+                                "VALUES (:t, :d, :n, :c, 'pc-9', :j, :k)"),
+                           {"t": journey.tenant_id, "d": dealer_id, "n": rule.normalize_code(code), "c": code,
+                            "j": uuid4(), "k": uuid4()})
+
+
+def test_a_code_a_pc_named_recognises_a_policy_but_gives_way_to_the_pc_on_the_booking(engine, monkeypatch) -> None:
+    """Live 2026-11-29: five of the eight codes on record came from PC answers, and four bookings a
+    PC later marked Self carried one. A PC's word about another policy is not a document."""
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _named_by_a_pc(journey, "BRK/2026/778899")
+    _policy(journey, agent_code="BRK/2026/778899")
+    monkeypatch.setattr(rule, "premium_on_dealer_statement", lambda *a, **k: None)
+    monkeypatch.setattr(rule, "ndc_without_premium", lambda *a, **k: True)
+    decision = _sync(journey)  # nobody answered on this booking: the named code still recognises it
+    assert (decision["source"], decision["decidedBy"]) == ("INHOUSE", "DOCUMENT")
+    assert "a PC's in-house answer named" in decision["basis"] and decision["pcMayDecide"] is True
+
+    _pc_marked(journey, "SELF")
+    decision = _sync(journey)
+    assert (decision["source"], decision["decidedBy"]) == ("SELF", "PC")
+    assert "the PC's confirmation on this booking decides" in decision["basis"] and decision["pcMayDecide"] is True
+
+    _pc_marked(journey, "INHOUSE")
+    decision = _sync(journey)
+    assert (decision["source"], decision["decidedBy"], decision["basis"]) == ("INHOUSE", "PC", None)
+
+
+def test_the_dealers_own_code_is_not_a_named_one(engine) -> None:
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _dealer_code(journey)
+    _named_by_a_pc(journey, "BRK/2026/778899")
+    with engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        dealer_id = connection.execute(text("SELECT dealer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+                                       {"t": journey.tenant_id, "j": journey.journey_id}).scalar_one()
+        assert rule.learned_dealer_codes(connection, tenant_id=journey.tenant_id, dealer_id=dealer_id) == \
+            {rule.normalize_code("BRK/2026/778899")}
+        assert len(rule.dealer_codes(connection, tenant_id=journey.tenant_id, dealer_id=dealer_id)) == 2
+
+
+def test_the_grid_tier_follows_the_documents_before_the_pc(engine, monkeypatch) -> None:
+    from audit_core.uc03_deal_reconciliation import _grid_tier
+
+    journey = create_p2_journey(engine, prefix="inssrc")
+    _dealer_code(journey)
+    _policy(journey, misp_code=UTKAL_MISP, agent="MIBL")
+    _pc_marked(journey, "SELF")
+    with engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        assert _grid_tier(connection, tenant_id=journey.tenant_id, journey_id=journey.journey_id) == "WITH_INSURANCE"

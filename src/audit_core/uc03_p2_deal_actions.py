@@ -399,6 +399,16 @@ def put_insurance_source(
 
     _auth(connection, tenant_id, journey_id, human_principal, authorization_client, _UPDATE)
     reason = (command.reason or "").strip()
+    # The documents decide before the PC (product owner 2026-11-29): an answer they contradict
+    # is not taken. What a document shows is changed by correcting its reading, not here.
+    from audit_core.uc03_insurance_source import document_verdict
+
+    verdict = document_verdict(connection, tenant_id=tenant_id, journey_id=journey_id)
+    if verdict is not None and not verdict.get("onPcWord") and verdict["source"] != command.source:
+        shown = "in-house" if verdict["source"] == "INHOUSE" else "the customer's own (Self)"
+        raise HTTPException(status_code=409, detail=(
+            f"The documents show this insurance is {shown}: {verdict['basis']} The documents decide; "
+            "if a document was read wrongly, correct its reading."))
     if command.source == "SELF" and len(reason) < 5:
         raise HTTPException(status_code=422, detail="Say briefly how you know the customer arranged their own insurance.")
     set_insurance_source(
