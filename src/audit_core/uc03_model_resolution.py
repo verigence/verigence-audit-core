@@ -39,6 +39,13 @@ one document with a variant or price from another):
      ("SPT" for SPORTEQ, "_CG" for CNG), so its words alone are not taken
      (``_dms_target``). A booking form or a vehicle invoice that names a SKU
      later replaces it, as it replaces any automatic pin.
+     Revalidation ("do revalidation by system", same day): the same DMS SKU
+     at the booking form's price also replaces an automatic SKU no paper
+     confirms by its price -- the booking form's words naming another SKU at
+     another price than the form quotes (AUTO_PRICE_MISMATCH), or a SKU the
+     documents do not name (AUTO_UNCONFIRMED). A SKU the booking form's words
+     and price agree on, one a vehicle invoice set and one a person set are
+     never replaced by the DMS.
 
 Price never picks a variant, fuel, gearbox, Private/Commercial or EV/ICE.
 Automatic pins are TENTATIVE (``journey_products.match_basis`` says how they
@@ -734,6 +741,14 @@ def invoice_ex_showroom(fields: dict[str, Any], document_type: str = "customer_i
 # booking).
 _DMS_SURE_MATCH = frozenset({"BOOKING_NUMBER", "ENQUIRY_NUMBER", "CHASSIS"})
 _DMS_DOCUMENT_TYPE = {"BOOKING": "dms_booking_dump", "DELIVERY": "dms_delivery_dump"}
+# Revalidation by the system (product owner 2026-11-29: "do revalidation by
+# system"): the automatic SKUs the DMS may replace or confirm -- the ones no
+# paper confirms by its price. A SKU a booking form's words and price agree on
+# (AUTO_MATCHED), one a vehicle invoice set (AUTO_INVOICE_MATCHED) and one a
+# person set are never revalidated away: live, where the DMS's words differed
+# from such a SKU on a sure match, the paper's price was the SKU's own 63
+# times and the DMS variant's 13.
+_DMS_REVALIDATED = frozenset({BASIS_AUTO_DMS, BASIS_AUTO_PRICE_MISMATCH, BASIS_AUTO_UNCONFIRMED, BASIS_AUTO_LEGACY})
 
 
 def _dms_readings(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[dict[str, Any]]:
@@ -1838,8 +1853,9 @@ def _evaluate(
     bookings = _booking_readings(connection, tenant_id=tenant_id, journey_id=journey_id, state=state)
     invoices = _vehicle_invoice_readings(connection, tenant_id=tenant_id, journey_id=journey_id)
     # The DMS dump is read only where it may decide (2026-11-29): no SKU on
-    # the Journey, or the SKU it set earlier.
-    dms_may_decide = state.get("product_sku_id") is None or state.get("match_basis") == BASIS_AUTO_DMS
+    # the Journey, the SKU it set earlier, or an automatic SKU no paper
+    # confirms by its price (revalidation, ``_DMS_REVALIDATED``).
+    dms_may_decide = state.get("product_sku_id") is None or state.get("match_basis") in _DMS_REVALIDATED
     dms = _dms_readings(connection, tenant_id=tenant_id, journey_id=journey_id) if dms_may_decide else []
     if not bookings and not invoices and not dms:
         # No vehicle model read off the Booking Form, no vehicle invoice
@@ -2116,6 +2132,16 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
     if res is not None and res.identified and not ev.get("bookingDisagree"):
         master = _to_decimal(res.row.get("master_ex_showroom"))
         check = price_check(master, ev["booking"].get("exShowroom"))
+        dms_target = ev.get("dmsTarget")
+        if (check != "MATCH" and dms_target is not None
+                and str(dms_target["result"].row["product_sku_id"]) != str(res.row["product_sku_id"])):
+            # Revalidation (2026-11-29): the booking form's words name this
+            # SKU at another price than the form quotes, and the DMS names a
+            # SKU whose master price IS the form's price (live: "Maxx H.D 1.7
+            # LX" at Rs 10,11,500 is the DMS's "MAXX HD 1.7L LX", not the
+            # Rs 9,86,499 "1.7 LX"). Two records of the booking agree on the
+            # DMS's SKU; the words alone stand against the form's own price.
+            return {**plan, "action": "DMS_PIN", "dms": dms_target, "bookingWordsSku": res.row["sku_code"]}
         return {**plan, "action": "BOOKING_PIN", "check": check,
                 "basis": BASIS_AUTO_MATCHED if check == "MATCH" else BASIS_AUTO_PRICE_MISMATCH}
     if has_sku:
@@ -2125,12 +2151,15 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
         if legacy and not recheck_legacy:
             return {**plan, "action": "KEEP", "keepReason": "pinned before the 2026-10-20 rules (reresolve re-checks it)"}
         dms_target = ev.get("dmsTarget")
-        if state.get("match_basis") == BASIS_AUTO_DMS and dms_target is not None:
+        if state.get("match_basis") in _DMS_REVALIDATED and dms_target is not None:
             # The DMS set this SKU: it stays while the DMS names it (a booking
             # form read as another model does not clear it -- the DMS is the
             # dealership's own typed record), and follows the DMS when a newer
-            # dump names another.
-            if str(dms_target["result"].row["product_sku_id"]) == str(state["product_sku_id"]):
+            # dump names another. An automatic SKU the documents do not name
+            # (AUTO_UNCONFIRMED and the like) is revalidated the same way: the
+            # DMS's SKU at the booking form's price confirms or replaces it.
+            if (state.get("match_basis") == BASIS_AUTO_DMS
+                    and str(dms_target["result"].row["product_sku_id"]) == str(state["product_sku_id"])):
                 return {**plan, "action": "KEEP", "keepReason": "the DMS dump names it", "named": True}
             return {**plan, "action": "DMS_PIN", "dms": dms_target}
         contradiction = _booking_names_other_model(ev, state, inv)
@@ -2674,15 +2703,24 @@ def _apply_dms(
     }
     previous = state.get("product_sku_id")
     changed = previous is not None and str(previous) != str(row["product_sku_id"])
-    _pin_sku(connection, tenant_id=tenant_id, journey_id=journey_id, product_sku_id=row["product_sku_id"],
-             method=_DMS_SELECTION_METHOD, basis=BASIS_AUTO_DMS, evidence=evidence)
+    if changed:
+        evidence["replaced"] = {"sku": state.get("sku_code"), "basis": state.get("match_basis")}
+    if previous is None or changed or state.get("match_basis") != BASIS_AUTO_DMS:
+        _pin_sku(connection, tenant_id=tenant_id, journey_id=journey_id, product_sku_id=row["product_sku_id"],
+                 method=_DMS_SELECTION_METHOD, basis=BASIS_AUTO_DMS, evidence=evidence)
+    else:
+        _update_match(connection, tenant_id=tenant_id, journey_id=journey_id, basis=BASIS_AUTO_DMS, evidence=evidence)
     resolve_price_mismatch_tasks(connection, tenant_id=tenant_id, journey_id=journey_id, source="BOOKING",
                                  keep=set(), reason="The SKU is set from the DMS dump")
     resolve_not_confirmed_task(connection, tenant_id=tenant_id, journey_id=journey_id,
                                reason="The DMS dump names the SKU")
     if changed:
         _note_change(connection, tenant_id=tenant_id, journey_id=journey_id, state=state, new_sku=row["sku_code"],
-                     basis=BASIS_AUTO_DMS, why="A newer DMS dump names it", correlation_id=correlation_id)
+                     basis=BASIS_AUTO_DMS,
+                     why=("A newer DMS dump names it" if state.get("match_basis") == BASIS_AUTO_DMS else
+                          "Revalidated against the DMS dump: its words name this SKU at the booking form's price; "
+                          "the earlier SKU's master price is not the booking form's"),
+                     correlation_id=correlation_id)
     _resolve_open_flag(connection, tenant_id=tenant_id, journey_id=journey_id, correlation_id=correlation_id)
     _run_deal_reconciliation(connection, tenant_id=tenant_id, journey_id=journey_id, correlation_id=correlation_id,
                              raise_findings=raise_findings)
@@ -3432,10 +3470,13 @@ def dms_discovery_decision(connection: Connection, *, tenant_id: str, journey_id
         return None
     target = plan["dms"]
     reading, row = target["reading"], target["result"].row
+    if (state.get("match_basis") == BASIS_AUTO_DMS
+            and str(row["product_sku_id"]) == str(state.get("product_sku_id"))):
+        return None  # already the DMS's SKU
     booking = ev.get("booking") or {}
     return {
         "sku": row["sku_code"], "model": row.get("model_name"), "variant": row.get("variant_name"),
-        "was": state.get("sku_code"),
+        "was": state.get("sku_code"), "wasBasis": state.get("match_basis"),
         "dms": " / ".join(str(v) for v in (reading.get("model"), reading.get("variant")) if v),
         "dump": reading.get("dumpKind"), "dumpDate": reading.get("businessDate"),
         "match": reading.get("matchBasis"), "why": target["why"], "priceCheck": target["check"],

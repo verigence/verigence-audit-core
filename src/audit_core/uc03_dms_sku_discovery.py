@@ -9,7 +9,10 @@ the dump that names its vehicle is uploaded, and nothing else would look again.
 
 Worker job ``DMS_SKU_DISCOVERY``: tag ``<tenant_id>:<label>``; ``reports`` may list journey ids
 or journey references to limit it (a dump's match queues its own Journeys this way). Only
-bookings with no SKU, or with a SKU the DMS set earlier, that a current dump row is matched to.
+bookings a current dump row is matched to, with no SKU -- or, for revalidation ("do revalidation
+by system", same day), with an automatic SKU no paper confirms by its price: one the DMS set
+earlier, one whose price is not the booking form's, one the documents do not name. A SKU the
+booking form's words and price agree on, an invoice's and a person's are never read here.
 A DRY RUN (what would be set, nothing written) unless the label ends with "-commit". Safe to
 run again: a booking the DMS names no SKU for is read and left as it is.
 
@@ -38,7 +41,7 @@ _CANDIDATES_SQL = """
     FROM auditcore.journeys j
     LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
     WHERE j.tenant_id = :t
-      AND (jp.product_sku_id IS NULL OR jp.match_basis = 'AUTO_DMS_MATCHED')
+      AND (jp.product_sku_id IS NULL OR jp.match_basis IN ('AUTO_DMS_MATCHED', 'AUTO_PRICE_MISMATCH', 'AUTO_UNCONFIRMED', 'AUTO_LEGACY'))
       AND EXISTS (
         SELECT 1 FROM auditcore.p2_dms_dump_rows r
         JOIN auditcore.p2_dms_dumps d ON d.tenant_id = r.tenant_id AND d.dump_id = r.dump_id
@@ -71,7 +74,8 @@ def run_dms_sku_discovery(engine: Engine, tag: str, reports: list[str]) -> dict[
         journeys = [dict(r) for r in connection.execute(
             text(_CANDIDATES_SQL), {"t": tenant_id, "all": not only, "only": only}).mappings()]
     items: list[dict[str, Any]] = []
-    counts = {"read": 0, "set": 0, "wouldSet": 0, "notNamed": 0, "cancelled": 0, "failed": 0}
+    counts = {"read": 0, "set": 0, "wouldSet": 0, "corrected": 0, "wouldCorrect": 0, "notNamed": 0, "cancelled": 0,
+              "failed": 0}
     for journey in journeys:
         journey_id = UUID(str(journey["journey_id"]))
         try:
@@ -92,9 +96,9 @@ def run_dms_sku_discovery(engine: Engine, tag: str, reports: list[str]) -> dict[
                     item["written"] = bool(result.get("resolved") and result.get("source") == "DMS")
                     if result.get("error"):
                         item["error"] = f"{result.get('errorType')}: {result.get('errorMessage')}"
-                    counts["set" if item["written"] else "failed"] += 1
+                    counts[("corrected" if decision.get("was") else "set") if item["written"] else "failed"] += 1
                 else:
-                    counts["wouldSet"] += 1
+                    counts["wouldCorrect" if decision.get("was") else "wouldSet"] += 1
                 items.append(item)
         except Exception as error:  # one booking never stops the rest
             counts["failed"] += 1
@@ -115,7 +119,7 @@ def queue_for_dump(connection: Connection, *, tenant_id: str, dump_id: Any, jour
             SELECT j.journey_id FROM auditcore.journeys j
             LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
             WHERE j.tenant_id = :t AND CAST(j.journey_id AS text) = ANY(:js)
-              AND (jp.product_sku_id IS NULL OR jp.match_basis = 'AUTO_DMS_MATCHED')
+              AND (jp.product_sku_id IS NULL OR jp.match_basis IN ('AUTO_DMS_MATCHED', 'AUTO_PRICE_MISMATCH', 'AUTO_UNCONFIRMED', 'AUTO_LEGACY'))
         """),
         {"t": tenant_id, "js": sorted(set(journey_ids))})]
     if not waiting:
