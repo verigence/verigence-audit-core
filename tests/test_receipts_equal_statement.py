@@ -312,6 +312,7 @@ def test_a_bonus_written_on_the_cash_row_is_a_discount_not_money_received(journe
     ("CASH CR. NOTE", "OTHER_SCHEME"), ("Cash Credit Note", "OTHER_SCHEME"), ("Cash Loyalty", "OTHER_SCHEME"),
     ("Cash Dealer Discount", "ADDITIONAL_DISCOUNT"), ("CASH CASH DISCOUNT", "ADDITIONAL_DISCOUNT"),
     ("Dealer Discount", "ADDITIONAL_DISCOUNT"), ("Consumer Discount", "CASH_DISCOUNT"),
+    ("Cash (Exchange Bonus)", "EXCHANGE_BONUS"), ("CASH - CORPORATE DISCOUNT", "CORPORATE_PRIVILEGE"),
 ])
 def test_a_benefit_written_on_a_payment_row_is_read_as_the_benefit(label: str, benefit: str) -> None:
     read = read_statement([*CHARGES[:4], {"particulars_raw": label, "credit_amount": 7000}])

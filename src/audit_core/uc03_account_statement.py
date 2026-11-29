@@ -284,9 +284,13 @@ def _cash_row_benefit(label: str) -> str | None:
     row = _CASH_ROW.fullmatch(label)
     if row is None:
         return None
-    if _WRITTEN_DISCOUNT.search(row["written"]):
+    written = row["written"].strip(" ()")
+    named = next((key for key, pattern in _DISCOUNTS if pattern.fullmatch(written)), None)
+    if named is not None:
+        return named  # the benefit named in full: "Cash (Exchange Bonus)", "Cash Dealer Discount"
+    if _WRITTEN_DISCOUNT.search(written):
         return "ADDITIONAL_DISCOUNT"
-    return "OTHER_SCHEME" if _WRITTEN_BENEFIT.search(row["written"]) else None
+    return "OTHER_SCHEME" if _WRITTEN_BENEFIT.search(written) else None
 # The total the statement prints for what the customer owes (product owner,
 # 2026-10-26: every dealer's statement has one): "Net Value" (Aditya, Shivnath),
 # "NET RECEIVABLE (A+B)" (Utkal) -- and "Final price", which he also named.
@@ -808,10 +812,10 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             continue
         if (benefit := _cash_row_benefit(label)) is not None:
             # "Cash Bonus", "Cash CR Note", "Cash Dealer Discount": a benefit written on the
-            # form's cash row, not money received. The dealer's own discount is one line with
-            # the "Other discount" row (the same figure written on both is one discount; two
-            # figures are left for a person, as any line read with two amounts).
-            give("DISCOUNT", benefit, amount, "" if benefit == "ADDITIONAL_DISCOUNT" else label)
+            # form's cash row, not money received. A named benefit is one line with the form's
+            # own row for it (the same figure written on both is one discount; two figures are
+            # left for a person, as any line read with two amounts).
+            give("DISCOUNT", benefit, amount, label if benefit == "OTHER_SCHEME" else "")
             continue
         if _PRINTED_TOTAL.fullmatch(label):
             give("TOTAL", "printed_total", amount)
