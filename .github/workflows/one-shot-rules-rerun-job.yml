@@ -1,9 +1,9 @@
 name: One-shot checks run again for named bookings (DEV, writes on -commit)
 
-# RULES_RERUN worker job for the bookings in tools/jobs/rules-rerun-2026-11-26.txt: those whose
-# Excess Discount rows or dealer-grid tier moved (PR #972) and those with a receipt counted
-# twice (PR #973). Their checks are run again, forced. Dry run first (a label without "-commit"),
-# then committed. Prints the job's counts only.
+# RULES_RERUN worker job on the deliveries the money comparison is asked of, after PR #983 (the
+# NDC's discounts given after its net value): their checks are run again, forced, so a finding
+# the rule no longer makes is resolved. The deliveries are read at run time; none is named here.
+# Dry run first (a label without "-commit"), then committed. Prints the job's counts only.
 on:
   workflow_dispatch:
   push:
@@ -23,7 +23,7 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      LABEL: ndc-discounts-after-net-2026-11-29
+      LABEL: ndc-discounts-after-net-2026-11-29-commit
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
