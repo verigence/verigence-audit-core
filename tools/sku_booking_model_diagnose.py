@@ -1048,6 +1048,95 @@ def tenth_pass() -> None:
             f"{r['booked'] or 'no date'} {'delivery' if r['delivery'] else 'booking only'}" for r in rows).items()))))
 
 
+# ── eleventh pass: the November bookings with no SKU -- why the DMS dump did not set each ──
+def eleventh_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        journeys = c.execute(text("""
+            SELECT j.journey_id, j.journey_reference, j.dealer_id, b.booking_date, d.dealer_name
+              FROM auditcore.journeys j
+              JOIN auditcore.bookings b ON b.tenant_id = j.tenant_id AND b.journey_id = j.journey_id
+              JOIN auditcore.dealers d ON d.tenant_id = j.tenant_id AND d.dealer_id = j.dealer_id
+              LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
+             WHERE j.tenant_id = :t AND jp.product_sku_id IS NULL
+               AND b.booking_date >= DATE '2026-11-01' AND b.booking_date < DATE '2026-12-01'
+             ORDER BY b.booking_date"""), {"t": LIVE}).mappings().all()
+        last = {(str(r["dealer_id"]), r["dump_kind"]): r["last"] for r in c.execute(text("""
+            SELECT dealer_id, dump_kind, max(business_date) AS last FROM auditcore.p2_dms_dumps
+             WHERE tenant_id = :t AND status = 'ACTIVE' GROUP BY 1, 2"""), {"t": LIVE}).mappings()}
+        print(f"\n########## Eleventh pass, Mahindra Orissa: {len(journeys)} November bookings with no SKU")
+        print("newest current dump per dealer:", j({f"{r['dealer_name']} {k}": last.get((str(r['dealer_id']), k))
+                                                     for r in journeys for k in ("BOOKING", "DELIVERY")}))
+        aliases = mr._oem_model_aliases(c, oem_code="MAHINDRA")
+        buckets: Counter = Counter()
+        by_dealer: Counter = Counter()
+        examples: dict[str, list] = {}
+        for jn in journeys:
+            journey_id = UUID(str(jn["journey_id"]))
+            try:
+                if mr.booking_cancelled(c, tenant_id=LIVE, journey_id=journey_id):
+                    bucket = "cancelled booking"
+                    buckets[bucket] += 1
+                    continue
+                state = mr._pin_state(c, tenant_id=LIVE, journey_id=journey_id)
+                dms = mr._dms_readings(c, tenant_id=LIVE, journey_id=journey_id)
+                bookings = [b for b in mr._booking_readings(c, tenant_id=LIVE, journey_id=journey_id, state=state)
+                            if b.get("documentType") != "journey"]
+                offered = [b.get("exShowroom") for b in bookings if b.get("exShowroom") is not None]
+                form = " / ".join(str(v) for v in ((bookings[0].get("model"), bookings[0].get("variant")) if bookings else ()) if v)
+                item = {"ref": jn["journey_reference"], "booked": str(jn["booking_date"]), "form": form or None,
+                        "formPrice": str(offered[0]) if offered else None}
+                if not dms:
+                    newest = last.get((str(jn["dealer_id"]), "BOOKING"))
+                    bucket = ("1. no DMS row matched: booked after the dealer's newest booking dump" if newest is None or jn["booking_date"] > newest
+                              else "2. no DMS row matched, though the booking dump covers its date")
+                else:
+                    current = mr._current_rows(c, tenant_id=LIVE, journey_id=journey_id)
+                    if current.get("skipped"):
+                        bucket = f"3. DMS row matched, no price list for the date ({current.get('reason')})"
+                    else:
+                        registration = mr._journey_registration(c, tenant_id=LIVE, journey_id=journey_id)["category"]
+                        outcomes = []
+                        for reading in dms:
+                            res = mr._identify(current["rows"], reading, aliases=aliases, registration=registration)
+                            words = " / ".join(str(v) for v in (reading.get("model"), reading.get("variant")) if v)
+                            if reading.get("nameAgrees") is False:
+                                outcomes.append((6, "6. DMS row is another customer's name", words, None, None))
+                            elif not res.identified:
+                                variant = str(reading.get("variant") or "").strip()
+                                why = "the row gives no variant" if not variant else {
+                                    "AMBIGUOUS": "its words fit several SKUs", "REGISTRATION_UNKNOWN": "private or commercial not known",
+                                    "UNRECOGNISED_WORD": "a variant word the price list does not carry",
+                                    "CATEGORY_UNCERTAIN": "EV or ICE not certain", "NO_MODEL": "model word not recognised",
+                                    "NO_MATCH": "no SKU fits its words"}.get(res.status, res.status)
+                                outcomes.append((5, f"5. DMS words do not name one SKU: {why}", words,
+                                                 sorted({str(x.get('variant_name')) for x in res.candidates})[:4], res.detail.get("unrecognised")))
+                            else:
+                                master = mr._to_decimal(res.row.get("master_ex_showroom"))
+                                sku = f"{res.row.get('model_name')} / {res.row.get('variant_name')} @ {master}"
+                                if not offered:
+                                    outcomes.append((4, "4b. DMS names one SKU; the booking form's ex-showroom was not read", words, sku, None))
+                                elif any(mr.price_check(master, o) == "MATCH" for o in offered):
+                                    outcomes.append((0, "0. DMS names one SKU at the form's price (should be set)", words, sku, None))
+                                else:
+                                    outcomes.append((4, "4a. DMS names one SKU, at another price than the booking form's", words, sku, None))
+                        best = min(outcomes, key=lambda o: o[0])
+                        bucket = best[1]
+                        item.update({"dms": [o[2] for o in outcomes], "dmsSku": best[3], "unrecognised": best[4]})
+                buckets[bucket] += 1
+                by_dealer[f"{jn['dealer_name']}: {bucket[:2]}"] += 1
+                if len(examples.setdefault(bucket, [])) < 7:
+                    examples[bucket].append(item)
+            except Exception as exc:  # noqa: BLE001
+                buckets[f"failed: {type(exc).__name__}"] += 1
+        print("why not set:", j(dict(sorted(buckets.items()))))
+        print("by dealer and reason number:", j(dict(sorted(by_dealer.items()))))
+        for bucket, items in sorted(examples.items()):
+            print(f"  {bucket}")
+            for item in items:
+                print("    ", j(item))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -1069,3 +1158,5 @@ if "9" in PASSES:
     ninth_pass()
 if "A" in PASSES:
     tenth_pass()
+if "B" in PASSES:
+    eleventh_pass()
