@@ -94,6 +94,26 @@ def test_recheck_requests_reconcile_stage_and_checks(journey):
     assert "NATIVE:BOOKING" in response.json()["checks"]
 
 
+def test_the_deal_tab_takes_no_insurance_answer_the_documents_contradict(journey, monkeypatch):
+    """Product owner 2026-11-29: the documents decide before the PC."""
+    from audit_core import uc03_insurance_source as rule
+
+    monkeypatch.setattr(rule, "document_verdict", lambda *a, **k: {
+        "source": "INHOUSE", "basis": "The NDC charges the insurance premium (Rs 41,250).", "onPcWord": False})
+    client = TestClient(app, raise_server_exceptions=False)
+    base = f"/p2/v1/tenants/{journey.tenant_id}/journeys/{journey.journey_id}"
+    refused = client.put(f"{base}/insurance-source", json={"source": "SELF", "reason": "Own policy shown"})
+    assert refused.status_code == 409, refused.text
+    assert "The documents show this insurance is in-house" in refused.json()["detail"]
+    assert "NDC charges the insurance premium" in refused.json()["detail"]
+    agreed = client.put(f"{base}/insurance-source", json={"source": "INHOUSE"})
+    assert agreed.status_code == 200 and agreed.json()["decidedBy"] == "DOCUMENT"
+    # in-house only on a code a PC named: the PC on the booking may still say otherwise
+    monkeypatch.setattr(rule, "document_verdict", lambda *a, **k: {
+        "source": "INHOUSE", "basis": "The policy carries the dealer's Agent code X.", "onPcWord": True})
+    assert client.put(f"{base}/insurance-source", json={"source": "SELF", "reason": "Own policy shown"}).status_code == 200
+
+
 def test_insurance_source_is_inhouse_until_the_pc_says_self(journey):
     client = TestClient(app, raise_server_exceptions=False)
     base = f"/p2/v1/tenants/{journey.tenant_id}/journeys/{journey.journey_id}"
