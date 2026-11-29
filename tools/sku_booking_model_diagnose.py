@@ -386,3 +386,124 @@ with engine.connect() as c:
                 OR task_type ILIKE '%MODEL%' OR task_type ILIKE '%SKU%')
          ORDER BY journey_id, created_at_utc"""), {"t": LIVE, "ids": ids}).mappings():
         print("XUV300 task:", refs.get(str(t["journey_id"])), j({k: t[k] for k in t.keys() if k != "journey_id"}))
+
+
+# ── third pass: what the booking form's own ex-showroom says, measured against the SKUs an
+# invoice or a person already settled (the form's price equal to exactly one variant's master) ──
+from decimal import Decimal  # noqa: E402
+
+
+def price_view(c, row) -> dict | None:
+    """The form's quoted ex-showroom against the price list of its date: the variants priced
+    within Rs 2 of it, on the whole list and inside the model the form's words name."""
+    journey_id = UUID(str(row["journey_id"]))
+    state = mr._pin_state(c, tenant_id=LIVE, journey_id=journey_id)
+    ev = mr._evaluate(c, tenant_id=LIVE, journey_id=journey_id, state=state)
+    if ev.get("skipped"):
+        return {"skip": ev.get("reason")}
+    booking, res = ev.get("booking"), ev.get("bookingResult")
+    offered = mr._to_decimal((booking or {}).get("exShowroom"))
+    if booking is None or offered is None:
+        return {"skip": "no price on the form"}
+
+    def variants(rows) -> dict[tuple[str, str], dict]:
+        out = {}
+        for r in rows:
+            master = mr._to_decimal(r.get("master_ex_showroom"))
+            if master is not None and abs(master - offered) <= Decimal(2):
+                out[(str(r.get("model_name")), str(r.get("variant_name")))] = r
+        return out
+
+    whole = variants(ev["rows"])
+    named_rows = (res.candidates or res.model_rows) if res is not None else []
+    inside = variants(named_rows)
+    return {"booking": booking, "res": res, "offered": offered, "whole": whole, "inside": inside,
+            "status": res.status if res is not None else "-"}
+
+
+def shape(found: dict) -> str:
+    if not found:
+        return "no variant at that price"
+    if len(found) == 1:
+        return "exactly one variant"
+    return "several variants, one model" if len({m for m, _ in found}) == 1 else "several variants, several models"
+
+
+def same_sku(row, hit: dict) -> bool:
+    if str(hit.get("product_sku_id")) == str(row["product_sku_id"]):
+        return True
+    return (normalized_key(hit.get("model_name")) == normalized_key(row["sku_model"])
+            and normalized_key(hit.get("variant_name")) == normalized_key(row["sku_variant"]))
+
+
+with engine.connect() as c:
+    set_tenant_context(c, LIVE)
+    rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+    print("\n########## Third pass, Mahindra Orissa: the form's own price")
+    groups = {
+        "SETTLED (invoice-matched or set by a person)": [r for r in rows if r["product_sku_id"] and r["match_basis"] in
+                                                         ("AUTO_INVOICE_MATCHED", "PC_CONFIRMED", "TL_APPROVED")],
+        "NO SKU (paper names a vehicle)": [r for r in rows if not r["product_sku_id"] and papers(r["reads"])],
+        "PINNED AT ANOTHER PRICE (AUTO_PRICE_MISMATCH)": [r for r in rows if r["product_sku_id"]
+                                                          and r["match_basis"] == "AUTO_PRICE_MISMATCH"],
+        "UNCONFIRMED (AUTO_UNCONFIRMED)": [r for r in rows if r["product_sku_id"] and r["match_basis"] == "AUTO_UNCONFIRMED"],
+    }
+    for label, group in groups.items():
+        skipped: Counter = Counter()
+        whole_shape: Counter = Counter()
+        inside_shape: Counter = Counter()
+        by_status: Counter = Counter()
+        verdict_whole: Counter = Counter()
+        verdict_inside: Counter = Counter()
+        other_model: Counter = Counter()
+        wrong, moved = [], []
+        for r in group:
+            try:
+                view = price_view(c, r)
+            except Exception as exc:  # noqa: BLE001
+                skipped[f"failed: {type(exc).__name__}"] += 1
+                continue
+            if view.get("skip"):
+                skipped[str(view["skip"])] += 1
+                continue
+            whole, inside = view["whole"], view["inside"]
+            whole_shape[shape(whole)] += 1
+            inside_shape[shape(inside)] += 1
+            if len(whole) == 1:
+                by_status[view["status"]] += 1
+            words = f"{view['booking'].get('model')} / {view['booking'].get('variant')}"
+            if r["product_sku_id"]:
+                for found, verdict, keep in ((whole, verdict_whole, True), (inside, verdict_inside, False)):
+                    if len(found) != 1:
+                        continue
+                    hit = next(iter(found.values()))
+                    ok = same_sku(r, hit)
+                    verdict["same SKU as on the booking" if ok else "ANOTHER SKU than on the booking"] += 1
+                    if not ok and keep and len(wrong) < 30:
+                        wrong.append({"ref": r["journey_reference"], "form": words, "formPrice": view["offered"],
+                                      "byPrice": f"{hit.get('model_name')} / {hit.get('variant_name')}",
+                                      "onBooking": f"{r['sku_model']} / {r['sku_variant']}", "basis": r["match_basis"]})
+            if len(whole) == 1:
+                hit = next(iter(whole.values()))
+                named = {mr._nameplate(x.get("model_name")) for x in (view["res"].model_rows or view["res"].candidates or [])} \
+                    if view["res"] is not None else set()
+                plate = mr._nameplate(hit.get("model_name"))
+                if named and not any(plate in n or n in plate for n in named):
+                    other_model[f"form reads {'|'.join(sorted(named))}, price is a {plate}"] += 1
+                    if len(moved) < 25:
+                        moved.append({"ref": r["journey_reference"], "form": words, "formPrice": view["offered"],
+                                      "byPrice": f"{hit.get('model_name')} / {hit.get('variant_name')}",
+                                      "onBooking": f"{r['sku_model']} / {r['sku_variant']}" if r["product_sku_id"] else None})
+        print(f"\n== {label}: {len(group)}")
+        print("  not measured:", j(dict(skipped)))
+        print("  form price on the whole list:", j(dict(whole_shape)))
+        print("  form price inside the model its words name:", j(dict(inside_shape)))
+        print("  exactly one variant on the whole list, by what the words alone said:", j(dict(by_status)))
+        if verdict_whole or verdict_inside:
+            print("  that one variant (whole list) is:", j(dict(verdict_whole)))
+            print("  that one variant (inside the named model) is:", j(dict(verdict_inside)))
+        print("  the one variant is of another model than the form's words:", j(dict(other_model.most_common(30))))
+        for item in wrong:
+            print("   differs:", j(item))
+        for item in moved:
+            print("   other model by price:", j(item))
