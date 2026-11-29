@@ -751,21 +751,27 @@ def fifth_pass() -> None:
             fits = res.candidates or ([res.row] if res.row else [])
             fit_ids = {str(x.get("product_sku_id")) for x in fits}
             model_plates = {mr._nameplate(x.get("model_name")) for x in (res.model_rows or fits)}
+            has_variant = bool(str(d["variant"] or "").strip()) or len(raw_tokens(str(d["model"] or ""))) > 2
+            model_ok = bool(model_plates) and any(pinned_plate in p or p in pinned_plate for p in model_plates)
             if res.status == "IDENTIFIED" and res.row and same_sku(r, res.row):
                 verdict = "CONFIRMED: the DMS names the same SKU"
             elif pinned_id in fit_ids or any(same_sku(r, x) for x in fits):
                 verdict = "CONSISTENT: the DMS words fit several SKUs, this one among them"
-            elif model_plates and not any(pinned_plate in p or p in pinned_plate for p in model_plates):
+            elif model_plates and not model_ok:
                 verdict = "MODEL DIFFERS"
-            elif fits:
-                verdict = "VARIANT DIFFERS (same model)"
-            elif model_plates:
-                verdict = f"same model, DMS variant words not matched ({res.status})"
+            elif model_ok and not has_variant:
+                verdict = "MODEL AGREES: the DMS row gives no variant"
+            elif res.status == "IDENTIFIED" and res.row:
+                verdict = "VARIANT DIFFERS: the DMS names one other SKU of the model"
+            elif fits and res.status in ("AMBIGUOUS", "REGISTRATION_UNKNOWN"):
+                verdict = "VARIANT DIFFERS: the DMS words fit other SKUs of the model, not this one"
+            elif model_ok:
+                verdict = f"MODEL AGREES: DMS variant words not in the price list ({res.status})"
             else:
                 verdict = f"not comparable ({res.status})"
             verdicts.setdefault(kind, Counter())[verdict] += 1
             if "DIFFERS" in verdict:
-                by_basis.setdefault(kind, Counter())[f"{r['match_basis']}: {verdict.split(' (')[0]}"] += 1
+                by_basis.setdefault(kind, Counter())[f"{r['match_basis']}: {verdict.split(':')[0]} / {'sure match' if 'weaker' not in trust and 'DIFFERS' not in trust else 'weaker match'}"] += 1
                 evidence = r["match_evidence"] if isinstance(r["match_evidence"], dict) else {}
                 paper_price = mr._to_decimal(evidence.get("documentExShowroom"))
                 dms_masters = {mr._to_decimal(x.get("master_ex_showroom")) for x in fits}
@@ -778,9 +784,10 @@ def fifth_pass() -> None:
                     side = "paper price = the pinned SKU's master"
                 else:
                     side = "paper price = neither"
-                price_side[f"{kind} {verdict.split(' (')[0]}: {side}"] += 1
-                if len(differing) < 70:
+                price_side[f"{kind} {verdict.split(':')[0]}: {side}"] += 1
+                if len(differing) < 600:
                     differing.append({"ref": r["journey_reference"], "kind": kind, "verdict": verdict.split(" (")[0],
+                                      "dmsDate": str(d["business_date"]),
                                       "dms": f"{d['model']} / {d['variant']}", "match": trust,
                                       "dmsFits": sorted({f"{x.get('model_name')} / {x.get('variant_name')}" for x in fits})[:3],
                                       "onBooking": f"{r['sku_model']} / {r['sku_variant']}", "basis": r["match_basis"],
