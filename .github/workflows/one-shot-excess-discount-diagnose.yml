@@ -1,0 +1,70 @@
+name: One-shot Excess discount diagnose (live, read-only)
+
+# Read-only (SET TRANSACTION READ ONLY): what the Deal sheet, the Audit Summary and the
+# Excess Discount list each say about the discounts of the named bookings and of the
+# whole Project, and where they part. Never writes. No customer name in the log.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/diagnose-excess-discount-2911]
+    paths:
+      - '.github/workflows/one-shot-excess-discount-diagnose.yml'
+      - 'tools/one_shot/excess_discount_diagnose.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-excess-discount-diagnose
+  cancel-in-progress: true
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      # Mahindra Orissa, the live Project.
+      TENANT_ID: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
+      SCAN_SECONDS: '780'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          npm install --global @railway/cli
+
+      - name: Resolve the database connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/tmp/link.json
+          railway variable list --service "$AUDIT_SERVICE" --json >/tmp/audit-vars.json
+          raw="$(python - <<'PY'
+          import json
+          from pathlib import Path
+          variables = json.loads(Path('/tmp/audit-vars.json').read_text())
+          print(variables.get('DATABASE_PUBLIC_URL') or variables.get('DATABASE_URL') or '')
+          PY
+          )"
+          rm -f /tmp/audit-vars.json
+          [[ -n "$raw" ]] || { echo '::error::no DATABASE_URL on the service.'; exit 1; }
+          case "$raw" in
+            postgresql+psycopg://*) url="$raw" ;;
+            postgresql+asyncpg://*) url="postgresql+psycopg://${raw#postgresql+asyncpg://}" ;;
+            postgresql://*) url="postgresql+psycopg://${raw#postgresql://}" ;;
+            postgres://*) url="postgresql+psycopg://${raw#postgres://}" ;;
+            *) echo '::error::DATABASE_URL is not a PostgreSQL URL.'; exit 1 ;;
+          esac
+          echo "::add-mask::$url"
+          echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
+
+      - name: Deal, Audit Summary and Excess list, read-only
+        run: python tools/one_shot/excess_discount_diagnose.py
