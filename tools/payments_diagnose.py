@@ -1,142 +1,110 @@
-"""Read-only: the NDC forms read with no net value against their own figures and the money on
-file; the NDCs whose payment rows do not give their Total Receipts; the PC's insurance answers
-against what the documents show. Counts,
-type names and printed row words from a fixed vocabulary only (every other word is printed as *);
-no customer details, no references."""
+"""Read-only: the PC's insurance answers the documents contradict, each by what stands behind the
+two sides -- how the answer was given, whether the policy's codes were read, where the dealer's
+code came from, what the NDC's insurance row shows. Counts and type names only; no codes, no
+customer details, no references."""
 from __future__ import annotations
 
 import json
 import os
-import re
 from collections import Counter
-from decimal import Decimal
 
 from sqlalchemy import create_engine, text
 
-from audit_core import uc03_p2_audit_rules as rules
+from audit_core import uc03_insurance_source as insurance
 from audit_core.db import set_tenant_context
-from audit_core.uc03_account_statement import (
-    KIND_FORM,
-    _amount,
-    _copy_day,
-    combine_statements,
-    line_rows,
-    load_ledger_documents,
-    read_statement,
-    statement_kind,
-)
-from audit_core.uc03_statement_totals import discounts_after_net_value
+from audit_core.uc03_account_statement import line_rows, load_ledger_documents
 
 T = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"
 engine = create_engine(os.environ["DATABASE_URL"], connect_args={"options": "-c statement_timeout=300000"})
-ZERO = Decimal(0)
-VOCAB = frozenset(re.findall(r"\S+", """CASH BONUS DEALER DISCOUNT DISC CR DR CREDIT NOTE OFFER SCHEME BENEFIT MR NO RECEIVED PAID
-DEPOSIT DEPOSITED BANK ADVANCE BY CHEQUE ONLINE UPI NEFT RTGS AMOUNT AMT PAYMENT BOOKING DOWN BALANCE MARGIN MONEY RECEIPT
-RECEIPTS DATE LOYALTY EXCHANGE CORPORATE OTHER ADDITIONAL CONSUMER SPECIAL SUPPORT INSURANCE ACCESSORIES ACCESSORY RTO TCS EW
-RSA FASTAG REGISTRATION TAX ROAD EXTENDED WARRANTY TRANSFER IMPS CARD SHORTAGE SHORT EXCESS REFUND ADJUSTMENT JOURNAL DEBIT
-TOTAL GRAND NET VALUE PRICE FINANCE FINANCER D/O DO OF THE IF ANY OTHERS MISC CHARGES CHARGE HANDLING LOGISTIC TEMP PERMIT
-FITNESS VLTD GST CESS HYPOTHECATION INCENTIVE CLAIM SCRAPPAGE COD KIT FREE TO FROM AND ON FOR A/C DETAILS IN PAY VEHICLE OLD
-LESS ADD FEE FEES RECEIVABLE PAYABLE EX SHOWROOM SHOW ROOM INVOICE DUE COST GROSS FINAL SUB CUSTOMER LEDGER ACCOUNT STATEMENT
-OPENING CLOSING SALES SALE PURCHASE VOUCHER PARTICULARS BILL TRADE DELIVERY ORDER LOAN DISBURSEMENT DP EMI ONROAD AMOUNTS"""))
 
 
 def j(value):
     return json.dumps(value, default=str, sort_keys=True)
 
 
-def dec(value) -> Decimal:
-    try:
-        return Decimal(str(value)) if value not in (None, "") else ZERO
-    except Exception:  # noqa: BLE001
-        return ZERO
-
-
-def mask(label: str) -> str:
-    out: list[str] = []
-    for word in re.sub(r"[^A-Z/ ]", " ", label.upper()).split():
-        word = word if word in VOCAB else "*"
-        if not (word == "*" and out and out[-1] == "*"):
-            out.append(word)
-    return " ".join(out)[:44]
-
-
-def near(a: Decimal, b: Decimal, by: int = 100) -> bool:
-    return abs(a - b) <= by
-
-
-def band(gap: Decimal) -> str:
-    return "short by Rs 100 or more" if gap <= -100 else "over" if gap > 1 else "agrees"
+def basis_kind(basis: str) -> str:
+    for words, kind in (("policy carries the dealer", "dealer's code on the policy"),
+                        ("insurance dump", "policy in the dealer's insurance dump"),
+                        ("NDC charges the insurance premium", "NDC charges the premium"),
+                        ("dealer invoice bills", "dealer invoice bills the premium"),
+                        ("insurance row says", "NDC row says own"),
+                        ("charges no insurance premium", "NDC read, no premium on it")):
+        if words in basis:
+            return kind
+    return "other"
 
 
 with engine.connect() as c:
     c.execute(text("SET TRANSACTION READ ONLY"))
     set_tenant_context(c, T)
-    rows = c.execute(text("""
-        SELECT g.journey_id, split_part(d.dealer_name, ' ', 1) AS dealer, g.details
-        FROM auditcore.p2_stage_gate_state g
-        JOIN auditcore.journeys j ON j.tenant_id=g.tenant_id AND j.journey_id=g.journey_id
+    answered = c.execute(text("""
+        SELECT r.journey_id, r.insurance_source, r.agent_intermediary_code, r.misp_code, j.dealer_id,
+               split_part(d.dealer_name, ' ', 1) AS dealer,
+               (SELECT e.details->>'via' FROM auditcore.p2_activity_events e
+                 WHERE e.tenant_id=r.tenant_id AND e.journey_id=r.journey_id AND e.event_type='INSURANCE_SOURCE_SET'
+                 ORDER BY e.created_at_utc DESC LIMIT 1) AS via,
+               (SELECT k.completion_result FROM auditcore.p2_tasks k
+                 WHERE k.tenant_id=r.tenant_id AND k.journey_id=r.journey_id AND k.task_type='INSURANCE_SOURCE_CONFIRM'
+                   AND k.task_status='VERIFIED_COMPLETE' ORDER BY k.updated_at_utc DESC LIMIT 1) AS answer
+        FROM auditcore.insurance_records r
+        JOIN auditcore.journeys j ON j.tenant_id=r.tenant_id AND j.journey_id=r.journey_id
         JOIN auditcore.dealers d ON d.tenant_id=j.tenant_id AND d.dealer_id=j.dealer_id
-        WHERE g.tenant_id=:t AND g.stage_code='DELIVERY' AND g.gate_key='MONEY_EQUALS_BILLED'
-          AND COALESCE(g.details->>'state', '') <> 'NOT_A_DELIVERY'
-        ORDER BY md5(CAST(g.journey_id AS text))"""), {"t": T}).mappings().all()
-    no_total = [r for r in rows if "no net value" in str((r["details"] or {}).get("reason") or "")]
-    print("Diagnose NDCs compared with nothing (no net value):", len(no_total), j(Counter(r["dealer"] for r in no_total)))
-    standing, others, values, fits, would = Counter(), Counter(), Counter(), Counter(), Counter()
-    days = ("invoice_date", "delivery_date", "period_to")
-    for row in no_total:
-        dealer = row["dealer"]
+        WHERE r.tenant_id=:t AND r.insurance_source IS NOT NULL"""), {"t": T}).mappings().all()
+    codes = c.execute(text("""
+        SELECT dealer_id, normalized_code, journey_id, task_id, confirmed_by_actor_id,
+               (SELECT count(*) FROM auditcore.insurance_records r
+                 WHERE r.tenant_id=k.tenant_id AND (
+                   upper(regexp_replace(COALESCE(r.misp_code, ''), '[^A-Za-z0-9]', '', 'g')) = k.normalized_code OR
+                   upper(regexp_replace(COALESCE(r.agent_intermediary_code, ''), '[^A-Za-z0-9]', '', 'g')) = k.normalized_code)) AS policies
+        FROM auditcore.dealer_insurance_codes k WHERE k.tenant_id=:t"""), {"t": T}).mappings().all()
+    print("Diagnose dealer insurance codes on record:", len(codes), j(Counter(
+        ("learned from a PC answer" if r["task_id"] or r["journey_id"] else "entered as the dealer's")
+        + (" / on 10 or more policies" if r["policies"] >= 10 else " / on 2-9 policies" if r["policies"] >= 2
+           else " / on 1 policy" if r["policies"] == 1 else " / on no policy") for r in codes)))
+    by_code = {(str(r["dealer_id"]), str(r["normalized_code"])): r for r in codes}
+    inhouse_side, self_side = Counter(), Counter()
+    for row in answered:
         try:
             with c.begin_nested():
-                documents = load_ledger_documents(c, tenant_id=T, journey_id=row["journey_id"])
-                parsed = [(d, line_rows(d["fields"].get("line_items"))) for d in documents]
-                forms = [(d, lines) for d, lines in parsed if statement_kind(lines) == KIND_FORM]
-                read, copies = combine_statements(forms)
-                if read is None or copies.primary is None:
-                    standing[f"{dealer} / no form stands"] += 1
+                verdict = insurance.document_verdict(c, tenant_id=T, journey_id=row["journey_id"])
+                pc = "INHOUSE" if str(row["insurance_source"]).upper() == "INHOUSE" else "SELF"
+                if verdict is None or verdict["source"] == pc:
                     continue
-                primary = copies.primary
-                used = {id(d) for d in copies.used}
-                own = read_statement({id(d): lines for d, lines in forms}[id(primary)])
-                standing[f"{dealer} / standing copy: {'full' if 'ex_showroom_price' in own.components else 'a page'}, "
-                         f"{len(forms)} form(s) on file, payment rows {'yes' if own.receipts else 'no'}"] += 1
-                primary_day = _copy_day(primary["fields"], days)
-                found = []
-                for document, lines in parsed:
-                    if document is primary:
-                        continue
-                    net = _amount(document["fields"].get("net_value"))
-                    if net in (None, ZERO) or net < 0:
-                        continue
-                    kind = statement_kind(lines)
-                    its = read_statement(lines) if kind == KIND_FORM else None
-                    day = _copy_day(document["fields"], days)
-                    when = ("no date on one of them" if day is None or primary_day is None else
-                            "same day" if day == primary_day else "older" if day < primary_day else "newer")
-                    full = bool(its) and "ex_showroom_price" in its.components
-                    others[f"{dealer} / net value on a {kind} copy, {'full' if full else 'a page'}, "
-                           f"{'in use' if id(document) in used else 'not in use'}, {when} than the standing copy"] += 1
-                    found.append(net)
-                distinct = sorted({int(n) for n in found})
-                values[f"{dealer} / other copies print {len(distinct)} different net value(s)"] += 1
-                if len(distinct) != 1:
-                    continue
-                net = Decimal(distinct[0])
-                after = discounts_after_net_value(primary["fields"], read, net) if read.discounts else None
-                charges = sum(read.components.values(), ZERO)
-                old = read.old_vehicle_value or ZERO
-                agrees = (after is not None and after["shownBy"] == "NET_VALUE") or (
-                    not read.discounts and any(abs(net - charges + o) <= 10 for o in {ZERO, old}))
-                fits[f"{dealer} / the standing reading's charges {'give' if agrees else 'do NOT give'} that net value"] += 1
-                facts = rules._Facts(c, T, row["journey_id"])
-                on_file = dec(facts.money.get("total"))
-                billed = net - (after["amount"] if after else ZERO)
-                gap = on_file - billed
-                would[f"{dealer} / charges {'give' if agrees else 'do not give'} it / money on file "
-                      + ("short by Rs 100 or more" if gap <= -100 else "over" if gap > 1 else "agrees")] += 1
+                policy_codes = [insurance.normalize_code(row[k]) for k in ("misp_code", "agent_intermediary_code") if row[k]]
+                read = "policy codes read" if policy_codes else "no code read on the policy"
+                via = str(row["via"] or "?")
+                if pc == "INHOUSE":
+                    written = [insurance.normalize_code(x) for x in ((row["answer"] or {}).get("codes") or [])]
+                    known = insurance.dealer_codes(c, tenant_id=T, dealer_id=row["dealer_id"])
+                    elsewhere = [w for w in written if w in known and (
+                        (r := by_code.get((str(row["dealer_id"]), w))) is not None
+                        and (str(r["journey_id"]) != str(row["journey_id"]) or r["policies"] >= 2))]
+                    code = ("the code the PC wrote is the dealer's, known from other policies" if elsewhere else
+                            "the code the PC wrote is known only from this answer" if any(w in known for w in written) else
+                            "the code the PC wrote is not on record as the dealer's" if written else "no code written")
+                    rows_ = []
+                    for document in load_ledger_documents(c, tenant_id=T, journey_id=row["journey_id"]):
+                        for line in line_rows(document["fields"].get("line_items")):
+                            label = " ".join(str(line.get("particulars_raw") or "").upper().split())
+                            if label.startswith("INSURANCE"):
+                                amount = line.get("debit_amount") or line.get("credit_amount") or line.get("amount")
+                                rows_.append("with an amount" if insurance._dec(amount) else "with no amount")
+                    ndc = ("NDC has an insurance row " + (" and ".join(sorted(set(rows_))))) if rows_ else "NDC has no insurance row"
+                    inhouse_side[f"{row['dealer']} / via {via} / {read} / {code} / {ndc}"] += 1
+                else:
+                    kind = basis_kind(verdict["basis"])
+                    detail = ""
+                    if kind == "dealer's code on the policy":
+                        hit = next((by_code.get((str(row["dealer_id"]), p)) for p in policy_codes
+                                    if (str(row["dealer_id"]), p) in by_code), None)
+                        if hit is None:
+                            detail = " / read a character or two off the dealer's code"
+                        else:
+                            detail = (" / code " + ("learned from a PC answer" if hit["task_id"] or hit["journey_id"] else "entered as the dealer's")
+                                      + (", on 10 or more policies" if hit["policies"] >= 10 else ", on 2-9 policies"
+                                         if hit["policies"] >= 2 else ", on this policy only"))
+                    self_side[f"{row['dealer']} / via {via} / documents: {kind}{detail}"] += 1
         except Exception as error:  # noqa: BLE001
-            standing[f"error {type(error).__name__}"] += 1
-    print("Diagnose no net value, the standing copy:", j(dict(sorted(standing.items()))))
-    print("Diagnose no net value, a net value on another copy:", j(dict(sorted(others.items()))))
-    print("Diagnose no net value, how many values:", j(dict(sorted(values.items()))))
-    print("Diagnose no net value, against the standing reading:", j(dict(sorted(fits.items()))))
-    print("Diagnose no net value, if that net value were compared:", j(dict(sorted(would.items()))))
+            self_side[f"error {type(error).__name__}"] += 1
+    print("Diagnose PC said in-house, documents show Self:", j(dict(sorted(inhouse_side.items()))))
+    print("Diagnose PC said Self, documents show in-house:", j(dict(sorted(self_side.items()))))
