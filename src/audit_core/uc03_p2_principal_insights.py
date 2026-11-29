@@ -100,6 +100,11 @@ AGE_BANDS: tuple[tuple[str, int, int], ...] = (
     ("90–179 days", 90, 180), ("180 days and above", 180, 10**6),
 )
 _AGE_AT_SALE = ("invoice", "delivery")
+# The localities of a PIN code named on the outreach map and table.
+LOCALITIES_SHOWN = 6
+# A month with fewer units than this is too thin to measure a change or a share from
+# (the programme's first, part month).
+MARKET_MIN_UNITS = 50
 _PRODUCT_KEYS = tuple(key for key, _label, _how in ins.PRODUCTS)
 _SEGMENTS = {"PV": "PV", "EV": "PV", "CV": "CV"}
 MARKET_FILE = Path(__file__).parent / "p2_templates" / "market_retail.json"
@@ -175,17 +180,28 @@ def _same_person(a: str, b: str) -> bool:
     return False
 
 
-def fold_names(read: Iterable[str], known: Iterable[str]) -> dict[str, str]:
-    """Each name key read off a form -> the DMS's key for the same person, where exactly one
-    DMS name is the same name; a name that matches none, or more than one, stays as read."""
+def fold_names(read: dict[str, int], known: Iterable[str]) -> dict[str, str]:
+    """Each name key read off a form (with how many Journeys carry it) -> the key it is counted
+    under. The DMS's key for the same person where exactly one DMS name is the same name; else
+    the one commoner spelling of the same name among the names read; a name that matches none,
+    or more than one, stays as read -- never guessed."""
     known_keys = sorted({k for k in known if k})
     out: dict[str, str] = {}
-    for key in {k for k in read if k}:
+    for key in (k for k in read if k):
         if key in known_keys:
             out[key] = key
             continue
         matches = [k for k in known_keys if _same_person(key, k)]
+        if not matches:
+            matches = [k for k, n in read.items() if k and k != key and n > read[key] and _same_person(key, k)]
         out[key] = matches[0] if len(matches) == 1 else key
+    # A spelling folded into one that is itself folded ends at the same name.
+    for key, target in list(out.items()):
+        seen = {key}
+        while out.get(target, target) != target and target not in seen:
+            seen.add(target)
+            target = out[target]
+        out[key] = target
     return out
 
 
@@ -357,10 +373,10 @@ def load_extras(
             spelled[fact["consultantKey"]][re.sub(r"\s+", " ", read_names[jid]).strip().title()] += 1
 
     # A name read off a form, under the DMS's spelling of the same person at that dealership.
-    by_dealer: dict[str, set[str]] = defaultdict(set)
+    by_dealer: dict[str, Counter[str]] = defaultdict(Counter)
     for fact in facts:
         if fact["consultantFrom"] == "FORM":
-            by_dealer[fact["dealerId"] or ""].add(fact["consultantKey"])
+            by_dealer[fact["dealerId"] or ""][fact["consultantKey"]] += 1
     folded = {dealer: fold_names(keys, known.get(dealer, {})) for dealer, keys in by_dealer.items()}
     for fact in facts:
         key = fact["consultantKey"]
@@ -369,7 +385,8 @@ def load_extras(
         if fact["consultantFrom"] == "FORM":
             key = folded[fact["dealerId"] or ""].get(key, key)
             if key != fact["consultantKey"]:
-                fact["consultantKey"], fact["consultantFrom"] = key, "FORM_AS_DMS"
+                fact["consultantKey"] = key
+                fact["consultantFrom"] = "FORM_AS_DMS" if key in known.get(fact["dealerId"] or "", {}) else "FORM_FOLDED"
         fact["consultant"] = spelled[key].most_common(1)[0][0] if spelled.get(key) else key.title()
 
 
@@ -662,7 +679,8 @@ def consultants_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "basis": {
             "deliveries": len(deliveries), "named": named, "notNamed": len(deliveries) - named,
-            "fromDms": sources["DMS"], "fromForm": sources["FORM"], "formAsDms": sources["FORM_AS_DMS"],
+            "fromDms": sources["DMS"], "fromForm": sources["FORM"] + sources["FORM_FOLDED"],
+            "formAsDms": sources["FORM_AS_DMS"],
             "listedFrom": CONSULTANT_MIN, "consultantsListed": len(listed),
             "consultantsWithFew": len(few), "deliveriesWithFew": sum(len(m) for m in few),
         },
@@ -675,8 +693,9 @@ def consultants_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
         "notes": [
             ("The sales consultant is the DMS booking dump's consultant on the Journey's own booking; where the "
              "booking is not in a dump, the sales person read from the booking form or docket. A name read off "
-             "a form is put under the DMS's spelling at the same dealership only when it is plainly the same "
-             "name; otherwise it stays as read, so a handwritten name can still appear under two spellings."),
+             "a form is put under the DMS's spelling at the same dealership (else under the commoner spelling "
+             "read there) only when it is plainly the same name; otherwise it stays as read, so a handwritten "
+             "name can still appear under two spellings."),
             (f"A consultant is listed from {CONSULTANT_MIN} deliveries in the period; the others are counted "
              "together above the table."),
             ("Index is the discount a consultant gave over what the same models get across the network "
@@ -808,17 +827,17 @@ def outreach_report(
         if r["pin"]:
             entry = pin_rows.setdefault(r["pin"], {
                 "key": r["pin"], "label": r["pin"], "district": place["district"], "bookings": 0, "invoiced": 0,
-                "localities": place.get("localities") or [], "byDealer": Counter()})
+                "localities": (place.get("localities") or [])[:LOCALITIES_SHOWN], "byDealer": Counter()})
             entry["bookings"] += 1
             entry["invoiced"] += r["invoiced"]
             entry["byDealer"][r["dealer"]] += 1
         if r["pin"] or place["districtKey"]:
-            key = (r["pin"], place["districtKey"], r["outletId"] or r["outlet"], r["model"])
+            key = (r["pin"], place["districtKey"], r["outletId"] or r["outlet"])
             cell = cells.setdefault(key, {
                 "pin": r["pin"], "onMap": place["onMap"], "district": place["district"],
                 "dealerId": r["dealerId"], "dealer": r["dealer"], "outletId": r["outletId"], "outlet": r["outlet"],
-                "model": r["model"], "journeys": 0, "delivered": 0, "deals": 0,
-                "products": dict.fromkeys(_PRODUCT_KEYS, 0)})
+                # The DMS writes a model description per variant: no model split on this map.
+                "model": None, "journeys": 0, "delivered": 0, "deals": 0, "products": {}})
             cell["journeys"] += 1
             cell["delivered"] += 1 if r["invoiced"] else 0
 
@@ -858,9 +877,9 @@ def outreach_report(
         "fuels": table(lambda r: r["fuel"]),
         "map": {
             "boundaries": outlines or [],
-            "cells": sorted(cells.values(), key=lambda c: (c["pin"] or "", c["district"] or "", c["outlet"] or "",
-                                                          c["model"] or "")),
-            "localities": {p["row"]["pin"]: p["localities"] for p in places if p["row"]["pin"] and p.get("localities")},
+            "cells": sorted(cells.values(), key=lambda c: (c["pin"] or "", c["district"] or "", c["outlet"] or "")),
+            "localities": {p["row"]["pin"]: p["localities"][:LOCALITIES_SHOWN]
+                           for p in places if p["row"]["pin"] and p.get("localities")},
             "outlets": sorted(
                 ({"outletId": oid, "outlet": outlet, "dealerId": did, "dealer": dealer,
                   "pin": (outlet_pin or {}).get(oid)}
@@ -893,7 +912,7 @@ def market_figures() -> dict[str, Any]:
 
 
 def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] | None = None,
-                  home_maker: str = "Mahindra & Mahindra") -> dict[str, Any]:
+                  home_maker: str = "Mahindra & Mahindra", today: date | None = None) -> dict[str, Any]:
     figures = figures or market_figures()
     series = figures["series"]
     months = sorted({row["month"] for row in series})
@@ -940,7 +959,8 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
     def change(values: list[int | None]) -> list[float | None]:
         out: list[float | None] = [None]
         for before, after in pairwise(values):
-            out.append(round(100.0 * (after - before) / before, 1) if before and after is not None else None)
+            out.append(round(100.0 * (after - before) / before, 1)
+                       if before and before >= MARKET_MIN_UNITS and after is not None else None)
         return out
 
     home = []
@@ -954,7 +974,8 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
             "industry": total, "industryChangePercent": change(total),
             "dealerships": mine, "dealershipsChangePercent": change(mine),
             # The dealerships' deliveries for every 1,000 the maker retailed in the country that month.
-            "perThousand": [round(1000.0 * a / b, 2) if a and b else None for a, b in zip(mine, units, strict=False)],
+            "perThousand": [round(1000.0 * a / b, 2) if a and a >= MARKET_MIN_UNITS and b else None
+                            for a, b in zip(mine, units, strict=False)],
         })
     overlap = [m for m in own_months if m in months]
     return {
@@ -962,6 +983,7 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
             "publishedMonths": months, "deliveryMonths": own_months, "monthsInBoth": overlap,
             "latestPublished": months[-1] if months else None, "homeMaker": home_maker,
             "geography": figures["geography"], "collectedOn": figures["collectedOn"],
+            "monthToDate": _month(today), "minUnits": MARKET_MIN_UNITS,
         },
         "months": all_months,
         "industry": industry,
@@ -971,7 +993,10 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
         "notes": [
             *figures["notes"],
             ("A dealership's line is its deliveries in Verigence (VIN on file) by delivery month: passenger "
-             "vehicles and EVs under PV, commercial vehicles under CV. The current month is to date."),
+             "vehicles and EVs under PV, commercial vehicles under CV, a delivery with no model set yet under "
+             "Other. The current month is to date."),
+            (f"A change or a rate is not worked out from a month with fewer than {MARKET_MIN_UNITS} units "
+             "(the programme's first, part month)."),
             ("Verigence holds deliveries from the month the programme started, and the industry figures are "
              "published a few days after each month ends, so the months both cover are few today; the "
              "comparison fills in month by month."),
@@ -1033,7 +1058,7 @@ def build_report(
         body = stock_report(deliveries)
     elif report == "market":
         # The market is read month by month: the date filters do not narrow it.
-        body = market_report([f for f in scoped if f["delivered"]])
+        body = market_report([f for f in scoped if f["delivered"]], today=today)
         date_basis = "Every month on record; the date filters do not apply"
     else:
         rows = [r for r in dms

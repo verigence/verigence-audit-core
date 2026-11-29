@@ -1,6 +1,6 @@
 """Dealer principal view (product owner 2026-11-29): analytics on confirmed deliveries. The
 arithmetic of every report is tested on facts written here; the reading of the facts is
-checked on the live data by the one-shot verify workflow."""
+checked on the live data by the one-shot verify workflow (tools/principal_insights_verify.py)."""
 from __future__ import annotations
 
 from datetime import date
@@ -109,13 +109,14 @@ def test_a_name_read_off_a_form_is_folded_into_the_dms_spelling_only_when_it_is_
     key = principal.name_key
     assert key("Mr. Subham  Sahoo") == "SUBHAM SAHOO" and key(None) == ""
     known = [key("SHUBHAM SAHOO"), key("Rakesh Kumar Das"), key("Rakesh Kumar Dash"), key("S K Mohanty")]
-    folded = principal.fold_names(
-        [key("Subham Sahoo"), key("Rakesh Kumar Das"), key("Rakesh K Das"), key("Priya Nayak"), key("Rakesh Kumar Daas")],
-        known)
+    read = {key("Subham Sahoo"): 2, key("Rakesh Kumar Das"): 1, key("Rakesh K Das"): 1, key("Priya Nayak"): 6,
+            key("Priya Nayaak"): 1, key("Rakesh Kumar Daas"): 1}
+    folded = principal.fold_names(read, known)
     assert folded["SUBHAM SAHOO"] == "SHUBHAM SAHOO"          # one letter apart
     assert folded["RAKESH KUMAR DAS"] == "RAKESH KUMAR DAS"   # itself
     assert folded["RAKESH K DAS"] == "RAKESH K DAS"           # an initial does not stand for a word
     assert folded["PRIYA NAYAK"] == "PRIYA NAYAK"             # not in the DMS: as read
+    assert folded["PRIYA NAYAAK"] == "PRIYA NAYAK"            # the commoner spelling read at the dealership
     assert folded["RAKESH KUMAR DAAS"] == "RAKESH KUMAR DAAS"  # close to two DMS names: not guessed
 
 
@@ -193,7 +194,7 @@ def test_outreach_places_dms_bookings_by_the_dms_pin_and_counts_how_they_came():
     assert body["pins"][0]["label"] == "751010" and body["pins"][0]["invoiced"] == 1
     # The map's cells are the catchment map's own shape: one per PIN, outlet and model.
     cell = next(c for c in body["map"]["cells"] if c["pin"] == "751010")
-    assert cell["journeys"] == 2 and cell["delivered"] == 1 and cell["onMap"] is True
+    assert cell["journeys"] == 2 and cell["delivered"] == 1 and cell["onMap"] is True and cell["model"] is None
     assert body["map"]["outlets"][0]["pin"] == "751010"
 
 
@@ -207,18 +208,21 @@ def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deli
             {"segment": "PV", "month": "2026-10", "maker": "Mahindra & Mahindra", "units": 60000, "sharePercent": 12.0},
         ],
     }
-    deliveries = ([_fact(deliveryDate=date(2026, 10, 9)) for _ in range(30)]
-                  + [_fact(deliveryDate=date(2026, 11, 9), category="EV") for _ in range(45)]
+    deliveries = ([_fact(deliveryDate=date(2026, 9, 29))]      # the programme's first, part month
+                  + [_fact(deliveryDate=date(2026, 10, 9)) for _ in range(60)]
+                  + [_fact(deliveryDate=date(2026, 11, 9), category="EV") for _ in range(90)]
                   + [_fact(deliveryDate=date(2026, 11, 9), category="CV", dealer="Dealer B")])
-    body = principal.market_report(deliveries, figures=figures)
-    assert body["months"] == ["2026-09", "2026-10", "2026-11"] and body["basis"]["monthsInBoth"] == ["2026-10"]
+    body = principal.market_report(deliveries, figures=figures, today=date(2026, 11, 29))
+    assert body["months"] == ["2026-09", "2026-10", "2026-11"] and body["basis"]["monthToDate"] == "2026-11"
+    assert body["basis"]["monthsInBoth"] == ["2026-09", "2026-10"]
     pv = next(h for h in body["home"] if h["segment"] == "PV")
     assert pv["units"] == [50000, 60000, None] and pv["changePercent"] == [None, 20.0, None]
     assert pv["industryChangePercent"] == [None, 25.0, None]
-    assert pv["dealerships"] == [None, 30, 45] and pv["dealershipsChangePercent"] == [None, None, 50.0]
-    assert pv["perThousand"] == [None, 0.5, None]
+    # One delivery in September is no base to measure October's change or a rate from.
+    assert pv["dealerships"] == [1, 60, 90] and pv["dealershipsChangePercent"] == [None, None, 50.0]
+    assert pv["perThousand"] == [None, 1.0, None]
     a = next(d for d in body["dealers"] if d["dealer"] == "Dealer A")
-    assert a["total"] == [None, 30, 45] and a["segments"] == [{"segment": "PV", "units": [None, 30, 45]}]
+    assert a["total"] == [1, 60, 90] and a["segments"] == [{"segment": "PV", "units": [1, 60, 90]}]
 
 
 def test_the_published_figures_on_file_are_whole_and_named():
