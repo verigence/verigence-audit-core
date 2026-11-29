@@ -430,12 +430,7 @@ def test_integration_model_catalog_exposes_trim_distinct_from_variant(journey) -
     assert trims_by_variant["Z8 S G MT 2WD 7 STR BS6.2 - Refresh"] == "Z8 S"
 
 
-def test_integration_a_model_only_booking_is_never_settled_by_price(journey) -> None:
-    """2026-10-20 product owner rule R3 (this test used to expect the
-    booking's ex-showroom to pick the variant): the words name the model
-    only, so the PC picks; the price only orders the shortlist (the AX,
-    whose master price equals the booking's, comes first)."""
-    c = journey
+def _model_only_thar(c, form_price: str):
     lx, ax = _seed_price_list(c, [
         {"model": "THAR", "variant": "LX",
          "components": {"EX_SHOWROOM": "1500000", "INSURANCE": "60000",
@@ -446,7 +441,32 @@ def test_integration_a_model_only_booking_is_never_settled_by_price(journey) -> 
     ])
     _set_journey_product(c, "Thar", None)
     _set_commercial(c, "total_price", "1730000")
-    _set_booking_form_ex_showroom(c, "1400000")
+    _set_booking_form_ex_showroom(c, form_price)
+    return lx, ax
+
+
+def test_integration_a_model_only_booking_is_settled_by_the_forms_own_price(journey) -> None:
+    """2026-11-29 product owner rule ("price from form is ok, that shouldnt
+    prevent from sKU identification"), replacing R3's "price never picks":
+    the words name the model only and fit both SKUs; the one at the booking
+    form's own ex-showroom is the SKU."""
+    c = journey
+    _lx, ax = _model_only_thar(c, "1400000")
+
+    result = mr.sync_model_resolution(
+        c, tenant_id=c.tenant_id, journey_id=c.journey_id, correlation_id="",
+    )
+    vehicle = _vehicle(c)
+    assert vehicle["product_sku_id"] == ax and vehicle["match_basis"] == "AUTO_MATCHED", result
+    assert vehicle["match_evidence"]["pricePicked"] == {"from": "AMBIGUOUS", "among": 2}
+    assert _open_model_flags(c) == 0
+
+
+def test_integration_a_model_only_booking_at_a_price_no_sku_has_is_left_to_the_pc(journey) -> None:
+    """The price picks only a SKU that is AT the price: at any other price
+    the words still fit two SKUs and the PC is asked, as before."""
+    c = journey
+    lx, ax = _model_only_thar(c, "1420000")  # nearer the AX's 14,00,000: it only orders the shortlist
 
     result = mr.sync_model_resolution(
         c, tenant_id=c.tenant_id, journey_id=c.journey_id, correlation_id="",
@@ -1769,11 +1789,13 @@ def _seed_maxx_hd(c):
     ])
 
 
-def test_integration_a_price_only_orders_a_wide_shortlist(mahindra_journey) -> None:
-    """Sonali Das on DEV: "MAXX HD" / "LX" at 9,96,500. Before 2026-10-20 the
-    ex-showroom (12 paise off the 1.7L LX row) pinned it. Rule R3: the words
-    name three LX rows (1.3, 1.7, 1.7L), so the PC picks; the row whose
-    price is nearest is only listed first."""
+def test_integration_the_forms_price_settles_a_wide_shortlist(mahindra_journey) -> None:
+    """Sonali Das on DEV: "MAXX HD" / "LX" at 9,96,500. The words name three
+    LX rows (1.3, 1.7, 1.7L); under R3 (2026-10-20) the PC picked. Since
+    2026-11-29 the form's own ex-showroom, 12 paise off the 1.7L LX row and
+    off every other row by thousands, picks it (live: 36 MAXX HD and other
+    bookings sat on the wrong sibling while the form quoted the right one's
+    price)."""
     c = mahindra_journey
     lx_17l, *_ = _seed_maxx_hd(c)
     _set_journey_product(c, "MAXX HD", "LX")
@@ -1781,11 +1803,8 @@ def test_integration_a_price_only_orders_a_wide_shortlist(mahindra_journey) -> N
     _set_commercial(c, "total_price", "996500.00")
 
     result = mr.sync_model_resolution(c, tenant_id=c.tenant_id, journey_id=c.journey_id, correlation_id="")
-    assert result.get("raised") is True, result
-    assert result["candidateCount"] == 3
-    assert _pinned(c) is None
-    shortlist = mr.get_model_resolution_candidates(c, tenant_id=c.tenant_id, journey_id=c.journey_id)
-    assert shortlist["candidates"][0]["productSkuId"] == lx_17l
+    assert result.get("resolved") is True and result.get("basis") == "AUTO_MATCHED", result
+    assert _pinned(c) == lx_17l
 
 
 def test_integration_a_wide_shortlist_stays_a_task_when_no_price_singles_one_out(mahindra_journey) -> None:
