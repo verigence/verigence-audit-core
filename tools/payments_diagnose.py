@@ -58,10 +58,10 @@ with engine.connect() as c:
           AND title ILIKE '%Receipts do not equal the account statement%'"""), {"t": T}).scalar_one()
     print("Diagnose open 'Receipts do not equal the account statement' tasks:", findings)
     queue = c.execute(text("""
-        SELECT work_status, count(*) FROM auditcore.p2_work_queue
-        WHERE tenant_id=:t AND work_type='STAGE_RECOMPUTE' AND updated_at_utc >= now() - interval '3 hours'
+        SELECT work_type || ' ' || work_status, count(*) FROM auditcore.p2_work_queue
+        WHERE tenant_id=:t AND work_type IN ('STAGE_RECOMPUTE', 'CONTROL_EVALUATE') AND updated_at_utc >= now() - interval '3 hours'
         GROUP BY 1"""), {"t": T}).all()
-    print("Diagnose stage recompute work, last 3 hours:", j({k: n for k, n in queue}))
+    print("Diagnose work queue, last 3 hours:", j({k: n for k, n in queue}))
     fresh = c.execute(text("""
         SELECT count(*) FILTER (WHERE g.evaluated_at_utc >= TIMESTAMPTZ '2026-11-29 14:35+00') AS judged_since_deploy,
                count(*) FILTER (WHERE g.details->>'reason' LIKE '%less the discounts it gives after it%') AS net_value_less_discounts_after_it,
@@ -71,3 +71,12 @@ with engine.connect() as c:
         WHERE g.tenant_id=:t AND g.stage_code='DELIVERY' AND g.gate_key='MONEY_EQUALS_BILLED'
           AND COALESCE(g.details->>'state', '') <> 'NOT_A_DELIVERY'"""), {"t": T}).mappings().one()
     print("Diagnose money gate judged with the new rule:", j(dict(fresh)))
+    control = c.execute(text("""
+        SELECT control_status, count(*) FROM auditcore.p2_control_state
+        WHERE tenant_id=:t AND control_code='RECEIPTS_EQUAL_INVOICES' GROUP BY 1"""), {"t": T}).all()
+    print("Diagnose RECEIPTS_EQUAL_INVOICES check states:", j({k: n for k, n in control}))
+    open_tasks = c.execute(text("""
+        SELECT count(*) FROM auditcore.p2_tasks
+        WHERE tenant_id=:t AND source_code='RECEIPTS_EQUAL_INVOICES'
+          AND task_status NOT IN ('VERIFIED_COMPLETE', 'CANCELLED', 'FAILED', 'DEAD_LETTER')"""), {"t": T}).scalar_one()
+    print("Diagnose open tasks of the RECEIPTS_EQUAL_INVOICES check:", open_tasks)
