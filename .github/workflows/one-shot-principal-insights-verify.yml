@@ -1,10 +1,10 @@
-name: One-shot Dealer principal reports verify (live, read-only)
+name: One-shot Dealer principal reports verify (DEV, read-only)
 
 # Read-only: builds every Dealer principal report on the live data and prints headline figures.
 on:
   workflow_dispatch:
   push:
-    branches: [claude/principal-insights]
+    branches: [dev]
     paths:
       - '.github/workflows/one-shot-principal-insights-verify.yml'
       - 'tools/principal_insights_verify.py'
