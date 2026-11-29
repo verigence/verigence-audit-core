@@ -815,8 +815,10 @@ def sixth_pass() -> None:
     with engine.connect() as c:
         set_tenant_context(c, LIVE)
         rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
-        no_sku = [r for r in rows if not r["product_sku_id"]]
-        print(f"\n########## Sixth pass, Mahindra Orissa: DMS discovery dry run on {len(no_sku)} bookings with no SKU")
+        no_sku = [r for r in rows if not r["product_sku_id"]
+                  or r["match_basis"] in ("AUTO_DMS_MATCHED", "AUTO_PRICE_MISMATCH", "AUTO_UNCONFIRMED", "AUTO_LEGACY")]
+        print(f"\n########## Sixth pass, Mahindra Orissa: DMS discovery and revalidation dry run on {len(no_sku)} "
+              f"bookings (no SKU: {sum(1 for r in no_sku if not r['product_sku_id'])})")
         counts: Counter = Counter()
         by_why: Counter = Counter()
         by_model: Counter = Counter()
@@ -835,7 +837,10 @@ def sixth_pass() -> None:
             if decision is None:
                 counts["not set"] += 1
                 continue
-            counts["WOULD SET"] += 1
+            counts["WOULD CORRECT" if decision.get("was") else "WOULD SET"] += 1
+            if decision.get("was"):
+                counts[f"would correct a {decision.get('wasBasis')} SKU"
+                       + (" (same SKU, now confirmed)" if decision["was"] == decision["sku"] else "")] += 1
             by_why[f"{decision['dump']} {decision['match']}: {decision['why']}"] += 1
             by_model[str(decision["model"])] += 1
             by_price[str(decision["priceCheck"])] += 1
