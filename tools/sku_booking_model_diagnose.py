@@ -678,6 +678,130 @@ def fourth_pass() -> None:
                 print("    ", j(item))
 
 
+# ── fifth pass: every booking against the DMS dump row matched to it -- how far the DMS names
+# a SKU for the ones with none (by how sure the match is), and whether it agrees with the SKU
+# on the ones that have one ──
+def fifth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        refs = {str(r["journey_id"]): r for r in rows}
+        dms = c.execute(text("""
+            SELECT DISTINCT ON (r.journey_id, r.dump_kind)
+                   r.journey_id, r.dump_kind, r.model, r.variant, r.match_basis, r.name_agrees, r.outcome,
+                   r.model_differs, d.business_date
+              FROM auditcore.p2_dms_dump_rows r
+              JOIN auditcore.p2_dms_dumps d ON d.tenant_id = r.tenant_id AND d.dump_id = r.dump_id
+             WHERE r.tenant_id = :t AND d.status = 'ACTIVE' AND r.journey_id IS NOT NULL
+               AND r.outcome IN ('MATCHED', 'NOT_IN_TOOL')
+             ORDER BY r.journey_id, r.dump_kind, d.business_date DESC, d.uploaded_at_utc DESC, r.row_no
+        """), {"t": LIVE}).mappings().all()
+        print(f"\n########## Fifth pass, Mahindra Orissa: {len(rows)} bookings, {len(dms)} latest DMS rows "
+              f"on {len({str(d['journey_id']) for d in dms})} bookings")
+        print("DMS rows by kind / outcome / match / name agrees:", j(dict(Counter(
+            f"{d['dump_kind']} {d['outcome']} {d['match_basis']} name={d['name_agrees']}" for d in dms).most_common())))
+        aliases = mr._oem_model_aliases(c, oem_code="MAHINDRA")
+        none_stats: Counter = Counter()
+        none_trust: Counter = Counter()
+        none_by_journey: dict[str, dict] = {}
+        verdicts: dict[str, Counter] = {}
+        by_basis: dict[str, Counter] = {}
+        price_side: Counter = Counter()
+        differing = []
+        current_cache: dict[str, dict] = {}
+        for d in dms:
+            journey = str(d["journey_id"])
+            r = refs.get(journey)
+            if r is None or not (d["model"] or d["variant"]):
+                continue
+            if journey not in current_cache:
+                try:
+                    current_cache[journey] = {
+                        "current": mr._current_rows(c, tenant_id=LIVE, journey_id=UUID(journey)),
+                        "registration": mr._journey_registration(c, tenant_id=LIVE, journey_id=UUID(journey))["category"],
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    current_cache[journey] = {"current": {"skipped": True, "reason": f"failed {type(exc).__name__}"},
+                                              "registration": None}
+            cur = current_cache[journey]
+            kind = d["dump_kind"]
+            if cur["current"].get("skipped"):
+                (none_stats if not r["product_sku_id"] else verdicts.setdefault(kind, Counter()))[
+                    f"{kind}: no price list ({cur['current'].get('reason')})"] += 1
+                continue
+            reading = {"model": d["model"], "variant": d["variant"]}
+            try:
+                res = mr._identify(cur["current"]["rows"], reading, aliases=aliases, registration=cur["registration"])
+            except Exception as exc:  # noqa: BLE001
+                none_stats[f"{kind}: identify failed {type(exc).__name__}"] += 1
+                continue
+            sure = d["match_basis"] in ("BOOKING_NUMBER", "CHASSIS")
+            trust = ("OTF/chassis + name" if sure and d["name_agrees"] is True else
+                     "OTF/chassis, name not compared" if sure and d["name_agrees"] is None else
+                     "OTF/chassis, NAME DIFFERS" if sure else f"weaker match ({d['match_basis']})")
+            if not r["product_sku_id"]:
+                none_stats[f"{kind}: {res.status}"] += 1
+                if res.status == "IDENTIFIED" and res.row:
+                    none_trust[f"{kind}: {trust}"] += 1
+                    slot = none_by_journey.setdefault(journey, {})
+                    slot[kind] = (str(res.row.get("model_name")), str(res.row.get("variant_name")), trust)
+                continue
+            pinned_id = str(r["product_sku_id"])
+            pinned_plate = mr._nameplate(r["sku_model"])
+            fits = res.candidates or ([res.row] if res.row else [])
+            fit_ids = {str(x.get("product_sku_id")) for x in fits}
+            model_plates = {mr._nameplate(x.get("model_name")) for x in (res.model_rows or fits)}
+            if res.status == "IDENTIFIED" and res.row and same_sku(r, res.row):
+                verdict = "CONFIRMED: the DMS names the same SKU"
+            elif pinned_id in fit_ids or any(same_sku(r, x) for x in fits):
+                verdict = "CONSISTENT: the DMS words fit several SKUs, this one among them"
+            elif model_plates and not any(pinned_plate in p or p in pinned_plate for p in model_plates):
+                verdict = "MODEL DIFFERS"
+            elif fits:
+                verdict = "VARIANT DIFFERS (same model)"
+            elif model_plates:
+                verdict = f"same model, DMS variant words not matched ({res.status})"
+            else:
+                verdict = f"not comparable ({res.status})"
+            verdicts.setdefault(kind, Counter())[verdict] += 1
+            if "DIFFERS" in verdict:
+                by_basis.setdefault(kind, Counter())[f"{r['match_basis']}: {verdict.split(' (')[0]}"] += 1
+                evidence = r["match_evidence"] if isinstance(r["match_evidence"], dict) else {}
+                paper_price = mr._to_decimal(evidence.get("documentExShowroom"))
+                dms_masters = {mr._to_decimal(x.get("master_ex_showroom")) for x in fits}
+                pin_master = mr._to_decimal(evidence.get("masterExShowroom"))
+                if paper_price is None:
+                    side = "no paper price on the SKU's evidence"
+                elif any(m is not None and abs(m - paper_price) <= 2 for m in dms_masters):
+                    side = "paper price = the DMS variant's master"
+                elif pin_master is not None and abs(pin_master - paper_price) <= 2:
+                    side = "paper price = the pinned SKU's master"
+                else:
+                    side = "paper price = neither"
+                price_side[f"{kind} {verdict.split(' (')[0]}: {side}"] += 1
+                if len(differing) < 70:
+                    differing.append({"ref": r["journey_reference"], "kind": kind, "verdict": verdict.split(" (")[0],
+                                      "dms": f"{d['model']} / {d['variant']}", "match": trust,
+                                      "dmsFits": sorted({f"{x.get('model_name')} / {x.get('variant_name')}" for x in fits})[:3],
+                                      "onBooking": f"{r['sku_model']} / {r['sku_variant']}", "basis": r["match_basis"],
+                                      "evidence": f"{evidence.get('source')} {evidence.get('modelText')} / {evidence.get('variantText')}",
+                                      "side": side})
+        print("\nNO SKU -- what the DMS row's words give:", j(dict(sorted(none_stats.items()))))
+        print("NO SKU -- rows naming exactly one SKU, by how sure the match is:", j(dict(sorted(none_trust.items()))))
+        both = [v for v in none_by_journey.values() if len(v) == 2]
+        print(f"NO SKU -- bookings the DMS names one SKU for: {len(none_by_journey)}; "
+              f"with a sure match (OTF/chassis, name not differing) on at least one row: "
+              f"{sum(1 for v in none_by_journey.values() if any('NAME DIFFERS' not in t and 'weaker' not in t for _, _, t in v.values()))}; "
+              f"booking and delivery rows both name one: {len(both)}, the same SKU in "
+              f"{sum(1 for v in both if v['BOOKING'][:2] == v['DELIVERY'][:2])}")
+        for kind, counts in sorted(verdicts.items()):
+            print(f"\nHAS SKU vs DMS {kind} row:", j(dict(counts.most_common())))
+            print("   differing, by how the SKU was set:", j(dict(by_basis.get(kind, Counter()).most_common())))
+        print("\ndiffering -- which side the paper's price supports:", j(dict(price_side.most_common())))
+        for item in differing:
+            print("   differs:", j(item))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -687,3 +811,5 @@ if "3" in PASSES:
     third_pass()
 if "4" in PASSES:
     fourth_pass()
+if "5" in PASSES:
+    fifth_pass()
