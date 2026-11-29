@@ -50,7 +50,7 @@ with engine.connect() as c:
     c.execute(text("SET TRANSACTION READ ONLY"))
     set_tenant_context(c, T)
     rows = c.execute(text("""
-        SELECT g.journey_id, split_part(d.dealer_name, ' ', 1) AS dealer, g.details, g.passed
+        SELECT g.journey_id, split_part(d.dealer_name, ' ', 1) AS dealer, g.details, COALESCE(CAST(g.details->>'passed' AS boolean), false) AS passed
         FROM auditcore.p2_stage_gate_state g
         JOIN auditcore.journeys j ON j.tenant_id=g.tenant_id AND j.journey_id=g.journey_id
         JOIN auditcore.dealers d ON d.tenant_id=j.tenant_id AND d.dealer_id=j.dealer_id
