@@ -1696,6 +1696,12 @@ def match_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> dict
         {"t": tenant_id, "id": str(dump_id), "m": counts[MATCHED], "nt": counts[NOT_IN_TOOL],
          "mi": counts[MISSING], "c": counts[CANCELLED]},
     )
+    # The Journeys found that carry no SKU are queued for the SKU ladder to read this dump
+    # (product owner 2026-11-29: "use DMS dump for model discovery").
+    from audit_core.uc03_dms_sku_discovery import queue_for_dump
+
+    queue_for_dump(connection, tenant_id=tenant_id, dump_id=dump_id,
+                   journey_ids=[str(u["j"]) for u in updates if u.get("j") and u.get("o") in (MATCHED, NOT_IN_TOOL)])
     return counts
 
 
