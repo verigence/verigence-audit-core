@@ -23,7 +23,7 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      LABEL: excess-and-receipts-2026-11-26-commit
+      LABEL: ndc-discounts-after-net-2026-11-29
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,9 +61,15 @@ jobs:
           python - <<'PY'
           import json, os, time, psycopg
           tag = f"{os.environ['TENANT']}:{os.environ['LABEL']}"
-          references = [line.strip() for line in open("tools/jobs/rules-rerun-2026-11-26.txt") if line.strip()]
-          print("BOOKINGS NAMED", len(references))
           with psycopg.connect(os.environ["DB"], autocommit=True) as c:
+              # The deliveries the money comparison is asked of (the closure gate's rows), read
+              # here at run time: no booking is named in this repository or in this log.
+              references = [r[0] for r in c.execute(
+                  "SELECT j.journey_reference FROM auditcore.p2_stage_gate_state g "
+                  "JOIN auditcore.journeys j ON j.tenant_id=g.tenant_id AND j.journey_id=g.journey_id "
+                  "WHERE g.tenant_id=%s AND g.stage_code='DELIVERY' AND g.gate_key='MONEY_EQUALS_BILLED' "
+                  "AND COALESCE(g.details->>'state', '') <> 'NOT_A_DELIVERY' ORDER BY 1", (os.environ["TENANT"],)).fetchall()]
+              print("DELIVERIES", len(references))
               done = c.execute("SELECT job_id, status FROM auditcore.p2_worker_jobs WHERE job_kind='RULES_RERUN' AND tag=%s", (tag,)).fetchone()
               if done:
                   job_id = done[0]
@@ -79,7 +85,7 @@ jobs:
                   time.sleep(10)
               print("STATUS", status)
               try:
-                  print("RESULT", json.loads(detail or "{}"))
+                  print("RESULT", {k: v for k, v in json.loads(detail or "{}").items() if k != "notFound"})
               except ValueError:
                   print("DETAIL", (detail or "")[:2000])
           PY
