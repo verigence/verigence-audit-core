@@ -925,6 +925,77 @@ def seventh_pass() -> None:
                 print("   e.g.", j(item))
 
 
+# ── eighth pass: the bookings the DMS rule would set or correct, beside what their OTHER papers
+# read (vehicle invoice, NDC / account statement, insurance cover, Form 21) -- a check of the
+# rule against papers it did not use ──
+def eighth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        todo = [r for r in rows if not r["product_sku_id"]
+                or r["match_basis"] in ("AUTO_DMS_MATCHED", "AUTO_PRICE_MISMATCH", "AUTO_UNCONFIRMED", "AUTO_LEGACY")]
+        aliases = mr._oem_model_aliases(c, oem_code="MAHINDRA")
+        verdicts: Counter = Counter()
+        print(f"\n########## Eighth pass, Mahindra Orissa: the DMS rule's bookings against their other papers")
+        for r in todo:
+            journey_id = UUID(str(r["journey_id"]))
+            try:
+                if mr.booking_cancelled(c, tenant_id=LIVE, journey_id=journey_id):
+                    continue
+                decision = mr.dms_discovery_decision(c, tenant_id=LIVE, journey_id=journey_id)
+            except Exception:  # noqa: BLE001
+                continue
+            if decision is None:
+                continue
+            fields = c.execute(text("""
+                SELECT f.source_document_type_key AS type, f.field_key, f.effective_value AS value, f.di_document_id
+                  FROM auditcore.journey_document_extracted_fields f
+                  LEFT JOIN auditcore.evidence e ON e.tenant_id = f.tenant_id AND e.di_document_id = f.di_document_id
+                 WHERE f.tenant_id = :t AND f.journey_id = :j
+                   AND f.source_document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally', 'customer_ledger',
+                                                      'cost_sheet', 'insurance_cover', 'form_21', 'delivery_order_cover')
+                   AND f.field_key IN ('vehicle_model', 'vehicle_variant', 'model_name_raw', 'vehicle_description_raw', 'variant_raw')
+                   AND f.effective_value IS NOT NULL AND f.effective_value NOT IN ('null'::jsonb, '""'::jsonb)
+                   AND (e.evidence_id IS NULL OR e.association_status = 'ACTIVE')
+            """), {"t": LIVE, "j": journey_id}).mappings().all()
+            docs: dict[str, dict] = {}
+            for f in fields:
+                value = plain(f["value"])
+                if value:
+                    docs.setdefault(f"{f['type']}:{f['di_document_id']}", {"type": f["type"]})[f["field_key"]] = value
+            current = mr._current_rows(c, tenant_id=LIVE, journey_id=journey_id)
+            target = (decision["model"], decision["variant"])
+            papers_out, agree, differ = [], 0, 0
+            for doc in docs.values():
+                model = mr.clean_model_text(doc.get("vehicle_model") or doc.get("vehicle_description_raw") or doc.get("model_name_raw"))
+                variant = doc.get("vehicle_variant") or doc.get("variant_raw")
+                words = " / ".join(v for v in (model, variant) if v)
+                res = mr._identify(current["rows"], {"model": model, "variant": variant}, aliases=aliases, registration=None)
+                fits = res.candidates or ([res.row] if res.row else [])
+                names = {(str(x.get("model_name")), str(x.get("variant_name"))) for x in fits}
+                plates = {mr._nameplate(x.get("model_name")) for x in (res.model_rows or fits)}
+                plate = mr._nameplate(target[0])
+                if target in names:
+                    mark = "FITS"
+                    agree += 1
+                elif plates and not any(plate in p or p in plate for p in plates):
+                    mark = "OTHER MODEL"
+                    differ += 1
+                elif names and res.status in ("IDENTIFIED", "AMBIGUOUS"):
+                    mark = "OTHER VARIANT"
+                    differ += 1
+                else:
+                    mark = "model agrees" if plates else "unreadable"
+                papers_out.append(f"{doc['type']}: {words} [{mark}]")
+            verdict = ("no other paper on file" if not docs else "another paper DIFFERS" if differ
+                       else "another paper fits this SKU" if agree else "other papers do not decide")
+            verdicts[("corrected: " if decision.get("was") else "set: ") + verdict] += 1
+            if differ:
+                print("   DIFFERS:", j({"ref": r["journey_reference"], "sku": " / ".join(target), "was": decision.get("was"),
+                                         "dms": decision["dms"], "form": decision["bookingForm"], "papers": papers_out}))
+        print("verdicts:", j(dict(sorted(verdicts.items()))))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -940,3 +1011,5 @@ if "6" in PASSES:
     sixth_pass()
 if "7" in PASSES:
     seventh_pass()
+if "8" in PASSES:
+    eighth_pass()
