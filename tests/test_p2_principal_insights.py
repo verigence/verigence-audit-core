@@ -1,0 +1,233 @@
+"""Dealer principal view (product owner 2026-11-29): analytics on confirmed deliveries. The
+arithmetic of every report is tested on facts written here; the reading of the facts is
+checked on the live data by the one-shot verify workflow."""
+from __future__ import annotations
+
+from datetime import date
+from uuid import uuid4
+
+from audit_core import uc03_p2_insights as insights
+from audit_core import uc03_p2_principal_insights as principal
+
+
+def _fact(**over):
+    base = {
+        "journeyId": uuid4().hex, "reference": "J-1", "customer": "A Customer", "dealerId": "d1", "dealer": "Dealer A",
+        "outletId": "o1", "outlet": "Outlet 1", "pc": "PC One", "bookingDate": date(2026, 10, 5),
+        "deliveredOn": None, "model": "SUV", "variant": "Top", "category": "PV", "statement": True,
+        "dealSheet": True, "charged": {}, "sheet": {}, "rto": {}, "exShowroom": 1_000_000.0, "policy": None,
+        "channel": insights.NO_POLICY, "dealerCode": False, "invoicePremium": None, "finance": None,
+        "certificates": [], "discounts": [], "verdicts": [], "pin": None, "districtRaw": None,
+        "districtKey": None, "district": None, "sanctioned": None, "policyEnd": None, "loan": None,
+        "bookingDateRead": True, "deliveryStarted": False, "receipts": [], "refunds": [],
+        # what load_extras adds
+        "delivered": True, "deliveryDate": date(2026, 11, 3), "deliveryDateSource": "GATE_PASS",
+        "dealType": "INSCOPE", "customerType": "INDIVIDUAL", "vinMonth": date(2026, 10, 1), "vehicleAgeDays": 33,
+        "ageReference": "invoice", "hasVin": True, "dmsPin": None, "consultantKey": None, "consultant": None,
+        "consultantFrom": None,
+    }
+    return {**base, **over}
+
+
+def _given(amount):
+    return [{"key": "CASH_DISCOUNT", "amount": float(amount)}]
+
+
+def _over(amount):
+    return [{"key": "CASH_DISCOUNT", "label": "Cash discount", "status": insights.OVER, "given": float(amount),
+             "entitled": 0.0, "variance": float(amount), "kit": None, "reason": None}]
+
+
+def _row(rows, label):
+    return next(r for r in rows if r["label"] == label)
+
+
+def test_a_delivery_is_counted_in_its_delivery_month_and_a_booking_only_as_open():
+    deliveries = [
+        _fact(deliveryDate=date(2026, 10, 30), bookingDate=date(2026, 10, 20)),
+        _fact(deliveryDate=date(2026, 11, 3), bookingDate=date(2026, 10, 25), dealType="OUTSCOPE"),
+        _fact(deliveryDate=date(2026, 11, 9), dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2",
+              dealType=None, statement=False, dealSheet=False),
+    ]
+    bookings = [_fact(delivered=False, deliveryDate=None, bookingDate=date(2026, 11, 12)),
+                _fact(delivered=False, deliveryDate=None, bookingDate=date(2026, 11, 14), model="Truck", category="CV")]
+    body = principal.deliveries_report(deliveries, bookings)
+    assert body["network"]["deliveries"] == 3 and body["network"]["openBookings"] == 2
+    assert (body["network"]["inscope"], body["network"]["outscope"], body["network"]["otherScope"]) == (1, 1, 1)
+    assert [(m["month"], m["deliveries"], m["openBookings"]) for m in body["months"]] == [
+        ("2026-10", 1, 0), ("2026-11", 2, 2)]
+    assert body["months"][1]["byDealer"] == {"Dealer A": 1, "Dealer B": 1}
+    assert _row(body["dealers"], "Dealer A")["openBookings"] == 2
+    # A model with bookings and no delivery yet is still listed, with its pipeline.
+    truck = _row(body["models"], "Truck")
+    assert truck["deliveries"] == 0 and truck["openBookings"] == 1
+    assert body["network"]["typicalDaysToDeliver"] == 10.0 and body["basis"]["dealTypeNotSet"] == 1
+
+
+def test_products_are_of_deliveries_with_the_statement_and_charged_per_delivery():
+    deliveries = [
+        _fact(charged={"rsa_amount": 2000.0, "fastag_amount": 600.0, "accessories_cost": 30000.0}),
+        _fact(charged={"accessories_cost": 10000.0}),
+        _fact(charged={}), _fact(charged={}),
+        _fact(statement=False, charged={"rsa_amount": 2000.0}),   # no NDC yet: not counted
+    ]
+    body = principal.products_report(deliveries)
+    assert body["basis"] == {"deliveries": 5, "statementDeals": 4, "withoutStatement": 1, "thinBelow": 10}
+    cells = body["network"]["products"]
+    assert cells["rsa"]["count"] == 1 and cells["rsa"]["percent"] == 25.0
+    assert cells["accessories"]["count"] == 2 and cells["accessories"]["perDelivery"] == 10000
+    assert body["network"]["perDelivery"] == round((2000 + 600 + 30000 + 10000) / 4)
+
+
+def test_outscope_is_set_against_inscope_model_by_model():
+    deliveries = [
+        _fact(discounts=_given(20000)), _fact(discounts=_given(10000), verdicts=_over(4000)), _fact(),
+        _fact(dealType="OUTSCOPE", discounts=_given(60000), verdicts=_over(15000), vehicleAgeDays=120),
+        _fact(dealType="OUTSCOPE", discounts=_given(40000), vehicleAgeDays=95),
+        _fact(model="Truck", category="CV", discounts=_given(5000)),
+        _fact(dealType="MR", discounts=_given(90000)),           # in the totals only
+        _fact(dealSheet=False, discounts=_given(999999)),        # no deal sheet: not measured
+    ]
+    body = principal.discount_report(deliveries)
+    assert body["basis"]["billedDeliveries"] == 7 and body["basis"]["otherScope"] == 1
+    suv = _row(body["models"], "SUV")
+    assert suv["inscope"]["deliveries"] == 3 and suv["inscope"]["perCar"] == 10000
+    assert suv["inscope"]["excess"] == 4000 and suv["inscope"]["excessDeals"] == 1
+    assert suv["outscope"]["deliveries"] == 2 and suv["outscope"]["perCar"] == 50000
+    assert suv["outscope"]["excess"] == 15000 and suv["outscope"]["excessPerCar"] == 7500
+    assert suv["perCarGap"] == 40000 and suv["outscope"]["thin"] is True
+    truck = _row(body["models"], "Truck")
+    assert truck["outscope"]["deliveries"] == 0 and truck["perCarGap"] is None
+    assert body["network"]["inscope"]["givenPercent"] == 0.88     # 35,000 on 40 lakh
+    old = next(b for b in body["ageBands"] if b["band"] == "90–179 days")
+    assert old["deliveries"] == 2 and old["perCar"] == 50000
+    kind = body["byDiscount"][0]
+    assert (kind["inscope"], kind["outscope"], kind["other"]) == (35000, 100000, 90000)
+
+
+def test_a_name_read_off_a_form_is_folded_into_the_dms_spelling_only_when_it_is_the_same_name():
+    key = principal.name_key
+    assert key("Mr. Subham  Sahoo") == "SUBHAM SAHOO" and key(None) == ""
+    known = [key("SHUBHAM SAHOO"), key("Rakesh Kumar Das"), key("Rakesh Kumar Dash"), key("S K Mohanty")]
+    folded = principal.fold_names(
+        [key("Subham Sahoo"), key("Rakesh Kumar Das"), key("Rakesh K Das"), key("Priya Nayak"), key("Rakesh Kumar Daas")],
+        known)
+    assert folded["SUBHAM SAHOO"] == "SHUBHAM SAHOO"          # one letter apart
+    assert folded["RAKESH KUMAR DAS"] == "RAKESH KUMAR DAS"   # itself
+    assert folded["RAKESH K DAS"] == "RAKESH K DAS"           # an initial does not stand for a word
+    assert folded["PRIYA NAYAK"] == "PRIYA NAYAK"             # not in the DMS: as read
+    assert folded["RAKESH KUMAR DAAS"] == "RAKESH KUMAR DAAS"  # close to two DMS names: not guessed
+
+
+def test_consultants_are_listed_from_five_deliveries_and_measured_against_their_models():
+    asha = {"consultantKey": "ASHA ROUT", "consultant": "Asha Rout", "consultantFrom": "DMS"}
+    ravi = {"consultantKey": "RAVI JENA", "consultant": "Ravi Jena", "consultantFrom": "FORM"}
+    deliveries = (
+        [_fact(**asha, discounts=_given(30000), charged={"rsa_amount": 1500.0}) for _ in range(3)]
+        + [_fact(**asha, discounts=_given(30000), verdicts=_over(5000)) for _ in range(2)]
+        + [_fact(**ravi, discounts=_given(10000)) for _ in range(5)]
+        + [_fact(consultantKey="ONE OFF", consultant="One Off", consultantFrom="FORM")]
+        + [_fact()]
+    )
+    body = principal.consultants_report(deliveries)
+    assert body["basis"]["named"] == 11 and body["basis"]["notNamed"] == 1
+    assert body["basis"]["consultantsListed"] == 2 and body["basis"]["deliveriesWithFew"] == 1
+    rows = {r["consultant"]: r for r in body["consultants"]}
+    assert rows["Asha Rout"]["deliveries"] == 5 and rows["Asha Rout"]["perCar"] == 30000
+    assert rows["Asha Rout"]["excess"] == 10000 and rows["Asha Rout"]["excessDeals"] == 2
+    assert rows["Asha Rout"]["products"]["rsa"] == 60.0
+    # The network gives 2,00,000 on 12 SUVs: 1.67% of ex-showroom. Asha gives 3%, Ravi 1%.
+    assert rows["Asha Rout"]["index"] == 1.8 and rows["Ravi Jena"]["index"] == 0.6
+
+
+def test_older_stock_is_ninety_days_and_above_at_the_invoice():
+    assert principal.age_at_sale(_fact(vehicleAgeDays=40)) == 40
+    assert principal.age_at_sale(_fact(vehicleAgeDays=40, ageReference="booking")) is None
+    assert principal.age_at_sale(_fact(vehicleAgeDays=-3)) is None
+    assert principal.age_band(89) == "61–89 days" and principal.age_band(90) == "90–179 days"
+    deliveries = (
+        [_fact(vehicleAgeDays=20, discounts=_given(10000)) for _ in range(6)]
+        + [_fact(vehicleAgeDays=120, discounts=_given(40000), dealType="OUTSCOPE", reference="OLD-1")]
+        + [_fact(vehicleAgeDays=200, discounts=_given(60000), dealType="OUTSCOPE", reference="OLD-2")]
+        + [_fact(dealer="Dealer B", dealerId="d2", vehicleAgeDays=30) for _ in range(4)]
+        + [_fact(vehicleAgeDays=None)]
+    )
+    body = principal.stock_report(deliveries)
+    assert body["basis"]["measured"] == 12 and body["basis"]["notMeasured"] == 1
+    a = _row(body["dealers"], "Dealer A")
+    assert a["old"] == 2 and a["oldPercent"] == 25.0 and a["veryOld"] == 1 and a["oldestAge"] == 200
+    assert a["oldPerCar"] == 50000 and a["freshPerCar"] == 10000
+    assert _row(body["dealers"], "Dealer B")["old"] == 0
+    assert body["dealers"][0]["label"] == "Dealer A"   # the dealership with more old stock first
+    assert [o["reference"] for o in body["oldest"]] == ["OLD-2", "OLD-1"]
+    assert body["network"]["bands"]["0–30 days"] == 10
+
+
+def _booking(**over):
+    base = {"dealerId": "d1", "dealer": "Dealer A", "outletId": "o1", "outlet": "Outlet 1",
+            "bookedOn": date(2026, 11, 10), "model": "SUV", "consultant": "Asha Rout", "journeyId": None,
+            "strongMatch": False, "pin": "751010", "districtRaw": "KHORDHA", "source": "Newspaper",
+            "enquiryType": "Field", "purchaseType": "First Time Buy", "fuel": "DIESEL", "financeBy": "Dealer",
+            "stage": "Booked", "invoiced": False, "cancelled": False, "dumpDate": date(2026, 11, 28)}
+    return {**base, **over}
+
+
+def test_outreach_places_dms_bookings_by_the_dms_pin_and_counts_how_they_came():
+    assert principal.clean_pin("751010.0") == "751010" and principal.clean_pin("75101") is None
+    master = {"751010": {"district": "Khordha", "localities": ["Rasulgarh"]},
+              "753001": {"district": "Cuttack", "localities": []}}
+    rows = [
+        _booking(invoiced=True, stage="Invoiced", journeyId="j1"), _booking(source="Broker"),
+        _booking(pin="753001", districtRaw="CUTTACK", dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2"),
+        _booking(pin=None, districtRaw="Cattack"), _booking(pin=None, districtRaw=None, cancelled=True, stage="Cancellation Initiated"),
+    ]
+    facts = [_fact(dmsPin="751010", pin="751010"), _fact(dmsPin="751010", pin="753001"), _fact(dmsPin=None, pin="751010")]
+    body = principal.outreach_report(rows, facts, master=master, outlet_pin={"o1": "751010"})
+    basis = body["basis"]
+    assert (basis["bookings"], basis["invoiced"], basis["cancelled"], basis["withPin"], basis["pinOnMap"]) == (5, 1, 1, 3, 3)
+    assert basis["withDistrict"] == 4 and basis["kycCompared"] == 2 and basis["kycSamePin"] == 1
+    assert basis["kycSameDistrict"] == 1
+    cuttack = _row(body["districts"], "Cuttack")
+    assert cuttack["bookings"] == 2 and cuttack["byDealer"] == {"Dealer B": 1, "Dealer A": 1}
+    assert _row(body["sources"], "Newspaper")["bookings"] == 4 and _row(body["sources"], "Broker")["invoiced"] == 0
+    assert body["pins"][0]["label"] == "751010" and body["pins"][0]["invoiced"] == 1
+    # The map's cells are the catchment map's own shape: one per PIN, outlet and model.
+    cell = next(c for c in body["map"]["cells"] if c["pin"] == "751010")
+    assert cell["journeys"] == 2 and cell["delivered"] == 1 and cell["onMap"] is True
+    assert body["map"]["outlets"][0]["pin"] == "751010"
+
+
+def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deliveries():
+    figures = {
+        "geography": "India", "collectedOn": "2026-11-29", "notes": ["n"], "sources": [],
+        "series": [
+            {"segment": "PV", "month": "2026-09", "maker": "Industry", "units": 400000, "sharePercent": 100},
+            {"segment": "PV", "month": "2026-09", "maker": "Mahindra & Mahindra", "units": 50000, "sharePercent": 12.5},
+            {"segment": "PV", "month": "2026-10", "maker": "Industry", "units": 500000, "sharePercent": 100},
+            {"segment": "PV", "month": "2026-10", "maker": "Mahindra & Mahindra", "units": 60000, "sharePercent": 12.0},
+        ],
+    }
+    deliveries = ([_fact(deliveryDate=date(2026, 10, 9)) for _ in range(30)]
+                  + [_fact(deliveryDate=date(2026, 11, 9), category="EV") for _ in range(45)]
+                  + [_fact(deliveryDate=date(2026, 11, 9), category="CV", dealer="Dealer B")])
+    body = principal.market_report(deliveries, figures=figures)
+    assert body["months"] == ["2026-09", "2026-10", "2026-11"] and body["basis"]["monthsInBoth"] == ["2026-10"]
+    pv = next(h for h in body["home"] if h["segment"] == "PV")
+    assert pv["units"] == [50000, 60000, None] and pv["changePercent"] == [None, 20.0, None]
+    assert pv["industryChangePercent"] == [None, 25.0, None]
+    assert pv["dealerships"] == [None, 30, 45] and pv["dealershipsChangePercent"] == [None, None, 50.0]
+    assert pv["perThousand"] == [None, 0.5, None]
+    a = next(d for d in body["dealers"] if d["dealer"] == "Dealer A")
+    assert a["total"] == [None, 30, 45] and a["segments"] == [{"segment": "PV", "units": [None, 30, 45]}]
+
+
+def test_the_published_figures_on_file_are_whole_and_named():
+    figures = principal.market_figures()
+    assert figures["geography"] == "India" and figures["sources"]
+    for row in figures["series"]:
+        assert row["segment"] in ("PV", "CV") and row["units"] > 0 and len(row["month"]) == 7
+    months = {row["month"] for row in figures["series"]}
+    for month in months:
+        for segment in ("PV", "CV"):
+            assert any(r["maker"] == "Industry" for r in figures["series"] if r["month"] == month and r["segment"] == segment)
+            assert any(s["month"] == month and s["segment"] == segment for s in figures["sources"])
