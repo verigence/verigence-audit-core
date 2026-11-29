@@ -218,7 +218,7 @@ def test_a_booking_form_that_names_a_sku_replaces_the_dms_sku(journey):
     _dms_row(c)
     _sync(c)
     assert _vehicle(c)["product_sku_id"] == lx
-    _booking_form(c, {"vehicle_variant": "AX"}, doc=doc)  # the form corrected: the AX, at the AX's price
+    _correct_field(c, doc, "vehicle_variant", "AX")  # the form corrected: the AX, at the AX's price
     _correct_field(c, doc, "ex_showroom_price", "1300000")
     result = _sync(c)
     v = _vehicle(c)
