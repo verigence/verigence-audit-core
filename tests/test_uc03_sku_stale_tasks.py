@@ -134,6 +134,8 @@ def test_b_the_closest_match_task_closes_when_the_suggestion_no_longer_stands(ma
     c.execute(text("UPDATE auditcore.journey_products SET model_name_snapshot='XUV 3XO EV', "
                    "variant_name_snapshot=NULL WHERE tenant_id=:t AND journey_id=:j"),
               {"t": c.tenant_id, "j": c.journey_id})
+    # At a price neither SKU has: since 2026-11-29 a price that IS one of the fitting SKUs' picks it.
+    _set_commercial(c, "ex_showroom_price", "1600000")
     result = _sync(c)
     assert result.get("raised") is True and result.get("wordStatus") == "AMBIGUOUS", result
     assert _open(c, "SKU_CLOSEST_MATCH_CONFIRM") == []

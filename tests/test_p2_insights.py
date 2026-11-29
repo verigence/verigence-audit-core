@@ -102,10 +102,19 @@ def test_in_house_insurance_follows_the_one_rule_in_its_order():
     # The dealer's own MISP code on the policy.
     own = {**policy, "mispCode": "MIBL/M&M/AAACU2665C/000"}
     assert channel(_fact(policy=own), codes) == (insights.INHOUSE_DEALER_CODE, True)
-    # The PC's answer decides over the documents, either way.
-    assert channel(_fact(policy={**own, "confirmed": "EXTERNAL"}, sheet={"insurance_amount": 1.0}), codes)[0] == \
-        insights.EXTERNAL_CONFIRMED
-    assert channel(_fact(policy={**policy, "confirmed": "INHOUSE"}), codes)[0] == insights.INHOUSE_CONFIRMED
+    # The documents decide before the PC's answer (2026-11-29): the premium on the statement, the dealer's own code.
+    assert channel(_fact(policy={**policy, "confirmed": "EXTERNAL"}, sheet={"insurance_amount": 1.0}), codes)[0] == \
+        insights.INHOUSE_STATEMENT
+    assert channel(_fact(policy={**own, "confirmed": "EXTERNAL"}), codes)[0] == insights.INHOUSE_DEALER_CODE
+    # Where they do not decide, the PC's answer does.
+    assert channel(_fact(policy={**policy, "confirmed": "EXTERNAL"}), codes)[0] == insights.EXTERNAL_CONFIRMED
+    assert channel(_fact(policy={**policy, "confirmed": "INHOUSE"}, statement=False), codes)[0] == insights.INHOUSE_CONFIRMED
+    # In-house by the PC with a statement on file charging no premium: the documents show otherwise.
+    assert channel(_fact(policy={**policy, "confirmed": "INHOUSE"}, statement=True), codes)[0] == insights.OUTSIDE_UNCONFIRMED
+    # A code a PC's answer named as the dealer's recognises a policy, and gives way to the PC on the booking.
+    named = {"PS000041087"}
+    assert channel(_fact(policy=policy), codes | named, named) == (insights.INHOUSE_DEALER_CODE, True)
+    assert channel(_fact(policy={**policy, "confirmed": "EXTERNAL"}), codes | named, named)[0] == insights.EXTERNAL_CONFIRMED
     # Nothing read at all.
     assert channel(_fact(policy=None), codes) == (insights.NO_POLICY, False)
     # A premium on the statement with no policy uploaded yet is still the dealer's sale.

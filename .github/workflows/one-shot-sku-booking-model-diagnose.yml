@@ -16,13 +16,13 @@ permissions:
 jobs:
   diagnose:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       APP_ENV: ci
-      PASSES: 'B'
+      PASSES: 'C'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

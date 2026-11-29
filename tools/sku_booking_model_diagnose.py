@@ -1137,6 +1137,73 @@ def eleventh_pass() -> None:
                 print("    ", j(item))
 
 
+# ── twelfth pass: the price-pick and receipt-date rules as built, on EVERY booking: what the
+# ladder would decide now against the SKU on file. Read only ──
+def twelfth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        dated = {str(r[0]) for r in c.execute(text(
+            "SELECT journey_id FROM auditcore.bookings WHERE tenant_id = :t AND booking_date IS NOT NULL"), {"t": LIVE})}
+        print(f"\n########## Twelfth pass, Mahindra Orissa: the ladder as built on {len(rows)} bookings")
+        outcome: Counter = Counter()
+        picked: Counter = Counter()
+        receipt_dated: Counter = Counter()
+        changes, sets = [], []
+        for r in rows:
+            journey_id = UUID(str(r["journey_id"]))
+            was = str(r["match_basis"]) if r["product_sku_id"] else "NO SKU"
+            try:
+                if mr.booking_cancelled(c, tenant_id=LIVE, journey_id=journey_id):
+                    outcome[f"{was}: cancelled booking"] += 1
+                    continue
+                state = mr._pin_state(c, tenant_id=LIVE, journey_id=journey_id)
+                ev = mr._evaluate(c, tenant_id=LIVE, journey_id=journey_id, state=state)
+                plan = mr._decide(ev, state, recheck_legacy=False)
+            except Exception as exc:  # noqa: BLE001
+                outcome[f"{was}: failed {type(exc).__name__}"] += 1
+                continue
+            action = plan.get("action")
+            if ev.get("skipped"):
+                outcome[f"{was}: {action} ({ev.get('reason')})"] += 1
+                continue
+            target = None
+            if action == "INVOICE_SET":
+                target, source = plan["target"]["result"], plan["target"]["reading"]
+            elif action == "BOOKING_PIN":
+                target, source = ev["bookingResult"], ev["booking"]
+            elif action == "INVOICE_WORDS_PIN":
+                target, source = plan["fallback"]["result"], plan["fallback"]["reading"]
+            elif action == "DMS_PIN":
+                target, source = plan["dms"]["result"], plan["dms"]["reading"]
+            if target is None:
+                outcome[f"{was}: {action}"] += 1
+                continue
+            new_sku = str(target.row["product_sku_id"])
+            same = new_sku == str(r["product_sku_id"])
+            by_price = bool(target.detail.get("pricePicked"))
+            by_receipt = str(r["journey_id"]) not in dated
+            label = f"{was}: {action} -> " + ("the same SKU" if same else "SETS A SKU" if was == "NO SKU" else "ANOTHER SKU")
+            outcome[label] += 1
+            if not same:
+                if by_price:
+                    picked[f"{was}: {action} from {target.detail['pricePicked'].get('from')}"] += 1
+                if by_receipt:
+                    receipt_dated[f"{was}: {action}"] += 1
+                item = {"ref": r["journey_reference"], "was": f"{r['sku_model']} / {r['sku_variant']} [{was}]" if r["product_sku_id"] else None,
+                        "to": f"{target.row.get('model_name')} / {target.row.get('variant_name')}", "by": action,
+                        "words": " / ".join(str(v) for v in (source.get("model"), source.get("variant")) if v),
+                        "pricePicked": target.detail.get("pricePicked"), "pricedOnReceipt": by_receipt}
+                (sets if was == "NO SKU" else changes).append(item)
+        print("what the ladder decides, by how the SKU stands now:", j(dict(sorted(outcome.items()))))
+        print("of the new or changed SKUs, picked by price:", j(dict(picked.most_common())))
+        print("of the new or changed SKUs, priced on the earliest receipt (no booking date):", j(dict(receipt_dated.most_common())))
+        for item in changes[:80]:
+            print("   CHANGE:", j(item))
+        for item in sets[:45]:
+            print("   set:", j(item))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -1160,3 +1227,5 @@ if "A" in PASSES:
     tenth_pass()
 if "B" in PASSES:
     eleventh_pass()
+if "C" in PASSES:
+    twelfth_pass()

@@ -1156,6 +1156,13 @@ def _total_receipts_to_confirm(fields: dict[str, Any], read: Any) -> dict[str, A
     return {"money": money, "printed": printed, "discounts": discounts_inside, "how": how, "held": held}
 
 
+def _discount_name(key: str) -> str:
+    """A discount line as the Deal page names it."""
+    from audit_core.uc03_p2_journey360 import _DISCOUNT_LABELS
+
+    return _DISCOUNT_LABELS.get(key) or key.replace("_", " ").capitalize()
+
+
 def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> RuleOutcome:
     """MAHINDRA ORISSA (product owner, 2026-10-26): the receipts are compared
     with the net value / final price printed on the dealer's account
@@ -1167,6 +1174,10 @@ def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> Rul
         load_ledger_documents,
         statement_kind,
         statement_total,
+    )
+    from audit_core.uc03_statement_totals import (
+        SHOWN_BY_TOTAL_RECEIPTS,
+        discounts_after_net_value,
     )
 
     code = "RECEIPTS_EQUAL_INVOICES"
@@ -1202,19 +1213,24 @@ def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> Rul
         if by_receipts.get("held") and not judged_now:
             return RuleOutcome(code, "SKIPPED", str(by_receipts["held"]))
         billed = by_receipts["money"]
-    # The NDC prints its discounts among the credits, beside the money received, and its
-    # net value as the charges alone (2026-11-23, ADI-RD-261101-051: charges Rs 11,86,208 =
-    # the printed net value; "CASH DISCOUNT Rs 3,000" in the credits; Total Receipts
-    # Rs 11,92,789; balance Rs 6,581). A discount is not money received: the customer owes
-    # the net value less the discounts printed. Only when the printed net value is the
-    # charges' sum and not already net of the discounts; otherwise as printed.
+    # The NDC prints discounts among its credits, beside the money received, and strikes its
+    # net value before them (2026-11-23, ADI-RD-261101-051: charges Rs 11,86,208 = the printed
+    # net value; "CASH DISCOUNT Rs 3,000" in the credits; Total Receipts Rs 11,92,789; balance
+    # Rs 6,581). A discount is not money received: the customer owes the net value less the
+    # discounts given after it. Which those are is read from the form's own figures, discount
+    # by discount (2026-11-29: Aditya's net value is after the scheme discount and before the
+    # "Other discount", so a net value that was not the charges alone was compared as printed
+    # and every such deal read as short by its other discount -- 101 of 310 deliveries short
+    # of the NDC; uc03_statement_totals.discounts_after_net_value). Where the figures show
+    # nothing, the net value stands as printed.
     printed = billed
     given = sum(read.discounts.values(), Decimal(0))
-    charges = sum(read.components.values(), Decimal(0))
-    less_discounts = (by_receipts is None and given > 0 and abs(printed - charges) <= _INVOICE_TOLERANCE
-                      and abs(printed - (charges - given)) > _INVOICE_TOLERANCE)
+    after_net = (discounts_after_net_value(document["fields"], read, printed)
+                 if by_receipts is None and given > 0 else None)
+    less = after_net["amount"] if after_net else Decimal(0)
+    less_discounts = less > 0
     if less_discounts:
-        billed = printed - given
+        billed = printed - less
     delivered = facts.delivery_date
     if delivered is None and not judged_now:
         return RuleOutcome(code, "SKIPPED", _NO_DELIVERY_DATE)
@@ -1238,15 +1254,22 @@ def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> Rul
     net = received - refunded
     gap = net - billed
     refund_text = f" less {_rupees(refunded)} refunded" if refunded else ""
-    how = ("the net value printed on the account statement (" + _rupees(printed) + ") less the discounts it "
-           "prints (" + _rupees(given) + ")" if less_discounts else "the net value printed on the account statement")
+    how = "the net value printed on the account statement"
+    if less_discounts:
+        named = ", ".join(_discount_name(key) for key in after_net["keys"])
+        shown = ("its Total Receipts count them beside the money" if after_net["shownBy"] == SHOWN_BY_TOTAL_RECEIPTS
+                 else "its net value is its charges before them")
+        how = (f"the net value printed on the account statement ({_rupees(printed)}) less the discounts it gives "
+               f"after it ({named}: {_rupees(less)}; {shown})")
     if by_receipts is not None:
         how = by_receipts["how"]
     details = {"statementTotal": str(billed), "statementNetPrinted": str(printed) if by_receipts is None else None,
                "statementTotalReceiptsPrinted": str(by_receipts["printed"]) if by_receipts is not None else None,
                "comparedWith": "TOTAL_RECEIPTS" if by_receipts is not None else "NET_VALUE",
-               "statementDiscounts": (str(given) if less_discounts else
+               "statementDiscounts": (str(less) if less_discounts else
                                       str(by_receipts["discounts"]) if by_receipts and by_receipts["discounts"] else None),
+               "statementDiscountsAfterNet": list(after_net["keys"]) if less_discounts else None,
+               "statementDiscountsShownBy": after_net["shownBy"] if less_discounts else None,
                "statementReceivedLines": str(read.receipts),
                "received": str(received), "refunded": str(refunded), "difference": str(gap),
                "receipts": str(money.get("receipts")), "loan": str(money.get("loan")),

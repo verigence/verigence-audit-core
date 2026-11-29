@@ -198,7 +198,8 @@ def test_a_net_value_printed_before_the_discounts_is_compared_less_them(journey)
     result = _check(journey)
     assert result.outcome == "PASS", result.reason
     assert D(result.details["statementTotal"]) == D(1145000) and D(result.details["statementNetPrinted"]) == D(1150000)
-    assert "less the discounts it prints" in result.reason
+    assert "less the discounts it gives after it" in result.reason
+    assert result.details["statementDiscountsAfterNet"] == ["ADDITIONAL_DISCOUNT"]
     add_receipt_payment(journey, amount="6581", receipt_number="R-2", receipt_date="2026-09-02")
     result = _check(journey)
     assert result.outcome == "FAIL" and D(result.details["difference"]) == D(6581)
@@ -210,6 +211,128 @@ def test_a_net_value_already_net_of_the_discounts_stands_as_printed(journey) -> 
     add_receipt_payment(journey, amount="1145000", receipt_number="R-1", receipt_date="2026-09-01")
     result = _check(journey)
     assert result.outcome == "PASS" and result.details["statementDiscounts"] is None
+
+
+# Aditya's NDC: the scheme discount is taken off before the net value; the "Other discount (if any)"
+# is written below it, among the credits, and counted in its Total Receipts.
+ADITYA = [
+    {"particulars_raw": "EX-SHOW ROOM PRICE OF VEHICLE", "debit_amount": 1000000},
+    {"particulars_raw": "TCS ON INVOICE", "debit_amount": 10000},
+    {"particulars_raw": "INSURANCE COST", "debit_amount": 40000},
+    {"particulars_raw": "REGISTRATION COST", "debit_amount": 100000},
+    {"particulars_raw": "SCHEME DISCOUNT", "credit_amount": 20000},
+    {"particulars_raw": "Net value", "debit_amount": 1130000},
+    {"particulars_raw": "OTHER DISCOUNT (IF ANY)", "credit_amount": 5000},
+    {"particulars_raw": "MR NO. 4411", "credit_amount": 1125000},
+]
+
+
+def test_a_discount_given_after_the_net_value_is_taken_off_it_and_one_already_in_it_is_not(journey) -> None:
+    """Live 2026-11-29: the net value is the charges less the scheme discount; the other discount
+    is given after it. The customer owes the net value less the other discount only. Before, a
+    net value that was not the charges alone stood as printed, and the deal read Rs 5,000 short."""
+    _statement(journey, ADITYA, total_receipts=1130000, balance_amount=0)
+    _delivered(journey, 30)
+    add_receipt_payment(journey, amount="1125000", receipt_number="R-1", receipt_date="2026-09-01")
+    result = _check(journey)
+    assert result.outcome == "PASS", result.reason
+    assert D(result.details["statementTotal"]) == D(1125000) and D(result.details["statementNetPrinted"]) == D(1130000)
+    assert D(result.details["statementDiscounts"]) == D(5000)
+    assert result.details["statementDiscountsAfterNet"] == ["ADDITIONAL_DISCOUNT"]
+    assert result.details["statementDiscountsShownBy"] == "NET_VALUE"
+    assert "Dealer cash / additional discount" in result.reason and "its net value is its charges before them" in result.reason
+
+
+def _misread(lines: list[dict]) -> list[dict]:
+    """The same NDC with a charge row misread (Rs 40,000 read 4,000): its charges no longer give its net value."""
+    return [{**row, "debit_amount": 4000} if row["particulars_raw"] == "INSURANCE COST" else row for row in lines]
+
+
+def test_where_the_charges_cannot_be_followed_the_total_receipts_show_the_discount_counted_beside_the_money(journey) -> None:
+    _statement(journey, _misread(ADITYA), total_receipts=1130000, balance_amount=0)
+    _delivered(journey, 30)
+    add_receipt_payment(journey, amount="1125000", receipt_number="R-1", receipt_date="2026-09-01")
+    result = _check(journey)
+    assert result.outcome == "PASS", result.reason
+    assert D(result.details["statementTotal"]) == D(1125000)
+    assert result.details["statementDiscountsAfterNet"] == ["ADDITIONAL_DISCOUNT"]
+    assert result.details["statementDiscountsShownBy"] == "TOTAL_RECEIPTS"
+    assert "its Total Receipts count them beside the money" in result.reason
+
+
+def test_total_receipts_that_are_the_payment_rows_alone_show_no_discount_after_the_net_value(journey) -> None:
+    _statement(journey, _misread(ADITYA), total_receipts=1125000, balance_amount=5000)
+    _delivered(journey, 30)
+    add_receipt_payment(journey, amount="1125000", receipt_number="R-1", receipt_date="2026-09-01")
+    result = _check(journey)
+    assert result.outcome == "FAIL" and D(result.details["difference"]) == D(-5000)
+    assert D(result.details["statementTotal"]) == D(1130000) and result.details["statementDiscounts"] is None
+
+
+def test_where_the_forms_figures_show_nothing_the_net_value_stands_as_printed(journey) -> None:
+    """Short by exactly a discount row is not taken as that discount on its word: only the form's
+    own figures show where a discount sits."""
+    _statement(journey, _misread(ADITYA))  # no Total Receipts printed
+    _delivered(journey, 30)
+    add_receipt_payment(journey, amount="1125000", receipt_number="R-1", receipt_date="2026-09-01")
+    result = _check(journey)
+    assert result.outcome == "FAIL" and D(result.details["difference"]) == D(-5000)
+    assert result.details["statementDiscountsAfterNet"] is None
+
+
+def test_money_short_by_a_discount_already_in_the_net_value_stays_a_finding(journey) -> None:
+    """The discount given twice: the net value is after the scheme discount, and the money is short
+    by the scheme discount again."""
+    _statement(journey, ADITYA, total_receipts=1130000, balance_amount=0)
+    _delivered(journey, 30)
+    add_receipt_payment(journey, amount="1105000", receipt_number="R-1", receipt_date="2026-09-01")
+    result = _check(journey)
+    # (FAIL, or waiting for the receipt the NDC's own payment row shows: never a pass)
+    assert result.outcome in {"FAIL", "SKIPPED"} and D(result.details["difference"]) == D(-20000)
+    assert D(result.details["statementTotal"]) == D(1125000)
+    assert result.details["statementDiscountsAfterNet"] == ["ADDITIONAL_DISCOUNT"]
+
+
+def test_a_bonus_written_on_the_cash_row_is_a_discount_not_money_received(journey) -> None:
+    """Live 2026-11-29: "Cash Bonus", "Cash CR Note", "Cash Dealer Discount" on Aditya's cash row were
+    read as payments -- a receipt asked for that cannot exist, and the money short by the row."""
+    lines = [row for row in ADITYA if row["particulars_raw"] != "OTHER DISCOUNT (IF ANY)"]
+    _statement(journey, [*lines, {"particulars_raw": "Cash Bonus", "credit_amount": 5000}],
+               total_receipts=1130000, balance_amount=0)
+    _delivered(journey, 30)
+    add_receipt_payment(journey, amount="1125000", receipt_number="R-1", receipt_date="2026-09-01")
+    result = _check(journey)
+    assert result.outcome == "PASS", result.reason
+    assert result.details["statementDiscountsAfterNet"] == ["OTHER_SCHEME"]
+    assert D(result.details["statementReceivedLines"]) == D(1125000)
+
+
+@pytest.mark.parametrize(("label", "benefit"), [
+    ("Cash Bonus", "OTHER_SCHEME"), ("CASH (BONOUS)", "OTHER_SCHEME"), ("Cash - CR Note", "OTHER_SCHEME"),
+    ("CASH CR. NOTE", "OTHER_SCHEME"), ("Cash Credit Note", "OTHER_SCHEME"), ("Cash Loyalty", "OTHER_SCHEME"),
+    ("Cash Dealer Discount", "ADDITIONAL_DISCOUNT"), ("CASH CASH DISCOUNT", "ADDITIONAL_DISCOUNT"),
+    ("Dealer Discount", "ADDITIONAL_DISCOUNT"), ("Consumer Discount", "CASH_DISCOUNT"),
+    ("Cash (Exchange Bonus)", "EXCHANGE_BONUS"), ("CASH - CORPORATE DISCOUNT", "CORPORATE_PRIVILEGE"),
+])
+def test_a_benefit_written_on_a_payment_row_is_read_as_the_benefit(label: str, benefit: str) -> None:
+    read = read_statement([*CHARGES[:4], {"particulars_raw": label, "credit_amount": 7000}])
+    assert read.discounts == {benefit: D(7000)} and not read.received and read.receipts == 0 and not read.unmapped
+
+
+@pytest.mark.parametrize("label", ["Cash", "CASH PHONEPE", "Cash deposit to bank", "CASH 12/11/26", "Cash MR No 55",
+                                   "CASH BANK QR", "Cash discover card"])
+def test_a_cash_row_with_any_other_word_is_money_received_as_before(label: str) -> None:
+    read = read_statement([*CHARGES[:4], {"particulars_raw": label, "credit_amount": 7000}])
+    assert not read.discounts and [amount for _, amount in read.received] == [D(7000)]
+
+
+def test_the_dealers_discount_on_the_cash_row_and_on_the_other_discount_row_is_one_discount() -> None:
+    both = [{"particulars_raw": "OTHER DISCOUNT (IF ANY)", "credit_amount": 7000},
+            {"particulars_raw": "Cash Dealer Discount", "credit_amount": 7000}]
+    assert read_statement([*CHARGES[:4], *both]).discounts == {"ADDITIONAL_DISCOUNT": D(7000)}
+    both[1]["credit_amount"] = 3000  # two figures for one line: left for a person
+    read = read_statement([*CHARGES[:4], *both])
+    assert not read.discounts and read.conflicts[0]["key"] == "ADDITIONAL_DISCOUNT"
 
 
 # Utkal's "Final Vehicle Accounts Statement": no net value; Total Cost, Total Receipts, a balance.
