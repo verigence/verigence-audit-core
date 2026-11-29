@@ -1,0 +1,249 @@
+"""DMS dump for model discovery (product owner 2026-11-29): the SKU of a booking no document
+names, from the DMS booking / delivery dump row matched to it (the ladder's step 5).
+
+Live, 29 Nov 2026: 616 of Mahindra Orissa's 2,838 bookings carried no SKU; a matched DMS row
+named exactly one SKU for 177 of them. A row matched on the mobile or the name alone can be
+another booking of the same customer (a BE 6 row sat on a MAXX HD booking), so such a match
+sets a SKU only with a second thing agreeing.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+from uuid import uuid4
+
+import test_uc03_model_resolution as base
+from sqlalchemy import text
+from test_uc03_model_resolution import _seed_price_list, _vehicle
+from test_uc03_sku_ladder import _booking_form, _correct_field
+
+import audit_core.uc03_model_resolution as mr
+from audit_core.uc03_dms_sku_discovery import JOB, _parse, queue_for_dump
+from audit_core.uc03_sku_words import WordResult
+
+journey = base.journey
+
+_LIST = [
+    {"model": "THAR", "variant": "LX", "components": {"EX_SHOWROOM": "1400000"}},
+    {"model": "THAR", "variant": "AX", "components": {"EX_SHOWROOM": "1300000"}},
+    {"model": "BOLERO", "variant": "B6", "components": {"EX_SHOWROOM": "900000"}},
+]
+
+
+# ── the rule on its own ───────────────────────────────────────────────────────
+def _named(sku: str, *, kind: str = "BOOKING", sure: bool = True, name: bool | None = True,
+           master: str = "1400000"):
+    row = {"product_sku_id": sku, "sku_code": sku, "master_ex_showroom": Decimal(master)}
+    reading = {"dumpKind": kind, "sure": sure, "nameAgrees": name}
+    return reading, WordResult(status="IDENTIFIED", row=row, candidates=[row], detail={})
+
+
+def _not_named(kind: str = "BOOKING"):
+    return {"dumpKind": kind, "sure": True, "nameAgrees": True}, WordResult(status="AMBIGUOUS", row=None,
+                                                                             candidates=[], detail={})
+
+
+def test_a_sure_match_naming_one_sku_sets_it():
+    target = mr._dms_target([_named("LX")], [])
+    assert target["result"].row["sku_code"] == "LX" and target["check"] == "MISSING"
+    assert target["why"] == "the match names the booking on its own"
+
+
+def test_words_that_name_no_single_sku_set_nothing():
+    assert mr._dms_target([_not_named()], []) is None
+    assert mr._dms_target([], []) is None
+
+
+def test_a_weaker_match_alone_sets_nothing():
+    assert mr._dms_target([_named("LX", sure=False)], []) is None
+    assert mr._dms_target([_named("LX", sure=False)], [{"exShowroom": Decimal(1300000)}]) is None
+
+
+def test_a_weaker_match_is_taken_when_the_booking_forms_price_is_that_skus():
+    target = mr._dms_target([_named("LX", sure=False)], [{"exShowroom": Decimal(1400001)}])
+    assert target["check"] == "MATCH" and "ex-showroom" in target["why"]
+
+
+def test_a_weaker_match_is_taken_when_both_dumps_name_the_same_sku():
+    target = mr._dms_target([_named("LX", sure=False), _named("LX", kind="DELIVERY", sure=False)], [])
+    assert target["reading"]["dumpKind"] == "DELIVERY"  # the vehicle delivered is the one recorded
+
+
+def test_a_weaker_match_whose_name_differs_is_never_taken():
+    assert mr._dms_target([_named("LX", sure=False, name=False)], [{"exShowroom": Decimal(1400000)}]) is None
+
+
+def test_dumps_naming_different_skus_set_nothing():
+    assert mr._dms_target([_named("LX"), _named("AX", kind="DELIVERY", master="1300000")], []) is None
+
+
+def test_a_weaker_row_that_may_not_decide_does_not_block_the_sure_one():
+    target = mr._dms_target([_named("LX"), _named("AX", kind="DELIVERY", sure=False, master="1300000")], [])
+    assert target["result"].row["sku_code"] == "LX"
+
+
+def test_the_job_tag_names_the_project_and_whether_it_writes():
+    assert _parse("tenant-1:dms-sku-2026-11-29") == ("tenant-1", False)
+    assert _parse("tenant-1:dump-abc-commit") == ("tenant-1", True)
+
+
+# ── on a Journey ──────────────────────────────────────────────────────────────
+def _dms_row(c, *, kind="BOOKING", model="THAR", variant="LX", basis="BOOKING_NUMBER", name=True, day="CURRENT_DATE - 2",
+             outcome="MATCHED"):
+    dealer = c.execute(text("SELECT dealer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+                       {"t": c.tenant_id, "j": c.journey_id}).scalar_one()
+    dump = uuid4()
+    c.execute(text(f"""INSERT INTO auditcore.p2_dms_dumps (tenant_id, dump_id, dump_kind, dealer_id, business_date,
+                period_month, file_name, file_format, row_count, uploaded_by)
+                VALUES (:t, :id, :k, :d, {day}, date_trunc('month', CURRENT_DATE), 'dms.xlsx', 'DMS', 1, 'u')"""),
+              {"t": c.tenant_id, "id": dump, "k": kind, "d": dealer})
+    c.execute(text("""INSERT INTO auditcore.p2_dms_dump_rows (tenant_id, dump_id, row_no, dump_kind, dealer_id, model,
+                variant, journey_id, match_basis, name_agrees, outcome)
+                VALUES (:t, :id, 1, :k, :d, :m, :v, :j, :b, :n, :o)"""),
+              {"t": c.tenant_id, "id": dump, "k": kind, "d": dealer, "m": model, "v": variant, "j": c.journey_id,
+               "b": basis, "n": name, "o": outcome})
+    return dump
+
+
+def _sync(c):
+    return mr.sync_model_resolution(c, tenant_id=c.tenant_id, journey_id=c.journey_id, correlation_id="")
+
+
+def _no_sku(c) -> bool:
+    vehicle = _vehicle(c)
+    return vehicle is None or vehicle["product_sku_id"] is None
+
+
+def _open_finding(c) -> bool:
+    return c.execute(
+        text("SELECT 1 FROM auditcore.audit_findings WHERE tenant_id=:t AND journey_id=:j "
+             "AND finding_type_code='MODEL_NOT_IDENTIFIED' AND finding_status='OPEN'"),
+        {"t": c.tenant_id, "j": c.journey_id}).first() is not None
+
+
+def test_the_dms_row_sets_the_sku_the_booking_form_could_not_name(journey):
+    c = journey
+    lx, _ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR"})  # fits LX and AX
+    _sync(c)
+    assert _no_sku(c) and _open_finding(c)
+
+    _dms_row(c)
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id)["sku"]
+    result = _sync(c)
+    v = _vehicle(c)
+    assert result["source"] == "DMS" and result["basis"] == "AUTO_DMS_MATCHED", result
+    assert v["product_sku_id"] == lx and v["match_basis"] == "AUTO_DMS_MATCHED"
+    assert v["selection_status"] == "TENTATIVE" and v["selection_method"] == "MODEL_RESOLUTION_DMS_V1"
+    evidence = v["match_evidence"]
+    assert evidence["source"] == "DMS" and evidence["documentType"] == "dms_booking_dump"
+    assert evidence["dms"]["matchBasis"] == "BOOKING_NUMBER" and evidence["bookingFormRead"] == "THAR"
+    assert not _open_finding(c)
+    assert mr.BASIS_LABELS["AUTO_DMS_MATCHED"].startswith("Set from the dealership's DMS dump")
+
+
+def test_the_dms_sets_a_sku_when_no_paper_names_the_vehicle_at_all(journey):
+    c = journey
+    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _dms_row(c, variant="AX", basis="CHASSIS", kind="DELIVERY")
+    result = _sync(c)
+    assert result.get("source") == "DMS", result
+    assert _vehicle(c)["product_sku_id"] == ax
+
+
+def test_a_match_on_the_mobile_needs_the_booking_forms_price(journey):
+    c = journey
+    lx, _ax, _b6 = _seed_price_list(c, _LIST)
+    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1250000"})
+    _dms_row(c, basis="MOBILE_NAME")
+    _sync(c)
+    assert _no_sku(c)
+
+    _correct_field(c, doc, "ex_showroom_price", "1400000")
+    result = _sync(c)
+    assert result.get("source") == "DMS" and _vehicle(c)["product_sku_id"] == lx
+    assert _vehicle(c)["match_evidence"]["priceCheck"] == "MATCH"
+
+
+def test_a_sure_key_with_another_customers_name_sets_nothing(journey):
+    c = journey
+    _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR"})
+    _dms_row(c, name=False)
+    _sync(c)
+    assert _no_sku(c)
+    assert _open_finding(c)
+
+
+def test_a_superseded_dump_is_not_read(journey):
+    c = journey
+    _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR"})
+    dump = _dms_row(c)
+    c.execute(text("UPDATE auditcore.p2_dms_dumps SET status='SUPERSEDED' WHERE tenant_id=:t AND dump_id=:d"),
+              {"t": c.tenant_id, "d": dump})
+    _sync(c)
+    assert _no_sku(c)
+
+
+def test_the_dms_sku_stays_when_the_booking_form_reads_another_model(journey):
+    """The model box is the misread one (XEV 9S forms read as "XUV 700"): the DMS's SKU is not
+    cleared as "another model than the booking form names", and nothing is asked again."""
+    c = journey
+    lx, _ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "BOLERO", "vehicle_variant": "ZX9"})
+    _dms_row(c)
+    assert _sync(c).get("source") == "DMS"
+    again = _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == lx and v["match_basis"] == "AUTO_DMS_MATCHED", again
+    assert not _open_finding(c)
+
+
+def test_a_newer_dump_naming_another_sku_moves_the_dms_sku(journey):
+    c = journey
+    lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR"})
+    _dms_row(c, day="CURRENT_DATE - 3")
+    _sync(c)
+    assert _vehicle(c)["product_sku_id"] == lx
+    _dms_row(c, variant="AX", day="CURRENT_DATE - 1")
+    result = _sync(c)
+    assert result.get("changed") and _vehicle(c)["product_sku_id"] == ax
+
+
+def test_a_booking_form_that_names_a_sku_replaces_the_dms_sku(journey):
+    c = journey
+    lx, ax, _b6 = _seed_price_list(c, _LIST)
+    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1300000"})
+    _dms_row(c)
+    _sync(c)
+    assert _vehicle(c)["product_sku_id"] == lx
+    _booking_form(c, {"vehicle_variant": "AX"}, doc=doc)
+    result = _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_MATCHED", result
+
+
+def test_a_sku_a_person_set_is_never_touched_by_the_dms(journey):
+    c = journey
+    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR"})
+    mr._pin_human(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=ax,
+                  method="MODEL_RESOLUTION_PC_PICK_V1", basis="PC_CONFIRMED", evidence={})
+    _dms_row(c)
+    _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == ax and v["match_basis"] == "PC_CONFIRMED"
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+
+def test_a_dumps_match_queues_its_bookings_without_a_sku_once(journey):
+    c = journey
+    _seed_price_list(c, _LIST)
+    dump = _dms_row(c)
+    assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=dump, journey_ids=[str(c.journey_id)]) is True
+    job = c.execute(text("SELECT job_kind, tag, reports, status FROM auditcore.p2_worker_jobs WHERE tag = :tag"),
+                    {"tag": f"{c.tenant_id}:dump-{dump}-commit"}).mappings().one()
+    assert job["job_kind"] == JOB and job["reports"] == [str(c.journey_id)] and job["status"] == "PENDING"
+    assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=dump, journey_ids=[str(c.journey_id)]) is False
+    assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=uuid4(), journey_ids=[]) is False

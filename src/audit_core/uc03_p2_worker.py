@@ -5588,6 +5588,11 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # uc03_dms_rematch. A dry run (rolled back) unless the label ends with "-commit".
         from audit_core.uc03_dms_rematch import run_dms_rematch
         return run_dms_rematch, (engine, tag, reports)
+    if kind == "DMS_SKU_DISCOVERY":
+        # The SKU of a booking no document names, from the DMS dump row matched to it
+        # (2026-11-29): see uc03_dms_sku_discovery. A dry run unless the label ends with "-commit".
+        from audit_core.uc03_dms_sku_discovery import run_dms_sku_discovery
+        return run_dms_sku_discovery, (engine, tag, reports)
     if kind == "DMS_REPORT_REBUILD":
         # DMS reports already generated, counted again by the current rules and corrected in
         # place (2026-11-20): see uc03_dms_report_rebuild. A dry run unless the label ends
