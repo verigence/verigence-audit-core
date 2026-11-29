@@ -964,6 +964,9 @@ def eighth_pass() -> None:
                 if value:
                     docs.setdefault(f"{f['type']}:{f['di_document_id']}", {"type": f["type"]})[f["field_key"]] = value
             current = mr._current_rows(c, tenant_id=LIVE, journey_id=journey_id)
+            if current.get("skipped"):
+                verdicts[("corrected: " if decision.get("was") else "set: ") + "not cross-checked (price list taken on the invoice's date)"] += 1
+                continue
             target = (decision["model"], decision["variant"])
             papers_out, agree, differ = [], 0, 0
             for doc in docs.values():
