@@ -809,6 +809,45 @@ def fifth_pass() -> None:
             print("   differs:", j(item))
 
 
+# ── sixth pass: the DMS discovery rule as built (uc03_model_resolution step 5), read only --
+# what it would set on every booking with no SKU ──
+def sixth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        no_sku = [r for r in rows if not r["product_sku_id"]]
+        print(f"\n########## Sixth pass, Mahindra Orissa: DMS discovery dry run on {len(no_sku)} bookings with no SKU")
+        counts: Counter = Counter()
+        by_why: Counter = Counter()
+        by_model: Counter = Counter()
+        by_price: Counter = Counter()
+        items = []
+        for r in no_sku:
+            journey_id = UUID(str(r["journey_id"]))
+            try:
+                if mr.booking_cancelled(c, tenant_id=LIVE, journey_id=journey_id):
+                    counts["cancelled booking"] += 1
+                    continue
+                decision = mr.dms_discovery_decision(c, tenant_id=LIVE, journey_id=journey_id)
+            except Exception as exc:  # noqa: BLE001
+                counts[f"failed: {type(exc).__name__}"] += 1
+                continue
+            if decision is None:
+                counts["not set"] += 1
+                continue
+            counts["WOULD SET"] += 1
+            by_why[f"{decision['dump']} {decision['match']}: {decision['why']}"] += 1
+            by_model[str(decision["model"])] += 1
+            by_price[str(decision["priceCheck"])] += 1
+            items.append({"ref": r["journey_reference"], **decision})
+        print("dry run:", j(dict(counts)))
+        print("would set, by the row and why it is trusted:", j(dict(by_why.most_common())))
+        print("would set, by model:", j(dict(by_model.most_common())))
+        print("would set, the booking form's ex-showroom against the SKU's master:", j(dict(by_price)))
+        for item in items:
+            print("   set:", j(item))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -820,3 +859,5 @@ if "4" in PASSES:
     fourth_pass()
 if "5" in PASSES:
     fifth_pass()
+if "6" in PASSES:
+    sixth_pass()
