@@ -124,8 +124,31 @@ with engine.connect() as c:
                         else:
                             unmatched.append((label_of(row), amount))
                 line = next(((label, amount) for label, amount in unmatched if near(shortfall, amount)), None)
-                if state == "loan counted":
-                    what = "loan already counted; short for another reason"
+                # Why short, with the loan counted: the first of these the shortfall equals.
+                old = (read.old_vehicle_value if read is not None else None) or Decimal(0)
+                discounts = list(read.discounts.values()) if read is not None else []
+                parts = dict(read.components) if read is not None else {}
+                rest = sum((amount for _, amount in unmatched), Decimal(0))
+                figures = [x for x in (ndc, do, letter) if x]
+                if state == "loan counted" and any(near(shortfall, x - loan) for x in figures if x > loan):
+                    what = "the loan counted is less than another loan figure on file, by the shortfall"
+                elif state == "loan counted" and line is not None:
+                    what = "an NDC payment row with no receipt on file" + (" (names finance / a bank)" if FINANCE_WORD.search(line[0]) else "")
+                    labels[line[0]] += 1
+                elif state == "loan counted" and unmatched and abs(shortfall - rest) <= 1:
+                    what = "the NDC payment rows with no receipt on file, together"
+                elif state == "loan counted" and old > 0 and abs(shortfall - old) <= 1:
+                    what = "the old vehicle's value"
+                elif state == "loan counted" and discounts and (abs(shortfall - sum(discounts, Decimal(0))) <= 1
+                                                                or any(abs(shortfall - d) <= 1 for d in discounts)):
+                    what = "a discount row of the NDC"
+                elif state == "loan counted" and any(abs(shortfall - v) <= 1 for v in parts.values()):
+                    key = next(k for k, v in parts.items() if abs(shortfall - v) <= 1)
+                    what = f"a charge row of the NDC: {key}"
+                elif state == "loan counted" and unmatched:
+                    what = "unexplained; the NDC lists payment rows with no receipt (other amounts)"
+                elif state == "loan counted":
+                    what = "unexplained; every NDC payment row has its receipt"
                 elif near(shortfall, ndc):
                     what = "shortfall = the NDC's financier row, not counted"
                 elif near(shortfall, do):
