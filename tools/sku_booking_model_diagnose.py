@@ -809,7 +809,7 @@ def fifth_pass() -> None:
             print("   differs:", j(item))
 
 
-# ── sixth pass: the DMS discovery rule as built (uc03_model_resolution step 5), read only --
+# ── sixth pass: the DMS discovery rule as built (uc03_model_resolution step 5: words + price), read only --
 # what it would set on every booking with no SKU ──
 def sixth_pass() -> None:
     with engine.connect() as c:
