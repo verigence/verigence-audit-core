@@ -264,3 +264,125 @@ with engine.connect() as c:
             }))
             replay(c, tenant_id, row)
         print(f"\nreplayed {len(seen)} of {len({str(r['journey_id']) for r, _ in todo})}")
+
+
+# ── second pass: the bookings with no SKU, the price-mismatch pins, and what the PC is shown ──
+_alias_cache: dict[str, list] = {}
+_real_aliases = mr._oem_model_aliases
+
+
+def _cached_aliases(connection, *, oem_code):
+    if oem_code not in _alias_cache:
+        _alias_cache[oem_code] = _real_aliases(connection, oem_code=oem_code)
+    return _alias_cache[oem_code]
+
+
+mr._oem_model_aliases = _cached_aliases
+
+LIVE = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"  # Mahindra Orissa
+with engine.connect() as c:
+    set_tenant_context(c, LIVE)
+    rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+    print(f"\n########## Second pass, Mahindra Orissa: {len(rows)} bookings")
+    print("SKU by how it was set:", j(dict(Counter(
+        str(r["match_basis"]) if r["product_sku_id"] else "NO SKU" for r in rows).most_common())))
+
+    # 1. Bookings whose paper names a vehicle and no SKU is pinned: what the resolver says today.
+    no_sku = [r for r in rows if not r["product_sku_id"] and papers(r["reads"])]
+    decisions: Counter = Counter()
+    statuses: Counter = Counter()
+    unrecognised: Counter = Counter()
+    uncertain_models: Counter = Counter()
+    ambiguous_models: Counter = Counter()
+    no_model_words: Counter = Counter()
+    by_month: Counter = Counter()
+    has_invoice: Counter = Counter()
+    examples: dict[str, list] = {}
+    for r in no_sku:
+        journey_id = UUID(str(r["journey_id"]))
+        by_month[str(r["created_at_utc"])[:7]] += 1
+        try:
+            state = mr._pin_state(c, tenant_id=LIVE, journey_id=journey_id)
+            ev = mr._evaluate(c, tenant_id=LIVE, journey_id=journey_id, state=state)
+            decision = mr._decide(ev, state, recheck_legacy=False)
+        except Exception as exc:  # noqa: BLE001
+            decisions[f"replay failed: {type(exc).__name__}"] += 1
+            continue
+        action = str(decision.get("action")) + (f" ({ev.get('reason')})" if ev.get("skipped") else "")
+        decisions[action] += 1
+        if ev.get("skipped"):
+            continue
+        has_invoice["vehicle invoice on file" if ev.get("invoices") else "no vehicle invoice"] += 1
+        res, booking = ev.get("bookingResult"), ev.get("booking") or {}
+        status = res.status if res is not None else "NO BOOKING READING"
+        statuses[status] += 1
+        model = (res.detail.get("model") if res is not None else None) or "-"
+        if status == "UNRECOGNISED_WORD":
+            for word in res.detail.get("unrecognised") or []:
+                unrecognised[f"{model}: {word}"] += 1
+        elif status == "CATEGORY_UNCERTAIN":
+            uncertain_models[model] += 1
+        elif status == "AMBIGUOUS":
+            ambiguous_models[f"{model} ({'no trim word' if not res.detail.get('words') else 'trim fits several'})"] += 1
+        elif status == "NO_MODEL":
+            no_model_words[str(booking.get("model"))[:40]] += 1
+        bucket = examples.setdefault(status, [])
+        if len(bucket) < 12:
+            bucket.append({"ref": r["journey_reference"], "model": booking.get("model"), "variant": booking.get("variant"),
+                           "exShowroom": booking.get("exShowroom"), "words": res.detail.get("words") if res else None,
+                           "stated": res.detail.get("stated") if res else None,
+                           "invoices": [{"model": i.get("model"), "variant": i.get("variant"), "status": x.status}
+                                        for i, x in ev.get("invoices") or []]})
+    print(f"paper names a vehicle, no SKU: {len(no_sku)}; by month created:", j(dict(sorted(by_month.items()))))
+    print("  resolver's decision today:", j(dict(decisions.most_common())))
+    print("  booking form's words:", j(dict(statuses.most_common())))
+    print("  invoice:", j(dict(has_invoice)))
+    print("  words no SKU of the model carries (top 60):", j(dict(unrecognised.most_common(60))))
+    print("  EV or ICE not certain, by model:", j(dict(uncertain_models.most_common())))
+    print("  several SKUs fit, by model:", j(dict(ambiguous_models.most_common())))
+    print("  words naming no model (top 40):", j(dict(no_model_words.most_common(40))))
+    for status, items in examples.items():
+        print(f"  examples {status}:")
+        for item in items:
+            print("    ", j(item))
+
+    # 2. Pins made from the booking form's words at another price than the form quotes.
+    gaps: Counter = Counter()
+    far = []
+    for r in rows:
+        evidence = r["match_evidence"] if isinstance(r["match_evidence"], dict) else {}
+        if not r["product_sku_id"] or r["match_basis"] != "AUTO_PRICE_MISMATCH":
+            continue
+        try:
+            master, offered = float(evidence.get("masterExShowroom")), float(evidence.get("documentExShowroom"))
+        except (TypeError, ValueError):
+            gaps["no price on the paper"] += 1
+            continue
+        gap = abs(offered - master) / master if master else 1
+        gaps["within 1%" if gap <= 0.01 else "1-5%" if gap <= 0.05 else "5-15%" if gap <= 0.15 else "over 15%"] += 1
+        if gap > 0.15:
+            far.append({"ref": r["journey_reference"], "source": evidence.get("source"),
+                        "paper": f"{evidence.get('modelText')} / {evidence.get('variantText')}", "paperPrice": offered,
+                        "sku": f"{r['sku_model']} / {r['sku_variant']}", "masterPrice": master})
+    print("pinned at another price than the paper quotes (AUTO_PRICE_MISMATCH):", j(dict(gaps)))
+    for item in far[:40]:
+        print("   over 15%:", j(item))
+
+    # 3. What the PC is shown on the bookings whose paper prints XUV 300.
+    ids = [r["journey_id"] for r in rows if any(is_300(d["words"]) for d in papers(r["reads"]))]
+    refs = {str(r["journey_id"]): r["journey_reference"] for r in rows}
+    for f in c.execute(text("""
+        SELECT journey_id, rule_key, finding_status, severity, title, left(description, 700) AS description, updated_at_utc
+          FROM auditcore.audit_findings
+         WHERE tenant_id = :t AND journey_id = ANY(:ids)
+           AND (rule_key LIKE 'MODEL_NOT_IDENTIFIED%' OR rule_key LIKE '%SKU%' OR title ILIKE '%model%' OR title ILIKE '%SKU%')
+         ORDER BY journey_id, updated_at_utc"""), {"t": LIVE, "ids": ids}).mappings():
+        print("XUV300 finding:", refs.get(str(f["journey_id"])), j({k: f[k] for k in f.keys() if k != "journey_id"}))
+    for t in c.execute(text("""
+        SELECT journey_id, task_type, severity, task_status, title, left(description, 700) AS description, created_at_utc
+          FROM auditcore.p2_tasks
+         WHERE tenant_id = :t AND journey_id = ANY(:ids)
+           AND (title ILIKE '%model%' OR title ILIKE '%SKU%' OR title ILIKE '%vehicle%'
+                OR task_type ILIKE '%MODEL%' OR task_type ILIKE '%SKU%')
+         ORDER BY journey_id, created_at_utc"""), {"t": LIVE, "ids": ids}).mappings():
+        print("XUV300 task:", refs.get(str(t["journey_id"])), j({k: t[k] for k in t.keys() if k != "journey_id"}))
