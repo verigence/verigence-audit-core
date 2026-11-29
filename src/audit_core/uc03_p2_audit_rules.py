@@ -643,7 +643,7 @@ def excess_discount(facts: _Facts) -> RuleOutcome:
     # is always on the sheet, opted out by default) is no discount yet.
     if not any(dg.has_figure(r) for r in facts.sheet["discounts"]):
         return RuleOutcome(code, "PASS", "No discount on this deal.")
-    judged = [i for i in dg.assess(facts.sheet["discounts"], getattr(facts, "ndc_in_doubt", None)) if i["status"] != dg.UNKNOWN]
+    judged = [i for i in dg.assess_view(facts.sheet, getattr(facts, "ndc_in_doubt", None)) if i["status"] != dg.UNKNOWN]
     if not judged:
         return RuleOutcome(code, "SKIPPED", "The entitlement of the discounts given is not known yet.")
     if not dg.standards_known(facts.sheet):
@@ -692,31 +692,29 @@ def excess_discount(facts: _Facts) -> RuleOutcome:
 
 
 def kit_given_as_cash(facts: _Facts) -> RuleOutcome:
-    """Retired as a breach (product owner 2026-11-21, decision 1): a consumer
-    offer given in cash within the consumer scheme's package -- its cash plus
-    the accessories kit / 4th-year warranty it gives in kind -- is the scheme
-    availed, captured as such (uc03_discount_given.assess, ``schemeAvailed``)
-    and noted in the journey's system remarks. Anything above the package is
-    the EXCESS_DISCOUNT check's. The check stays so the tasks it raised before
-    close on re-evaluation."""
+    """Retired as a check of its own. A consumer offer above the scheme's cash is
+    the EXCESS_DISCOUNT check's (product owner 2026-11-29: "cash above the cash
+    offer is excess"); only the part the deal charges for and takes off -- the
+    accessories the kit gives free -- is the scheme given in kind, said here and
+    in the journey's system remarks. The check stays so the tasks it raised
+    before close on re-evaluation."""
     from audit_core import uc03_discount_given as dg
 
     code = "KIT_GIVEN_AS_CASH"
-    availed = [i for i in dg.assess(facts.sheet["discounts"], getattr(facts, "ndc_in_doubt", None))
+    availed = [i for i in dg.assess_view(facts.sheet, getattr(facts, "ndc_in_doubt", None))
                if i.get("schemeAvailed")]
     if not availed:
-        return RuleOutcome(code, "PASS", "No consumer-scheme benefit given in kind was taken as cash.")
+        return RuleOutcome(code, "PASS", "No consumer-scheme benefit in kind was taken off within the consumer offer.")
     return RuleOutcome(code, "PASS", "; ".join(scheme_availed_text(i) for i in availed) + ".")
 
 
 def scheme_availed_text(item: dict[str, Any]) -> str:
-    """"Consumer offer / scheme discount Rs 70,000 given: the consumer scheme
-    availed -- cash Rs 0, Accessories kit Rs 50,001 and Free extended warranty
-    (4th year) Rs 19,999 taken as cash" (decision 1, 2026-11-21)."""
-    availed = item["schemeAvailed"]
-    in_kind = " and ".join(f"{t['label']} {_rupees(t['amount'])}" for t in availed["inKind"])
-    return (f"{item['row']['label']} {_rupees(item['given'])} given: the consumer scheme availed -- cash "
-            f"{_rupees(availed['cash'])}, {in_kind} taken as cash instead of in kind")
+    """"Consumer offer / scheme discount Rs 18,000 given: the consumer scheme
+    availed: cash Rs 13,000, Free accessories Rs 5,000 charged on the deal and
+    taken off"."""
+    from audit_core import uc03_discount_given as dg
+
+    return f"{item['row']['label']} {_rupees(item['given'])} given: {dg.scheme_availed_words(item, _rupees)}"
 
 
 def cash_above_limit(facts: _Facts) -> RuleOutcome:

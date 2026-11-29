@@ -26,6 +26,7 @@ import pytest
 from conftest import delete_tenant_data
 from p2_support import (
     add_evidence,
+    add_extracted_field,
     add_ready_document,
     create_p2_journey,
     database_engine,
@@ -298,6 +299,64 @@ def test_invoice_discounts_name_the_cost_sheets_total_when_they_make_it_up(journ
     assert D(oem["current"]) == D(5000) and "NOT_ON_STATEMENT" not in oem["flags"]
     assert D(view["summary"]["discounts"]["current"]) == D(5000)
     assert not any(d["key"] == "COST_SHEET_DISCOUNT" and d.get("current") for d in view["discounts"])
+
+
+def _ndc_with_one_discount_figure(journey, figure: str | None, extra_rows: list[dict] | None = None) -> None:
+    _set_policy(journey, POLICY_ACCOUNT_STATEMENT)
+    document_id, _ = _ledger(journey, [
+        {"particulars_raw": "Vehicle cost", "debit_amount": 852000},
+        {"particulars_raw": "Accessories", "debit_amount": 5565},
+        {"particulars_raw": "Finance D/O", "credit_amount": 800000},
+        *(extra_rows or []),
+    ])
+    if figure is not None:
+        add_extracted_field(journey, di_document_id=document_id, field_key="discount_details", value=figure,
+                            document_type="customer_ledger")
+    _sync(journey)
+
+
+def test_an_ndc_printing_its_discount_as_one_figure_is_named_by_the_invoice(journey) -> None:
+    """Live 29 Nov 2026 (UTK-PP-261023-008; product owner: "discounts shown at one
+    place but audit summary it is not"): the NDC's Discount Details box read
+    "25000", no label. Only labelled rows were taken, so the Deal counted no
+    discount, set the Tally invoice's two discounts aside as "not on the NDC" and
+    showed a net payable Rs 25,000 too high. The invoice's discounts make up the
+    NDC's figure: they name it and count, as with the cost sheet's total."""
+    _ndc_with_one_discount_figure(journey, "5000")
+    add_ready_document(journey, "customer_invoice_dms", process_area="DELIVERY", **OEM_DISCOUNT_INVOICE)
+    view = _deal(journey)
+    oem = _benefit(view, "CASH_DISCOUNT")
+    assert D(oem["current"]) == D(5000) and "NOT_ON_STATEMENT" not in oem["flags"] and oem["fromStatement"] is True
+    assert any(s["documentType"] == "account_statement" and s.get("checks") for s in oem["sources"])
+    assert D(view["summary"]["discounts"]["current"]) == D(5000)
+    assert D(view["summary"]["net"]["current"]) == D(852000) + D(5565) - D(5000)
+    assert not any(d["key"] == "STATEMENT_DISCOUNT" and d.get("current") for d in view["discounts"])
+
+
+def test_an_ndc_discount_figure_no_document_names_is_one_untyped_line(journey) -> None:
+    _ndc_with_one_discount_figure(journey, "5000")
+    view = _deal(journey)
+    row = _benefit(view, "STATEMENT_DISCOUNT")
+    assert D(row["current"]) == D(5000) and row["label"] == "Discount on the NDC (type not printed)"
+    assert D(view["summary"]["discounts"]["current"]) == D(5000)
+    # No type printed, so no master can be its entitlement: never "more than entitled".
+    assert row["verdict"]["status"] in ("ENTITLEMENT_UNKNOWN", "NOT_JUDGED") and "OVER_ENTITLEMENT" not in row["flags"]
+
+
+def test_an_ndc_that_names_its_discounts_or_misreads_the_figure_adds_nothing(journey) -> None:
+    """The figure is taken only when the NDC names no discount row, and never when it
+    is not below the vehicle price the NDC charges (a misread)."""
+    _ndc_with_one_discount_figure(journey, "5000", [{"particulars_raw": "Other Discount (if any)", "credit_amount": 5000}])
+    view = _deal(journey)
+    assert not any(d["key"] == "STATEMENT_DISCOUNT" for d in view["discounts"])
+    assert D(view["summary"]["discounts"]["current"]) == D(5000)
+
+
+def test_an_ndc_discount_figure_above_the_vehicle_price_is_not_taken(journey) -> None:
+    _ndc_with_one_discount_figure(journey, "8520000")
+    view = _deal(journey)
+    assert not any(d["key"] == "STATEMENT_DISCOUNT" for d in view["discounts"])
+    assert view["summary"]["discounts"]["current"] is None
 
 
 def test_a_cost_sheet_discount_already_in_its_price_is_not_given_again(journey) -> None:

@@ -133,7 +133,7 @@ def test_benefits_against_entitlement_and_proof() -> None:
     assert (under["conclusion"], under["impact"]) == (summary.EXCEPTION, summary.CUSTOMER)
     not_known = summary.conclude_benefit({**base, "entitled": None, "eligibility": "NOT_EVALUATED", "billed": "20000",
                                           "sources": []}, unknown_results=unknown)
-    assert not_known["conclusion"] == summary.CANNOT and "not evaluated" in not_known["reason"]
+    assert not_known["conclusion"] == summary.CANNOT and "not reconciled against the masters" in not_known["reason"]
     no_rc = summary.conclude_benefit({**base, "key": "EXCHANGE_BONUS", "label": "Exchange bonus", "billed": "35000",
                                       "proof": {"documentType": "vehicle_rc", "document": "Vehicle RC", "onFile": False},
                                       "sources": []}, unknown_results=unknown)
@@ -239,6 +239,11 @@ def _source(connection, journey, kind, key, document_type, amount):
 def test_the_section_is_built_on_demand_from_the_other_tabs(journey):
     with journey.engine.begin() as connection:
         set_tenant_context(connection, journey.tenant_id)
+        # A standard price on record: the model is identified, so the discounts are judged.
+        connection.execute(
+            text("INSERT INTO auditcore.commercial_lines (tenant_id, journey_id, component_key, standard_amount, "
+                 "actual_amount) VALUES (:t, :j, 'ex_showroom_price', 1005000, 1005000)"),
+            {"t": journey.tenant_id, "j": journey.journey_id})
         _source(connection, journey, "COMMERCIAL", "ex_showroom_price", "tax_invoice_tally", "1005000")
         _source(connection, journey, "COMMERCIAL", "insurance_amount", "tax_invoice_tally", "40000")
         _source(connection, journey, "COMMERCIAL", "insurance_amount", "insurance_cover", "40000")
@@ -263,6 +268,10 @@ def test_the_section_is_built_on_demand_from_the_other_tabs(journey):
     assert products["insurance_amount"]["conclusion"] == summary.OK  # the policy shows the same premium
     cash = next(b for b in body["benefits"] if b["key"] == "CASH_DISCOUNT")
     assert (cash["conclusion"], cash["impact"], cash["difference"]) == (summary.EXCEPTION, summary.CUSTOMER, "-5000.00")
+    # One judgment (2026-11-29): the Audit Summary says what the Deal's own row says.
+    deal = client.get(f"/p2/v1/tenants/{journey.tenant_id}/journeys/{journey.journey_id}/360/deal").json()
+    line = next(d for d in deal["discounts"] if d["key"] == "CASH_DISCOUNT")
+    assert line["verdict"]["status"] == cash["verdict"] == "UNDER_ENTITLEMENT" and "UNDER_ENTITLEMENT" in line["flags"]
     funding = body["funding"]
     assert funding["receipts"] == "50000.00" and funding["bankCheck"]["noStatement"] == "50000.00"
     assert funding["bankCheck"]["conclusion"] == summary.CANNOT
