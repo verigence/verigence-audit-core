@@ -217,10 +217,64 @@ def test_a_booking_form_that_names_a_sku_replaces_the_dms_sku(journey):
     _dms_row(c)
     _sync(c)
     assert _vehicle(c)["product_sku_id"] == lx
-    _booking_form(c, {"vehicle_variant": "AX"}, doc=doc)  # the form now names the AX (at the LX's price)
+    _booking_form(c, {"vehicle_variant": "AX"}, doc=doc)  # the form corrected: the AX, at the AX's price
+    _correct_field(c, doc, "ex_showroom_price", "1300000")
     result = _sync(c)
     v = _vehicle(c)
-    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_PRICE_MISMATCH", result
+    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_MATCHED", result
+
+
+# ── revalidation by the system ────────────────────────────────────────────────
+def test_the_dms_at_the_forms_price_replaces_a_sku_the_forms_words_named_at_another_price(journey):
+    """Live: "Maxx H.D 1.7 LX" at Rs 10,11,500 was pinned as the Rs 9,86,499 "1.7 LX"; the DMS
+    names the "1.7L LX", whose price is the form's."""
+    c = journey
+    lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "AX", "ex_showroom_price": "1400000"})
+    _sync(c)
+    assert _vehicle(c)["product_sku_id"] == ax and _vehicle(c)["match_basis"] == "AUTO_PRICE_MISMATCH"
+
+    _dms_row(c)  # THAR / LX, master 14,00,000 = the form's price
+    decision = mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id)
+    assert decision["was"] and decision["wasBasis"] == "AUTO_PRICE_MISMATCH"
+    result = _sync(c)
+    v = _vehicle(c)
+    assert result.get("changed") and v["product_sku_id"] == lx and v["match_basis"] == "AUTO_DMS_MATCHED", result
+    assert v["match_evidence"]["replaced"]["basis"] == "AUTO_PRICE_MISMATCH"
+    open_price_tasks = c.execute(
+        text("SELECT count(*) FROM auditcore.p2_tasks WHERE tenant_id=:t AND journey_id=:j "
+             "AND task_type='SKU_PRICE_MISMATCH' AND task_status IN ('READY','IN_PROGRESS','RETURNED')"),
+        {"t": c.tenant_id, "j": c.journey_id}).scalar_one()
+    assert open_price_tasks == 0
+
+    again = _sync(c)  # settled: the same SKU, nothing changes and nothing is asked
+    assert not again.get("changed") and _vehicle(c)["product_sku_id"] == lx
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+
+def test_a_sku_the_forms_words_and_price_agree_on_is_not_revalidated_away(journey):
+    c = journey
+    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "AX", "ex_showroom_price": "1300000"})
+    _sync(c)
+    _dms_row(c)  # the DMS says LX
+    _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_MATCHED"
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+
+def test_a_sku_the_documents_do_not_name_is_confirmed_by_the_dms_at_the_forms_price(journey):
+    c = journey
+    lx, _ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})  # fits LX and AX
+    mr._pin_sku(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=lx,
+                method="MODEL_RESOLUTION_WORDS_V2", basis="AUTO_UNCONFIRMED", evidence={})
+    _dms_row(c)
+    result = _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == lx and v["match_basis"] == "AUTO_DMS_MATCHED", result
+    assert not result.get("changed")
 
 
 def test_a_sku_a_person_set_is_never_touched_by_the_dms(journey):
