@@ -57,3 +57,17 @@ with engine.connect() as c:
         WHERE tenant_id=:t AND task_status NOT IN ('VERIFIED_COMPLETE', 'CANCELLED', 'FAILED', 'DEAD_LETTER')
           AND title ILIKE '%Receipts do not equal the account statement%'"""), {"t": T}).scalar_one()
     print("Diagnose open 'Receipts do not equal the account statement' tasks:", findings)
+    queue = c.execute(text("""
+        SELECT work_status, count(*) FROM auditcore.p2_work_queue
+        WHERE tenant_id=:t AND work_type='STAGE_RECOMPUTE' AND updated_at_utc >= now() - interval '3 hours'
+        GROUP BY 1"""), {"t": T}).all()
+    print("Diagnose stage recompute work, last 3 hours:", j({k: n for k, n in queue}))
+    fresh = c.execute(text("""
+        SELECT count(*) FILTER (WHERE g.evaluated_at_utc >= TIMESTAMPTZ '2026-11-29 14:35+00') AS judged_since_deploy,
+               count(*) FILTER (WHERE g.details->>'reason' LIKE '%less the discounts it gives after it%') AS net_value_less_discounts_after_it,
+               count(*) FILTER (WHERE g.details->>'reason' LIKE '%less the discounts it gives after it%'
+                                AND COALESCE(CAST(g.details->>'passed' AS boolean), false)) AS of_which_pass
+        FROM auditcore.p2_stage_gate_state g
+        WHERE g.tenant_id=:t AND g.stage_code='DELIVERY' AND g.gate_key='MONEY_EQUALS_BILLED'
+          AND COALESCE(g.details->>'state', '') <> 'NOT_A_DELIVERY'"""), {"t": T}).mappings().one()
+    print("Diagnose money gate judged with the new rule:", j(dict(fresh)))
