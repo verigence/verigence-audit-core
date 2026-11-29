@@ -23,7 +23,7 @@ jobs:
       APP_ENV: ci
       JOB_KIND: DMS_SKU_DISCOVERY
       # Mahindra Orissa (the live Project)
-      JOB_TAG: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572:dms-sku-2026-11-29-commit
+      JOB_TAG: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572:dms-sku-2026-11-29-check
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
