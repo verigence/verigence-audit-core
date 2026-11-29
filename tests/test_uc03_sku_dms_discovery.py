@@ -4,7 +4,8 @@ names, from the DMS booking / delivery dump row matched to it (the ladder's step
 Live, 29 Nov 2026: 616 of Mahindra Orissa's 2,838 bookings carried no SKU; a matched DMS row
 named exactly one SKU for 177 of them. A row matched on the mobile or the name alone can be
 another booking of the same customer (a BE 6 row sat on a MAXX HD booking), so such a match
-sets a SKU only with a second thing agreeing.
+is not enough; and the DMS's own variant codes are not the price list's ("SPT" for SPORTEQ,
+"_CG" for CNG), so its words are taken only at the price the booking form quotes.
 """
 from __future__ import annotations
 
@@ -30,55 +31,50 @@ _LIST = [
 
 
 # ── the rule on its own ───────────────────────────────────────────────────────
-def _named(sku: str, *, kind: str = "BOOKING", sure: bool = True, name: bool | None = True,
-           master: str = "1400000"):
+_FORM = [{"exShowroom": Decimal(1400001)}]  # the booking form quotes the LX's price (within Rs 2)
+
+
+def _named(sku: str, *, kind: str = "BOOKING", name: bool | None = True, master: int = 1400000):
     row = {"product_sku_id": sku, "sku_code": sku, "master_ex_showroom": Decimal(master)}
-    reading = {"dumpKind": kind, "sure": sure, "nameAgrees": name}
-    return reading, WordResult(status="IDENTIFIED", row=row, candidates=[row], detail={})
+    return {"dumpKind": kind, "nameAgrees": name}, WordResult(status="IDENTIFIED", row=row, candidates=[row],
+                                                               detail={})
 
 
-def _not_named(kind: str = "BOOKING"):
-    return {"dumpKind": kind, "sure": True, "nameAgrees": True}, WordResult(status="AMBIGUOUS", row=None,
-                                                                             candidates=[], detail={})
-
-
-def test_a_sure_match_naming_one_sku_sets_it():
-    target = mr._dms_target([_named("LX")], [])
-    assert target["result"].row["sku_code"] == "LX" and target["check"] == "MISSING"
-    assert target["why"] == "the match names the booking on its own"
+def test_words_naming_one_sku_at_the_booking_forms_price_set_it():
+    target = mr._dms_target([_named("LX")], _FORM)
+    assert target["result"].row["sku_code"] == "LX" and target["check"] == "MATCH"
+    assert "booking form's ex-showroom" in target["why"]
 
 
 def test_words_that_name_no_single_sku_set_nothing():
-    assert mr._dms_target([_not_named()], []) is None
-    assert mr._dms_target([], []) is None
+    reading = {"dumpKind": "BOOKING", "nameAgrees": True}
+    assert mr._dms_target([(reading, WordResult(status="AMBIGUOUS", row=None, candidates=[], detail={}))], _FORM) is None
+    assert mr._dms_target([], _FORM) is None
 
 
-def test_a_weaker_match_alone_sets_nothing():
-    assert mr._dms_target([_named("LX", sure=False)], []) is None
-    assert mr._dms_target([_named("LX", sure=False)], [{"exShowroom": Decimal(1300000)}]) is None
+def test_the_dms_words_alone_set_nothing():
+    """Live 29 Nov 2026: "BE 6 / SPT TWO B59 R19 NCH" (a SPORTEQ) word-matched the plain BE 6
+    Two, at another price than the booking form's."""
+    assert mr._dms_target([_named("LX")], []) is None  # no price on the form
+    assert mr._dms_target([_named("LX")], [{"exShowroom": Decimal(1300000)}]) is None  # another price
 
 
-def test_a_weaker_match_is_taken_when_the_booking_forms_price_is_that_skus():
-    target = mr._dms_target([_named("LX", sure=False)], [{"exShowroom": Decimal(1400001)}])
-    assert target["check"] == "MATCH" and "ex-showroom" in target["why"]
+def test_a_row_naming_another_customer_is_not_read():
+    assert mr._dms_target([_named("LX", name=False)], _FORM) is None
 
 
-def test_a_weaker_match_is_taken_when_both_dumps_name_the_same_sku():
-    target = mr._dms_target([_named("LX", sure=False), _named("LX", kind="DELIVERY", sure=False)], [])
-    assert target["reading"]["dumpKind"] == "DELIVERY"  # the vehicle delivered is the one recorded
+def test_the_delivery_row_is_the_one_recorded_when_both_name_the_sku():
+    target = mr._dms_target([_named("LX"), _named("LX", kind="DELIVERY")], _FORM)
+    assert target["reading"]["dumpKind"] == "DELIVERY"
 
 
-def test_a_weaker_match_whose_name_differs_is_never_taken():
-    assert mr._dms_target([_named("LX", sure=False, name=False)], [{"exShowroom": Decimal(1400000)}]) is None
-
-
-def test_dumps_naming_different_skus_set_nothing():
-    assert mr._dms_target([_named("LX"), _named("AX", kind="DELIVERY", master="1300000")], []) is None
-
-
-def test_a_weaker_row_that_may_not_decide_does_not_block_the_sure_one():
-    target = mr._dms_target([_named("LX"), _named("AX", kind="DELIVERY", sure=False, master="1300000")], [])
+def test_a_row_at_another_price_does_not_block_the_one_that_agrees():
+    target = mr._dms_target([_named("LX"), _named("AX", kind="DELIVERY", master=1300000)], _FORM)
     assert target["result"].row["sku_code"] == "LX"
+
+
+def test_two_skus_at_the_forms_price_set_nothing():
+    assert mr._dms_target([_named("LX"), _named("LX2", kind="DELIVERY")], _FORM) is None
 
 
 def test_the_job_tag_names_the_project_and_whether_it_writes():
@@ -123,7 +119,7 @@ def _open_finding(c) -> bool:
 def test_the_dms_row_sets_the_sku_the_booking_form_could_not_name(journey):
     c = journey
     lx, _ax, _b6 = _seed_price_list(c, _LIST)
-    _booking_form(c, {"vehicle_model": "THAR"})  # fits LX and AX
+    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})  # fits LX and AX
     _sync(c)
     assert _no_sku(c) and _open_finding(c)
 
@@ -136,27 +132,28 @@ def test_the_dms_row_sets_the_sku_the_booking_form_could_not_name(journey):
     assert v["selection_status"] == "TENTATIVE" and v["selection_method"] == "MODEL_RESOLUTION_DMS_V1"
     evidence = v["match_evidence"]
     assert evidence["source"] == "DMS" and evidence["documentType"] == "dms_booking_dump"
+    assert evidence["priceCheck"] == "MATCH" and evidence["documentExShowroom"] == "1400000"
     assert evidence["dms"]["matchBasis"] == "BOOKING_NUMBER" and evidence["bookingFormRead"] == "THAR"
     assert not _open_finding(c)
-    assert mr.BASIS_LABELS["AUTO_DMS_MATCHED"].startswith("Set from the dealership's DMS dump")
+    assert mr.BASIS_LABELS["AUTO_DMS_MATCHED"] == "Set from the dealership's DMS dump; the booking form's price agrees"
 
 
-def test_the_dms_sets_a_sku_when_no_paper_names_the_vehicle_at_all(journey):
+def test_the_dms_sets_nothing_when_no_booking_form_gives_a_price(journey):
     c = journey
-    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _seed_price_list(c, _LIST)
     _dms_row(c, variant="AX", basis="CHASSIS", kind="DELIVERY")
     result = _sync(c)
-    assert result.get("source") == "DMS", result
-    assert _vehicle(c)["product_sku_id"] == ax
+    assert result.get("skipped") and result.get("reason") == "no_vehicle_model_read", result
+    assert _no_sku(c)
 
 
-def test_a_match_on_the_mobile_needs_the_booking_forms_price(journey):
+def test_any_match_is_taken_only_at_the_booking_forms_price(journey):
     c = journey
     lx, _ax, _b6 = _seed_price_list(c, _LIST)
     doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1250000"})
-    _dms_row(c, basis="MOBILE_NAME")
+    _dms_row(c, basis="BOOKING_NUMBER")
     _sync(c)
-    assert _no_sku(c)
+    assert _no_sku(c) and _open_finding(c)
 
     _correct_field(c, doc, "ex_showroom_price", "1400000")
     result = _sync(c)
@@ -167,7 +164,7 @@ def test_a_match_on_the_mobile_needs_the_booking_forms_price(journey):
 def test_a_sure_key_with_another_customers_name_sets_nothing(journey):
     c = journey
     _seed_price_list(c, _LIST)
-    _booking_form(c, {"vehicle_model": "THAR"})
+    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
     _dms_row(c, name=False)
     _sync(c)
     assert _no_sku(c)
@@ -177,7 +174,7 @@ def test_a_sure_key_with_another_customers_name_sets_nothing(journey):
 def test_a_superseded_dump_is_not_read(journey):
     c = journey
     _seed_price_list(c, _LIST)
-    _booking_form(c, {"vehicle_model": "THAR"})
+    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
     dump = _dms_row(c)
     c.execute(text("UPDATE auditcore.p2_dms_dumps SET status='SUPERSEDED' WHERE tenant_id=:t AND dump_id=:d"),
               {"t": c.tenant_id, "d": dump})
@@ -190,7 +187,7 @@ def test_the_dms_sku_stays_when_the_booking_form_reads_another_model(journey):
     cleared as "another model than the booking form names", and nothing is asked again."""
     c = journey
     lx, _ax, _b6 = _seed_price_list(c, _LIST)
-    _booking_form(c, {"vehicle_model": "BOLERO", "vehicle_variant": "ZX9"})
+    _booking_form(c, {"vehicle_model": "BOLERO", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
     _dms_row(c)
     assert _sync(c).get("source") == "DMS"
     again = _sync(c)
@@ -199,35 +196,37 @@ def test_the_dms_sku_stays_when_the_booking_form_reads_another_model(journey):
     assert not _open_finding(c)
 
 
-def test_a_newer_dump_naming_another_sku_moves_the_dms_sku(journey):
+def test_a_newer_dump_naming_another_sku_at_the_forms_price_moves_the_dms_sku(journey):
     c = journey
     lx, ax, _b6 = _seed_price_list(c, _LIST)
-    _booking_form(c, {"vehicle_model": "THAR"})
+    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
     _dms_row(c, day="CURRENT_DATE - 3")
     _sync(c)
     assert _vehicle(c)["product_sku_id"] == lx
+    # The booking is changed to the AX: the form's price corrected, a newer dump naming it.
+    _correct_field(c, doc, "ex_showroom_price", "1300000")
     _dms_row(c, variant="AX", day="CURRENT_DATE - 1")
     result = _sync(c)
-    assert result.get("changed") and _vehicle(c)["product_sku_id"] == ax
+    assert result.get("changed") and _vehicle(c)["product_sku_id"] == ax, result
 
 
 def test_a_booking_form_that_names_a_sku_replaces_the_dms_sku(journey):
     c = journey
     lx, ax, _b6 = _seed_price_list(c, _LIST)
-    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1300000"})
+    doc = _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
     _dms_row(c)
     _sync(c)
     assert _vehicle(c)["product_sku_id"] == lx
-    _booking_form(c, {"vehicle_variant": "AX"}, doc=doc)
+    _booking_form(c, {"vehicle_variant": "AX"}, doc=doc)  # the form now names the AX (at the LX's price)
     result = _sync(c)
     v = _vehicle(c)
-    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_MATCHED", result
+    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_PRICE_MISMATCH", result
 
 
 def test_a_sku_a_person_set_is_never_touched_by_the_dms(journey):
     c = journey
     _lx, ax, _b6 = _seed_price_list(c, _LIST)
-    _booking_form(c, {"vehicle_model": "THAR"})
+    _booking_form(c, {"vehicle_model": "THAR", "ex_showroom_price": "1400000"})
     mr._pin_human(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=ax,
                   method="MODEL_RESOLUTION_PC_PICK_V1", basis="PC_CONFIRMED", evidence={})
     _dms_row(c)

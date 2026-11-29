@@ -2,7 +2,8 @@
 
 Product owner, 29 Nov 2026: "use DMS dump for model discovery". The rule itself is the SKU
 ladder's step 5 (uc03_model_resolution, ``_dms_target``): the DMS booking / delivery dump row
-matched to the booking, its words naming exactly one SKU of the price list. This job is how
+matched to the booking, its words naming exactly one SKU of the price list at the price the
+booking form quotes. This job is how
 the ladder gets to run when a dump arrives -- a booking form is read once, usually days before
 the dump that names its vehicle is uploaded, and nothing else would look again.
 
