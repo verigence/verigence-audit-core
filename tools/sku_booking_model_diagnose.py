@@ -519,6 +519,165 @@ def third_pass() -> None:
                 print("   other model by price:", j(item))
 
 
+# ── fourth pass: the bookings with no SKU -- which papers other than the booking form name the
+# vehicle (invoice, NDC / account statement, other delivery papers, the DMS dump row matched to
+# the booking), and whether the resolver's own word match finds exactly one SKU in them ──
+_MODEL_KEY_ORDER = ("vehicle_model", "model_name_raw", "vehicle_description_raw", "model_name", "model",
+                    "vehicle_description", "vehicle_make_model", "vehicle_name")
+_OLD_VEHICLE = re.compile(r"exchange|scrap|old_|previous|trade", re.I)
+_INVOICE_KINDS = set(mr._VEHICLE_INVOICE_TYPES)
+
+
+def source_kind(doc_type: str) -> str:
+    if doc_type in _INVOICE_KINDS:
+        return "VEHICLE INVOICE"
+    if re.search(r"ledger|ndc|account_statement|cost_sheet|costsheet", doc_type, re.I):
+        return "NDC / ACCOUNT STATEMENT / COST SHEET"
+    return f"OTHER PAPER: {doc_type}"
+
+
+def fourth_pass() -> None:
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        no_sku = [r for r in rows if not r["product_sku_id"]]
+        ids = [r["journey_id"] for r in no_sku]
+        refs = {str(r["journey_id"]): r["journey_reference"] for r in no_sku}
+        print(f"\n########## Fourth pass, Mahindra Orissa: {len(no_sku)} bookings with no SKU")
+
+        fields = c.execute(text("""
+            SELECT f.journey_id, f.di_document_id, f.source_document_type_key AS type, f.field_key, f.effective_value AS value
+              FROM auditcore.journey_document_extracted_fields f
+              LEFT JOIN auditcore.evidence e ON e.tenant_id = f.tenant_id AND e.di_document_id = f.di_document_id
+             WHERE f.tenant_id = :t AND f.journey_id = ANY(:ids)
+               AND f.source_document_type_key NOT IN ('booking_form', 'booking_docket')
+               AND f.field_key ~* '(model|variant|vehicle_desc|vehicle_name|sku_code)'
+               AND f.effective_value IS NOT NULL AND f.effective_value NOT IN ('null'::jsonb, '""'::jsonb)
+               AND (e.evidence_id IS NULL OR e.association_status = 'ACTIVE')
+        """), {"t": LIVE, "ids": ids}).mappings().all()
+        docs: dict[tuple[str, str], dict] = {}
+        type_keys: Counter = Counter()
+        for f in fields:
+            if _OLD_VEHICLE.search(f["type"]) or _OLD_VEHICLE.search(f["field_key"]):
+                continue
+            value = plain(f["value"])
+            if value is None:
+                continue
+            type_keys[f"{f['type']}.{f['field_key']}"] += 1
+            doc = docs.setdefault((str(f["journey_id"]), str(f["di_document_id"])), {"type": f["type"], "fields": {}})
+            doc["fields"][f["field_key"]] = value
+        print("papers other than the booking form carrying a vehicle field (type.field: documents):",
+              j(dict(type_keys.most_common(80))))
+
+        readings: dict[str, list[dict]] = {}
+        for (journey, _doc), doc in docs.items():
+            fs = doc["fields"]
+            model = next((fs[k] for k in _MODEL_KEY_ORDER if fs.get(k)), None) \
+                or next((v for k, v in fs.items() if "variant" not in k and "sku" not in k), None)
+            variant = next((v for k, v in fs.items() if "variant" in k), None)
+            if not (model or variant or fs.get("sku_code")):
+                continue
+            readings.setdefault(journey, []).append({
+                "kind": source_kind(doc["type"]), "model": mr.clean_model_text(model) if model else None,
+                "variant": variant, "skuCode": fs.get("sku_code")})
+
+        dms = c.execute(text("""
+            SELECT r.journey_id, r.dump_kind, r.model, r.variant, r.raw->>'PRODUCT FAMILY' AS family
+              FROM auditcore.p2_dms_dump_rows r
+              JOIN auditcore.p2_dms_dumps d ON d.tenant_id = r.tenant_id AND d.dump_id = r.dump_id
+             WHERE r.tenant_id = :t AND d.status = 'ACTIVE' AND r.outcome = 'MATCHED' AND r.journey_id = ANY(:ids)
+        """), {"t": LIVE, "ids": ids}).mappings().all()
+        for r in dms:
+            if r["model"] or r["variant"]:
+                readings.setdefault(str(r["journey_id"]), []).append({
+                    "kind": f"DMS {r['dump_kind']} DUMP", "model": r["model"], "variant": r["variant"], "skuCode": None,
+                    "family": r["family"]})
+
+        aliases = mr._oem_model_aliases(c, oem_code="MAHINDRA")
+        have: Counter = Counter()
+        status_by_kind: dict[str, Counter] = {}
+        identified_by_kind: Counter = Counter()
+        samples: dict[str, list] = {}
+        no_rows: Counter = Counter()
+        any_identified = any_identified_docs = dms_only = agree = disagree = price_agrees = price_differs = 0
+        nothing = 0
+        would: Counter = Counter()
+        for r in no_sku:
+            journey = str(r["journey_id"])
+            found = readings.get(journey) or []
+            kinds = sorted({x["kind"] for x in found})
+            if not found:
+                nothing += 1
+                continue
+            for kind in kinds:
+                have[kind] += 1
+            try:
+                current = mr._current_rows(c, tenant_id=LIVE, journey_id=UUID(journey))
+            except Exception as exc:  # noqa: BLE001
+                no_rows[f"failed: {type(exc).__name__}"] += 1
+                continue
+            if current.get("skipped"):
+                no_rows[str(current.get("reason"))] += 1
+                continue
+            hits: dict[str, set] = {}
+            for x in found:
+                try:
+                    res = mr._identify(current["rows"], x, aliases=aliases, registration=None)
+                except Exception as exc:  # noqa: BLE001
+                    status_by_kind.setdefault(x["kind"], Counter())[f"failed: {type(exc).__name__}"] += 1
+                    continue
+                status_by_kind.setdefault(x["kind"], Counter())[res.status] += 1
+                bucket = samples.setdefault(f"{x['kind']} / {res.status}", [])
+                if len(bucket) < 8:
+                    bucket.append({"ref": refs[journey], "model": x.get("model"), "variant": x.get("variant"),
+                                   "family": x.get("family"),
+                                   "sku": f"{res.row.get('model_name')} / {res.row.get('variant_name')}" if res.row else None,
+                                   "unrecognised": res.detail.get("unrecognised")})
+                if res.status == "IDENTIFIED" and res.row:
+                    hits.setdefault(x["kind"], set()).add((str(res.row.get("model_name")), str(res.row.get("variant_name")),
+                                                          str(res.row.get("master_ex_showroom"))))
+            for kind in hits:
+                identified_by_kind[kind] += 1
+            if not hits:
+                continue
+            any_identified += 1
+            skus = {(m, v) for found_ in hits.values() for m, v, _ in found_}
+            if any(not k.startswith("DMS") for k in hits):
+                any_identified_docs += 1
+            else:
+                dms_only += 1
+            if len(skus) == 1:
+                agree += 1
+                would[next(iter(skus))[0]] += 1
+                master = mr._to_decimal(next(iter(next(iter(hits.values()))))[2])
+                state = mr._pin_state(c, tenant_id=LIVE, journey_id=UUID(journey))
+                bookings = [b for b in mr._booking_readings(c, tenant_id=LIVE, journey_id=UUID(journey), state=state)
+                            if b.get("documentType") != "journey"]
+                offered = mr._to_decimal(bookings[0].get("exShowroom")) if bookings else None
+                if offered is not None and master is not None:
+                    if abs(offered - master) <= 2:
+                        price_agrees += 1
+                    else:
+                        price_differs += 1
+            else:
+                disagree += 1
+        print("no other paper or DMS row names the vehicle:", nothing)
+        print("bookings by the source that names the vehicle:", j(dict(have.most_common())))
+        print("not measurable (no price list for the date):", j(dict(no_rows)))
+        for kind, counts in sorted(status_by_kind.items()):
+            print(f"  {kind}: readings by word match:", j(dict(counts.most_common())))
+        print("bookings where the source names exactly one SKU:", j(dict(identified_by_kind.most_common())))
+        print(f"bookings where at least one such source names exactly one SKU: {any_identified} "
+              f"(a paper: {any_identified_docs}; only the DMS dump: {dms_only}); "
+              f"all sources agree: {agree}; sources name different SKUs: {disagree}")
+        print(f"  of those agreeing, the booking form's ex-showroom equals that SKU's master: {price_agrees}; differs: {price_differs}")
+        print("  by model:", j(dict(would.most_common())))
+        for key, items in sorted(samples.items()):
+            print(f"  samples {key}:")
+            for item in items:
+                print("    ", j(item))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -526,3 +685,5 @@ if "2" in PASSES:
     second_pass()
 if "3" in PASSES:
     third_pass()
+if "4" in PASSES:
+    fourth_pass()
