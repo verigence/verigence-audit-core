@@ -162,8 +162,11 @@ def _billing_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     invoices counted on it added up into one entry (2026-10-31): two accessory
     invoices are two bills that together make the line, not two documents
     that disagree (the Deal adds them the same way)."""
+    # A statement's discount total several lines make up together ("total") is not this
+    # line's figure (2026-11-29: UTK-PP-261023-008's NDC Rs 25,000 beside the invoice's
+    # Rs 17,999.72 and Rs 7,000 read "the documents print different figures").
     printed = [s for s in sources if s.get("documentType") in _BILLING_DOCUMENTS and dec(s.get("amount")) is not None
-               and s.get("counted") is not False]
+               and s.get("counted") is not False and not s.get("total")]
     bills = [s for s in printed if s.get("documentType") in _INVOICE_DOCUMENTS]
     if len(bills) < 2:
         return printed
@@ -398,6 +401,7 @@ def conclude_benefit(row: dict[str, Any], *, unknown_results: frozenset[str]) ->
     out["verdict"] = status
     if variance is not None:
         out["difference"] = money(variance)
+    reason = reason.rstrip(". ") if reason else reason
     if status == "OVER_ENTITLEMENT":
         out.update(conclusion=EXCEPTION, rule="AS-04", impact=COMPANY,
                    reason="Given more than entitled" + (f": {reason}." if reason else "."))

@@ -271,9 +271,10 @@ def doubtful_reading(row: dict[str, Any], amount: Decimal, in_doubt: dict[str, s
     giving it adds up, or none is in doubt."""
     if not in_doubt:
         return None
+    # A statement's discount total this line makes up with others ("total") gives it too.
     giving = [s for s in row.get("sources") or []
               if _norm_type(s.get("documentType")) in _STATEMENT_NORM
-              and _dec(s.get("amount")) is not None and abs(_dec(s.get("amount")) - amount) <= 1]
+              and _dec(s.get("amount")) is not None and (abs(_dec(s.get("amount")) - amount) <= 1 or s.get("total"))]
     if not giving or any(str(s.get("documentId")) not in in_doubt for s in giving):
         return None
     return in_doubt[str(giving[0].get("documentId"))]
@@ -456,8 +457,8 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
                 not_charged = in_kind_not_charged(discounts, charged)
                 base = {**base, "reason": (
                     f"cash above the scheme's cash offer of {_rupees(cash_offer)}"
-                    + ("; the scheme's " + " and ".join(f"{label} ({_rupees(part)})" for label, part in not_charged)
-                       + " is given in kind and the deal charges nothing for it" if not_charged else ""))}
+                    + ("; " + " and ".join(f"{_rupees(part)} of the scheme's {label}" for label, part in not_charged)
+                       + " is not charged on the deal, so it was given as money" if not_charged else ""))}
         covering = higher_tier_covering(row, amount) if extra > LINE_TOLERANCE else None
         if covering is not None:
             tier, allowance = covering

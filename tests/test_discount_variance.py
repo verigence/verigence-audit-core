@@ -341,7 +341,8 @@ def test_a_kit_taken_as_cash_is_cash_above_the_cash_offer_excess():
     cash = _d("CASH_DISCOUNT", "0", "50000", billed_from="document", eligibility="NOT_ELIGIBLE")
     [row] = discount_variance_rows(_view([cash, _kit()]))
     assert (row["status"], row["entitled"], row["variance"]) == (OVER, "0", "50000")
-    assert "cash above the scheme's cash offer of Rs 0" in row["reason"] and "charges nothing for it" in row["reason"]
+    assert row["reason"] == ("cash above the scheme's cash offer of Rs 0; Rs 50,000 of the scheme's Accessories_Kit "
+                             "is not charged on the deal, so it was given as money")
 
 
 def test_accessories_charged_and_taken_off_are_the_kit_in_kind_not_cash():
@@ -363,6 +364,7 @@ def test_accessories_charged_and_taken_off_are_the_kit_in_kind_not_cash():
     # Accessories of Rs 3,000 charged: Rs 3,000 of the kit is in kind, the rest is cash.
     [row] = discount_variance_rows(_view([cash, _kit("5000")], accessories="3000"))
     assert (row["status"], row["entitled"], row["variance"]) == (OVER, "16000", "1999.72")
+    assert "Rs 2,000 of the scheme's Accessories_Kit is not charged on the deal" in row["reason"]
 
 
 def test_only_what_is_above_the_cash_and_the_kit_charged_is_over():

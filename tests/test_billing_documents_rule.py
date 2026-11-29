@@ -331,6 +331,13 @@ def test_an_ndc_printing_its_discount_as_one_figure_is_named_by_the_invoice(jour
     assert D(view["summary"]["discounts"]["current"]) == D(5000)
     assert D(view["summary"]["net"]["current"]) == D(852000) + D(5565) - D(5000)
     assert not any(d["key"] == "STATEMENT_DISCOUNT" and d.get("current") for d in view["discounts"])
+    # The NDC's figure is its whole discount: beside the line it is no second figure for it.
+    from audit_core.uc03_p2_audit_summary import DISPUTED, audit_summary
+
+    with journey.engine.begin() as c:
+        set_tenant_context(c, journey.tenant_id)
+        benefits = audit_summary(c, tenant_id=journey.tenant_id, journey_id=journey.journey_id)["benefits"]
+    assert next(b for b in benefits if b["key"] == "CASH_DISCOUNT")["conclusion"] != DISPUTED
 
 
 def test_an_ndc_discount_figure_no_document_names_is_one_untyped_line(journey) -> None:

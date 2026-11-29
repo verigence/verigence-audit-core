@@ -1504,7 +1504,9 @@ def _cost_sheet_benefits(discount_rows: list[dict[str, Any]], total: Decimal, do
             row["current"], row["currentSource"] = row["billed"], "invoice"
             row["fromStatement"] = True  # the statement's total, named by the invoice
             row["flags"] = [f for f in row["flags"] if f != "NOT_ON_STATEMENT"]
-            row["sources"] = [*row["sources"], {**source, "checks": True}]
+            # The statement's amount here is its whole discount, which this line makes up
+            # with others ("total"): never a second figure for the line.
+            row["sources"] = [*row["sources"], {**source, "checks": True, "total": True}]
             row["variance"] = _minus(row["current"], row["entitled"]) if row.get("entitled") is not None else None
         return
     row = _benefit_row_for(discount_rows, key)
