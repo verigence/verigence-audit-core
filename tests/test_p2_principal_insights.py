@@ -182,7 +182,9 @@ def test_outreach_places_dms_bookings_by_the_dms_pin_and_counts_how_they_came():
         _booking(pin="753001", districtRaw="CUTTACK", dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2"),
         _booking(pin=None, districtRaw="Cattack"), _booking(pin=None, districtRaw=None, cancelled=True, stage="Cancellation Initiated"),
     ]
-    facts = [_fact(dmsPin="751010", pin="751010"), _fact(dmsPin="751010", pin="753001"), _fact(dmsPin=None, pin="751010")]
+    facts = [_fact(dmsPin="751010", pin="751010"), _fact(dmsPin="751010", pin="753001"), _fact(dmsPin=None, pin="751010"),
+             _fact(journeyId="j1", pin="753001", districtRaw=None), _fact(journeyId="j2", pin=None)]
+    rows[1]["journeyId"] = "j2"     # in Verigence, but its KYC papers gave no PIN
     body = principal.outreach_report(rows, facts, master=master, outlet_pin={"o1": "751010"})
     basis = body["basis"]
     assert (basis["bookings"], basis["invoiced"], basis["cancelled"], basis["withPin"], basis["pinOnMap"]) == (5, 1, 1, 3, 3)
@@ -195,7 +197,12 @@ def test_outreach_places_dms_bookings_by_the_dms_pin_and_counts_how_they_came():
     # The map's cells are the catchment map's own shape: one per PIN, outlet and model.
     cell = next(c for c in body["map"]["cells"] if c["pin"] == "751010")
     assert cell["journeys"] == 2 and cell["delivered"] == 1 and cell["onMap"] is True and cell["model"] is None
-    assert body["map"]["outlets"][0]["pin"] == "751010"
+    assert body["map"]["outlets"][0]["pin"] == "751010" and body["map"]["offMap"] == 0
+    # The same bookings by the KYC PIN: only the booking whose Verigence file has one is placed,
+    # and it lands where its address proof says (Cuttack), not where the DMS says (Khordha).
+    kyc = body["kycMap"]
+    assert (kyc["placed"], kyc["noFile"], kyc["noPin"]) == (1, 3, 1)
+    assert [(c["pin"], c["district"], c["journeys"], c["delivered"]) for c in kyc["cells"]] == [("753001", "Cuttack", 1, 1)]
 
 
 def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deliveries():

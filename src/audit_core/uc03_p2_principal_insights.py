@@ -782,6 +782,29 @@ def stock_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- customer outreach (DMS)
 
+def _booking_map(places: list[dict[str, Any]]) -> dict[str, Any]:
+    """The customer map's cells (one per PIN, district and outlet), the localities of each PIN and
+    how many bookings carry a PIN the map cannot place -- from DMS bookings placed by a PIN."""
+    cells: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for place in places:
+        r = place["row"]
+        if not (place["pin"] or place["districtKey"]):
+            continue
+        key = (place["pin"], place["districtKey"], r["outletId"] or r["outlet"])
+        cell = cells.setdefault(key, {
+            "pin": place["pin"], "onMap": place["onMap"], "district": place["district"],
+            "dealerId": r["dealerId"], "dealer": r["dealer"], "outletId": r["outletId"], "outlet": r["outlet"],
+            # The DMS writes a model description per variant: no model split on this map.
+            "model": None, "journeys": 0, "delivered": 0, "deals": 0, "products": {}})
+        cell["journeys"] += 1
+        cell["delivered"] += 1 if r["invoiced"] else 0
+    return {
+        "cells": sorted(cells.values(), key=lambda c: (c["pin"] or "", c["district"] or "", c["outlet"] or "")),
+        "localities": {p["pin"]: p["localities"][:LOCALITIES_SHOWN] for p in places if p["pin"] and p.get("localities")},
+        "offMap": sum(1 for p in places if p["pin"] and not p["onMap"]),
+    }
+
+
 def outreach_report(
     rows: list[dict[str, Any]], facts: list[dict[str, Any]], *, master: dict[str, dict[str, Any]] | None = None,
     outlet_pin: dict[str, str] | None = None, outlines: list[dict[str, Any]] | None = None,
@@ -791,6 +814,16 @@ def outreach_report(
     master = master or {}
     places = [{"pin": r["pin"], "districtRaw": r["districtRaw"], "row": r} for r in rows]
     ins._resolve_districts(places, master)
+    # The same bookings by the other address (product owner 2026-11-30: "option to see on the map
+    # either with DMS Pin or with the KYC Pin"): the PIN on the KYC papers of the booking's own
+    # Journey. A booking whose file is not in Verigence, or has no KYC PIN read, has none.
+    by_journey = {f["journeyId"]: f for f in facts}
+    kyc_places = []
+    for r in rows:
+        fact = by_journey.get(r["journeyId"]) if r["journeyId"] else None
+        if fact is not None and fact.get("pin"):
+            kyc_places.append({"pin": fact["pin"], "districtRaw": fact.get("districtRaw"), "row": r})
+    ins._resolve_districts(kyc_places, master)
 
     def table(key_of: Callable[[dict[str, Any]], str | None], limit: int | None = None) -> list[dict[str, Any]]:
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -811,7 +844,6 @@ def outreach_report(
 
     district_rows: dict[str, dict[str, Any]] = {}
     pin_rows: dict[str, dict[str, Any]] = {}
-    cells: dict[tuple[Any, ...], dict[str, Any]] = {}
     for place in places:
         r = place["row"]
         if place["districtKey"]:
@@ -831,15 +863,6 @@ def outreach_report(
             entry["bookings"] += 1
             entry["invoiced"] += r["invoiced"]
             entry["byDealer"][r["dealer"]] += 1
-        if r["pin"] or place["districtKey"]:
-            key = (r["pin"], place["districtKey"], r["outletId"] or r["outlet"])
-            cell = cells.setdefault(key, {
-                "pin": r["pin"], "onMap": place["onMap"], "district": place["district"],
-                "dealerId": r["dealerId"], "dealer": r["dealer"], "outletId": r["outletId"], "outlet": r["outlet"],
-                # The DMS writes a model description per variant: no model split on this map.
-                "model": None, "journeys": 0, "delivered": 0, "deals": 0, "products": {}})
-            cell["journeys"] += 1
-            cell["delivered"] += 1 if r["invoiced"] else 0
 
     both = [f for f in facts if f.get("dmsPin") and f.get("pin")]
     same_district = sum(1 for f in both if f["dmsPin"] in master and f["pin"] in master
@@ -877,17 +900,18 @@ def outreach_report(
         "fuels": table(lambda r: r["fuel"]),
         "map": {
             "boundaries": outlines or [],
-            "cells": sorted(cells.values(), key=lambda c: (c["pin"] or "", c["district"] or "", c["outlet"] or "")),
-            "localities": {p["row"]["pin"]: p["localities"][:LOCALITIES_SHOWN]
-                           for p in places if p["row"]["pin"] and p.get("localities")},
+            **_booking_map(places),
             "outlets": sorted(
                 ({"outletId": oid, "outlet": outlet, "dealerId": did, "dealer": dealer,
                   "pin": (outlet_pin or {}).get(oid)}
                  for oid, outlet, did, dealer in {(r["outletId"], r["outlet"], r["dealerId"], r["dealer"])
                                                   for r in rows if r["outletId"]}),
                 key=lambda o: (o["dealer"] or "", o["outlet"] or "")),
-            "offMap": sum(1 for p in places if p["row"]["pin"] and not p["onMap"]),
         },
+        # The same bookings placed by the KYC PIN; the boundaries and outlets are the map's above.
+        "kycMap": {**_booking_map(kyc_places), "placed": len(kyc_places),
+                   "noFile": sum(1 for r in rows if not (r["journeyId"] and r["journeyId"] in by_journey)),
+                   "noPin": sum(1 for r in rows if r["journeyId"] in by_journey and not by_journey[r["journeyId"]].get("pin"))},
         "notes": [
             ("These are the bookings in the dealerships' own DMS booking dumps (Data uploads), each booking "
              "once as its newest dump lists it, whether or not its file is in Verigence yet. The dumps carry "
@@ -896,6 +920,9 @@ def outreach_report(
             ("The place is the customer's mailing PIN code in the DMS (the DMS PIN). It names the district "
              "where the postal directory knows it; otherwise the DMS's own district column is used. The PIN "
              "on the customer's KYC papers is kept apart and is what the Customer catchment report uses."),
+            ("The map can place the same bookings by either PIN. By the KYC PIN a booking is placed where the "
+             "address proof on its Verigence file says; a booking whose file is not in Verigence yet, or whose "
+             "KYC papers gave no PIN, cannot be placed that way. The charts and tables below the map stay on the DMS PIN."),
             ("Invoiced is the DMS's own booking stage. Share invoiced is not a conversion rate of enquiries: "
              "only enquiries that became bookings are in a booking dump."),
             "Enquiry source, enquiry type and purchase type are as the dealership keyed them in the DMS.",
