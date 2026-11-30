@@ -10,9 +10,11 @@ the dump that names its vehicle is uploaded, and nothing else would look again.
 Worker job ``DMS_SKU_DISCOVERY``: tag ``<tenant_id>:<label>``; ``reports`` may list journey ids
 or journey references to limit it (a dump's match queues its own Journeys this way). Only
 bookings a current dump row is matched to, with no SKU -- or, for revalidation ("do revalidation
-by system", same day), with an automatic SKU no paper confirms by its price: one the DMS set
-earlier, one whose price is not the booking form's, one the documents do not name. A SKU the
-booking form's words and price agree on, an invoice's and a person's are never read here.
+by system", same day), with an automatic SKU no paper confirms by its price: one whose price is
+not the booking form's, one the documents do not name. A SKU the booking form's words and price
+agree on, an invoice's and a person's are never read here. Nor is one this job already set
+(product owner 30 Nov 2026: "the rows which has been fixed, need not to fixed again"): a later
+dump does not bring a booking the DMS settled back into the job.
 A DRY RUN (what would be set, nothing written) unless the label ends with "-commit". Safe to
 run again: a booking the DMS names no SKU for is read and left as it is.
 
@@ -48,7 +50,7 @@ _CANDIDATES_SQL = """
     FROM auditcore.journeys j
     LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
     WHERE j.tenant_id = :t
-      AND (jp.product_sku_id IS NULL OR jp.match_basis IN ('AUTO_DMS_MATCHED', 'AUTO_PRICE_MISMATCH', 'AUTO_UNCONFIRMED', 'AUTO_LEGACY'))
+      AND (jp.product_sku_id IS NULL OR jp.match_basis IN ('AUTO_PRICE_MISMATCH', 'AUTO_UNCONFIRMED', 'AUTO_LEGACY'))
       AND EXISTS (
         SELECT 1 FROM auditcore.p2_dms_dump_rows r
         JOIN auditcore.p2_dms_dumps d ON d.tenant_id = r.tenant_id AND d.dump_id = r.dump_id
@@ -122,8 +124,8 @@ def run_dms_sku_discovery(engine: Engine, tag: str, reports: list[str]) -> dict[
 
 
 def queue_for_dump(connection: Connection, *, tenant_id: str, dump_id: Any, journey_ids: list[str]) -> bool:
-    """After a dump is matched: its Journeys with no SKU (or one the DMS set) are queued for the
-    ladder to read the dump. Nothing is queued when there is none, or when this dump queued its
+    """After a dump is matched: its Journeys with no SKU (or a tentative one) are queued for the
+    ladder to read the dump; one the DMS already set is not queued again. Nothing is queued when there is none, or when this dump queued its
     Journeys in the last REQUEUE_HOURS. Returns whether a job was added."""
     if not journey_ids:
         return False
@@ -132,7 +134,7 @@ def queue_for_dump(connection: Connection, *, tenant_id: str, dump_id: Any, jour
             SELECT j.journey_id FROM auditcore.journeys j
             LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
             WHERE j.tenant_id = :t AND CAST(j.journey_id AS text) = ANY(:js)
-              AND (jp.product_sku_id IS NULL OR jp.match_basis IN ('AUTO_DMS_MATCHED', 'AUTO_PRICE_MISMATCH', 'AUTO_UNCONFIRMED', 'AUTO_LEGACY'))
+              AND (jp.product_sku_id IS NULL OR jp.match_basis IN ('AUTO_PRICE_MISMATCH', 'AUTO_UNCONFIRMED', 'AUTO_LEGACY'))
         """),
         {"t": tenant_id, "js": sorted(set(journey_ids))})]
     if not waiting:

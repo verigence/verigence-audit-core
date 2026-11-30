@@ -387,3 +387,22 @@ def test_the_job_a_dumps_match_queues_runs_with_no_dry_run_and_a_persons_still_n
     assert "no dry run" in (worker.dry_run_missing(c, by_hand) or "")
     other = {**queued, "job_kind": "RULES_RERUN"}
     assert "no dry run" in (worker.dry_run_missing(c, other) or "")
+
+
+def test_a_booking_the_dms_already_settled_is_not_queued_or_read_again(journey) -> None:
+    """Product owner 30 Nov 2026: "the rows which has been fixed, need not to fixed again". A
+    later dump's match does not queue a booking whose SKU the DMS set, and the job run over the
+    whole Project does not read it."""
+    from audit_core.uc03_dms_sku_discovery import _CANDIDATES_SQL
+
+    c = journey
+    lx, _ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1400000"})
+    _dms_row(c, day="CURRENT_DATE - 3")
+    _sync(c)
+    fixed = _vehicle(c)
+    assert fixed["product_sku_id"] == lx and fixed["match_basis"] == "AUTO_DMS_MATCHED"
+
+    later = _dms_row(c, day="CURRENT_DATE - 1")
+    assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=later, journey_ids=[str(c.journey_id)]) is False
+    assert c.execute(text(_CANDIDATES_SQL), {"t": c.tenant_id, "all": True, "only": []}).all() == []
