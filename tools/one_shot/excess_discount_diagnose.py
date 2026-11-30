@@ -12,15 +12,19 @@ import zlib
 from collections import defaultdict
 from uuid import UUID
 
+from audit_core.uc03_statement_correction_restore import corrected_copies
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine, text
 
 from audit_core.db import set_tenant_context
-from audit_core.uc03_account_statement import _discount_detail_rows, line_rows, read_statement
+from audit_core.uc03_account_statement import (
+    _discount_detail_rows,
+    line_rows,
+    read_statement,
+)
 from audit_core.uc03_p2_journey360 import deal
-from audit_core.uc03_statement_correction_restore import corrected_copies
 
 T = os.environ["TENANT_ID"]
 PUBLIC_KEY = os.environ["REPORT_PUBLIC_KEY"]
