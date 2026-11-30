@@ -16,6 +16,11 @@ booking form's words and price agree on, an invoice's and a person's are never r
 A DRY RUN (what would be set, nothing written) unless the label ends with "-commit". Safe to
 run again: a booking the DMS names no SKU for is read and left as it is.
 
+The job a dump's match queues ("dump-<dump_id>-commit") runs with no dry run before it (product
+owner 30 Nov 2026, of the dry run: "not every time"): the rule is the same on every dump, it sets
+a SKU only where none stands or corrects a tentative one, at the booking form's price, and each
+SKU records what it replaced. A run a person starts, as after a rule change, still needs its dry run.
+
     INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by)
     VALUES ('DMS_SKU_DISCOVERY', '<tenant_id>:dms-sku-2026-11-29', '{}', '<who>');
 """
@@ -35,6 +40,8 @@ JOB = "DMS_SKU_DISCOVERY"
 # A dump's match does not queue its Journeys again within this many hours (a report or an
 # export matches the dump again each time it is opened).
 REQUEUE_HOURS = 6
+# The label of the job a dump's match queues for its own Journeys: "dump-<dump_id>-commit".
+DUMP_LABEL = "dump-"
 
 _CANDIDATES_SQL = """
     SELECT j.journey_id, j.journey_reference
@@ -58,6 +65,12 @@ def _parse(tag: str) -> tuple[str, bool]:
     if not sep or not tenant_id.strip() or not label.strip():
         raise ValueError(f"{JOB}: tag must be '<tenant_id>:<label>'")
     return tenant_id.strip(), label.strip().endswith("-commit")
+
+
+def is_dump_tag(tag: str | None) -> bool:
+    """The job a dump's match queued for its own Journeys (``queue_for_dump``)."""
+    _tenant, sep, label = str(tag or "").partition(":")
+    return bool(sep) and label.strip().startswith(DUMP_LABEL)
 
 
 def run_dms_sku_discovery(engine: Engine, tag: str, reports: list[str]) -> dict[str, Any]:
@@ -124,7 +137,7 @@ def queue_for_dump(connection: Connection, *, tenant_id: str, dump_id: Any, jour
         {"t": tenant_id, "js": sorted(set(journey_ids))})]
     if not waiting:
         return False
-    job_tag = f"{tenant_id}:dump-{dump_id}-commit"
+    job_tag = f"{tenant_id}:{DUMP_LABEL}{dump_id}-commit"
     recent = connection.execute(
         text("SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind = :k AND tag = :tag "
              "AND (status IN ('PENDING', 'RUNNING') OR requested_at_utc > now() - make_interval(hours => :h)) LIMIT 1"),
@@ -138,4 +151,4 @@ def queue_for_dump(connection: Connection, *, tenant_id: str, dump_id: Any, jour
     return True
 
 
-__all__ = ["JOB", "queue_for_dump", "run_dms_sku_discovery"]
+__all__ = ["DUMP_LABEL", "JOB", "is_dump_tag", "queue_for_dump", "run_dms_sku_discovery"]

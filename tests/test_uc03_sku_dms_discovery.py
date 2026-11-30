@@ -371,3 +371,19 @@ def test_a_booking_date_on_file_is_never_replaced_by_a_receipts(journey):
     _receipt(c, "CURRENT_DATE - 30")
     today = c.execute(text("SELECT CURRENT_DATE")).scalar_one()
     assert (today - journey_pricing_date(c, tenant_id=c.tenant_id, journey_id=c.journey_id)).days == 10
+
+
+def test_the_job_a_dumps_match_queues_runs_with_no_dry_run_and_a_persons_still_needs_one(journey) -> None:
+    """Product owner 30 Nov 2026, asked whether the dump's job needs a dry run each day: "not
+    every time". The job the dump's own match queues is not refused; the same job started by
+    hand, and another kind of job under the dump's label, still need their dry run."""
+    from audit_core import uc03_p2_worker as worker
+
+    c = journey
+    c.execute(text("SELECT set_config('app.platform_super_admin','true',true)"))
+    queued = {"job_id": uuid4(), "job_kind": JOB, "tag": f"{c.tenant_id}:dump-{uuid4()}-commit"}
+    assert worker.dry_run_missing(c, queued) is None
+    by_hand = {**queued, "tag": f"{c.tenant_id}:dms-sku-by-hand-commit"}
+    assert "no dry run" in (worker.dry_run_missing(c, by_hand) or "")
+    other = {**queued, "job_kind": "RULES_RERUN"}
+    assert "no dry run" in (worker.dry_run_missing(c, other) or "")
