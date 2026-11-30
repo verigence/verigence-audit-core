@@ -471,3 +471,14 @@ def test_gateway_money_is_left_to_verify_in_the_rollup_as_in_the_journeys_status
     rollup = journey_rollup(results)["J1"]
     assert (rollup["status"], rollup["verified"], rollup["left"], rollup["card"]) == (
         "PARTIAL", Decimal(21000), Decimal(40000), Decimal(40000))
+
+
+def test_a_statement_of_another_dealerships_account_is_refused() -> None:
+    from audit_core.uc03_p2_bank_statements import holder_of_another_dealer
+    dealers = [{"dealer_id": "u", "dealer_name": "Utkal Mahindra"}, {"dealer_id": "s", "dealer_name": "Shivnath Motors"},
+               {"dealer_id": "a", "dealer_name": "Aditya Motors"}]
+    assert holder_of_another_dealer("SHIVNATH MOTORS (INDIA) PRIVATE LIMITED", "u", dealers) == "Shivnath Motors"
+    assert holder_of_another_dealer("SHIVNATH MOTORS (INDIA) PRIVATE LIMITED", "s", dealers) is None
+    assert holder_of_another_dealer("ADITYA CAR AUTOMOTIVES PVT LTD", "a", dealers) is None
+    assert holder_of_another_dealer("SOME OTHER TRADERS", "u", dealers) is None
+    assert holder_of_another_dealer(None, "u", dealers) is None
