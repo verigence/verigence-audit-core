@@ -1253,6 +1253,63 @@ def thirteenth_pass() -> None:
         print("REFS:", ",".join(sorted(refs)))
 
 
+def fourteenth_pass() -> None:
+    """After #988's jobs: the SKUs by how they were set, the price picks, and the Deals of the
+    bookings priced on their earliest receipt."""
+    from pathlib import Path
+
+    refs = [r for r in Path(__file__).with_name("receipt_priced_refs.txt").read_text().strip().split(",") if r]
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        print(f"\n########## Fourteenth pass, Mahindra Orissa: {len(rows)} bookings after #988's jobs")
+        print("SKU by how it was set:", j(dict(Counter(
+            str(r["match_basis"]) if r["product_sku_id"] else "NO SKU" for r in rows).most_common())))
+        picked = [r for r in rows if r["product_sku_id"] and isinstance(r["match_evidence"], dict)
+                  and r["match_evidence"].get("pricePicked")]
+        print(f"SKUs picked by the document's price: {len(picked)}:",
+              j(dict(Counter(str(r["match_basis"]) for r in picked).most_common())),
+              "| price check:", j(dict(Counter(str(r["match_evidence"].get("priceCheck")) for r in picked))))
+        today = [r for r in rows if r["product_sku_id"] and str(r["pin_updated"])[:10] == "2026-11-30"]
+        print(f"SKUs set or re-stamped on 30 Nov (UTC): {len(today)}:",
+              j(dict(Counter(str(r["match_basis"]) for r in today).most_common())))
+        for job in c.execute(text("""
+            SELECT job_kind, tag, status, requested_at_utc, finished_at_utc, left(detail, 300) AS detail
+              FROM auditcore.p2_worker_jobs
+             WHERE requested_at_utc >= '2026-11-30' AND job_kind IN ('DMS_SKU_DISCOVERY', 'SKU_RUN', 'RULES_RERUN')
+             ORDER BY requested_at_utc"""), {}).mappings():
+            print("job:", j({k: (str(v)[-60:] if k == "tag" else v) for k, v in dict(job).items()}))
+        for run in c.execute(text("""
+            SELECT started_by_actor_id, status, started_at_utc,
+                   (SELECT count(*) FROM auditcore.sku_resolution_run_items i
+                     WHERE i.tenant_id = r.tenant_id AND i.run_id = r.run_id) AS items
+              FROM auditcore.sku_resolution_runs r
+             WHERE r.tenant_id = :t AND r.started_at_utc >= '2026-11-30' ORDER BY r.started_at_utc"""),
+                {"t": LIVE}).mappings():
+            print("sku run:", j(dict(run)))
+        facts = c.execute(text("""
+            SELECT j.journey_reference,
+                   (jp.product_sku_id IS NOT NULL) AS has_sku,
+                   EXISTS (SELECT 1 FROM auditcore.commercial_lines l WHERE l.tenant_id = j.tenant_id
+                            AND l.journey_id = j.journey_id AND l.standard_amount IS NOT NULL) AS standards,
+                   EXISTS (SELECT 1 FROM auditcore.discount_applications d WHERE d.tenant_id = j.tenant_id
+                            AND d.journey_id = j.journey_id) AS offers,
+                   EXISTS (SELECT 1 FROM auditcore.p2_tasks t WHERE t.tenant_id = j.tenant_id
+                            AND t.journey_id = j.journey_id AND t.task_type = 'PRICE_MASTER_NOT_IN_FORCE'
+                            AND t.task_status IN ('READY', 'IN_PROGRESS', 'RETURNED')) AS no_master_task
+              FROM auditcore.journeys j
+              LEFT JOIN auditcore.journey_products jp ON jp.tenant_id = j.tenant_id AND jp.journey_id = j.journey_id
+             WHERE j.tenant_id = :t AND j.journey_reference = ANY(:r)"""), {"t": LIVE, "r": refs}).mappings().all()
+        print(f"the {len(facts)} bookings priced on their earliest receipt:",
+              j(dict(Counter(f"SKU {x['has_sku']}; Deal standards {x['standards']}; offers {x['offers']}; "
+                             f"no-price-master task {x['no_master_task']}" for x in facts).most_common())))
+        queue = c.execute(text("""
+            SELECT work_status, count(*) AS n FROM auditcore.p2_work_queue
+             WHERE tenant_id = :t AND correlation_id LIKE '%receipt-priced-2026-11-30%'
+             GROUP BY 1"""), {"t": LIVE}).mappings().all()
+        print("the refresh's work, by status:", j([dict(x) for x in queue]))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -1280,3 +1337,5 @@ if "C" in PASSES:
     twelfth_pass()
 if "D" in PASSES:
     thirteenth_pass()
+if "E" in PASSES:
+    fourteenth_pass()
