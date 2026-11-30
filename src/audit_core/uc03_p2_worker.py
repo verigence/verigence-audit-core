@@ -5777,6 +5777,15 @@ def dry_run_missing(connection: Connection, job: dict[str, Any]) -> str | None:
 
     if job.get("job_kind") == failed_resend.JOB and failed_resend.is_daily_tag(job.get("tag")):
         return None
+    # The DMS SKU job a dump's own match queues (product owner 30 Nov 2026, asked whether it
+    # needs a dry run each day: "not every time"): same rule on every dump, a SKU only where
+    # none stands or a tentative one corrected, at the booking form's price. Without this the
+    # job queued by every upload was refused once a day had passed since the last dry run. A
+    # run a person starts still needs its dry run.
+    from audit_core import uc03_dms_sku_discovery as dms_sku
+
+    if job.get("job_kind") == dms_sku.JOB and dms_sku.is_dump_tag(job.get("tag")):
+        return None
     found = connection.execute(
         text(
             """
