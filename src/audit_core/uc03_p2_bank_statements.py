@@ -569,7 +569,11 @@ def journey_rollup(results: list[br.ReceiptResult]) -> dict[str, dict[str, Any]]
             j["cash"] += amount
             continue
         if res.outcome == br.CARD:
+            # Card / gateway / POS money is in the bank in a settlement, not confirmed receipt by
+            # receipt: it is left to verify, as the Journey's own bank status counts it
+            # (journey_bank_status), not verified by default (2026-11-30).
             j["card"] += amount
+            j["bankReceipts"] += amount
             continue
         if res.outcome == br.MATCHED and br.mode_class(res.receipt.mode) == "CASH":
             j["cash"] += amount  # a cash receipt found as a deposit: verified, shown with the cash
