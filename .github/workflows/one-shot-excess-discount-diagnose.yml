@@ -21,17 +21,17 @@ concurrency:
 jobs:
   diagnose:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       # The code under test: the pull request's branch.
-      CODE_REF: dev
+      CODE_REF: claude/restore-ndc-readings
       REFS: ADI-BM-261116-031,UTK-BP-261102-006,UTK-SA-261103-012,UTK-BI-261020-010,UTK-BI-261020-007,UTK-BP-261102-013,ADI-SJ-261106-003,UTK-PR-261112-001,UTK-SU-261020-004
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       # Mahindra Orissa, the live Project.
       TENANT_ID: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      SCAN_SECONDS: '900'
+      SCAN_SECONDS: '1800'
       REPORT_PUBLIC_KEY: |
         -----BEGIN PUBLIC KEY-----
         MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0vjmY1VrUoPjZ5VHdaAN
