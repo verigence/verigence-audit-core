@@ -1223,6 +1223,7 @@ def thirteenth_pass() -> None:
         print(f"\n########## Thirteenth pass, Mahindra Orissa: bookings priced on the earliest receipt, of {len(rows)}")
         undated, by_month, in_force, standards, sku = 0, Counter(), Counter(), Counter(), Counter()
         still_none = 0
+        refs: list[str] = []
         for r in rows:
             journey_id = UUID(str(r["journey_id"]))
             booking_day.FIRST_RECEIPT_SQL = none
@@ -1238,6 +1239,7 @@ def thirteenth_pass() -> None:
                 still_none += 1
                 continue
             by_month[after.strftime("%Y-%m")] += 1
+            refs.append(str(r["journey_reference"]))
             plan = journey_price_plan(c, tenant_id=LIVE, journey_id=journey_id)
             key = "price master in force" if plan.get("plan") is not None else "NO price master in force"
             in_force[key] += 1
@@ -1248,6 +1250,7 @@ def thirteenth_pass() -> None:
         print("price master on that date:", j(dict(in_force.most_common())))
         print("and the Deal's standards today:", j(dict(standards.most_common())))
         print("and the SKU today:", j(dict(sku.most_common())))
+        print("REFS:", ",".join(sorted(refs)))
 
 
 PASSES = os.environ.get("PASSES", "123")
