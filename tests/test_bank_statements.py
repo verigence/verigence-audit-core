@@ -460,3 +460,25 @@ def test_a_page_footer_is_cut_off_a_narration_read_before_the_fix() -> None:
     assert without_page_footer("KKBK262700000000ofreceiptofstatement.Theaddressonthis400013PageNo.:5") \
         == "KKBK262700000000"
     assert without_page_footer("NEFT CR-UNITED TRADERS LIMITED-SAMPLE MOTORS") == "NEFT CR-UNITED TRADERS LIMITED-SAMPLE MOTORS"
+
+
+def test_gateway_money_is_left_to_verify_in_the_rollup_as_in_the_journeys_status() -> None:
+    found = _receipt("a", "21000", 4, journey="J1", ref="SBIN526308595478")
+    gateway = _receipt("g", "40000", 4, journey="J1")
+    gateway.method = "PHONE PAY"
+    results, _ = br.reconcile([found, gateway],
+                              [_credit("c1", "21000", "NEFT/SBIN526308595478/SOMEBODY/STATE BANK")], [STATEMENT])
+    rollup = journey_rollup(results)["J1"]
+    assert (rollup["status"], rollup["verified"], rollup["left"], rollup["card"]) == (
+        "PARTIAL", Decimal(21000), Decimal(40000), Decimal(40000))
+
+
+def test_a_statement_of_another_dealerships_account_is_refused() -> None:
+    from audit_core.uc03_p2_bank_statements import holder_of_another_dealer
+    dealers = [{"dealer_id": "u", "dealer_name": "Utkal Mahindra"}, {"dealer_id": "s", "dealer_name": "Shivnath Motors"},
+               {"dealer_id": "a", "dealer_name": "Aditya Motors"}]
+    assert holder_of_another_dealer("SHIVNATH MOTORS (INDIA) PRIVATE LIMITED", "u", dealers) == "Shivnath Motors"
+    assert holder_of_another_dealer("SHIVNATH MOTORS (INDIA) PRIVATE LIMITED", "s", dealers) is None
+    assert holder_of_another_dealer("ADITYA CAR AUTOMOTIVES PVT LTD", "a", dealers) is None
+    assert holder_of_another_dealer("SOME OTHER TRADERS", "u", dealers) is None
+    assert holder_of_another_dealer(None, "u", dealers) is None

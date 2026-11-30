@@ -569,7 +569,11 @@ def journey_rollup(results: list[br.ReceiptResult]) -> dict[str, dict[str, Any]]
             j["cash"] += amount
             continue
         if res.outcome == br.CARD:
+            # Card / gateway / POS money is in the bank in a settlement, not confirmed receipt by
+            # receipt: it is left to verify, as the Journey's own bank status counts it
+            # (journey_bank_status), not verified by default (2026-11-30).
             j["card"] += amount
+            j["bankReceipts"] += amount
             continue
         if res.outcome == br.MATCHED and br.mode_class(res.receipt.mode) == "CASH":
             j["cash"] += amount  # a cash receipt found as a deposit: verified, shown with the cash
@@ -699,6 +703,20 @@ def _read_statement(connection: Connection, tenant_id: str, statement_id: UUID) 
     return _statement_json(row)
 
 
+def holder_of_another_dealer(holder: str | None, dealer_id: str, dealers: list[dict[str, Any]]) -> str | None:
+    """The other dealership whose account this is, when the printed account holder names it and
+    not the dealership chosen (2026-11-30: Shivnath's ICICI statement uploaded under Utkal, and
+    Utkal's receipts checked against Shivnath's account). None when the holder is not read, names
+    the chosen dealership, or names no single other one."""
+    words = set(br.holder_words(holder))
+    if not words:
+        return None
+    named = [d for d in dealers if words & set(br.holder_words(d["dealer_name"]))]
+    if any(d["dealer_id"] == dealer_id for d in named):
+        return None
+    return named[0]["dealer_name"] if len(named) == 1 else None
+
+
 @router.post("/bank-statements", status_code=201)
 def upload_bank_statement(
     tenant_id: str,
@@ -732,6 +750,15 @@ def upload_bank_statement(
         raise HTTPException(status_code=422, detail="No dated transactions were found in this statement.")
     if statement.period_to < statement.period_from:
         statement.period_from, statement.period_to = statement.period_to, statement.period_from
+    owner = holder_of_another_dealer(
+        statement.account_holder, str(dealerId),
+        [dict(r) for r in connection.execute(
+            text("SELECT CAST(dealer_id AS text) AS dealer_id, dealer_name FROM auditcore.dealers WHERE tenant_id = :t"),
+            {"t": tenant_id}).mappings()])
+    if owner:
+        raise HTTPException(status_code=422, detail=(
+            f"This statement is the account of {statement.account_holder}, which is {owner}'s, not this "
+            f"dealership's. Choose {owner} to upload it."))
     today = _today(connection, tenant_id)
     if statement.period_from > today + timedelta(days=1):
         raise HTTPException(status_code=422, detail="The statement's period is in the future.")
