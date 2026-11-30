@@ -140,6 +140,31 @@ def main() -> None:
             row["otherCopies"] = others
         report.append(row)
     print("COPIES WITH A MONEY FIELD CORRECTED BY A PERSON", len(items), dict(counts))
+    # What the booking's other documents say on each line, for the copies a correction stopped adding up.
+    from audit_core.uc03_p2_journey360 import deal
+    wanted = {str(i["journeyId"]): i["journeyReference"] for i in items
+              if outcome(i["gapAsRead"], i["gapAsCorrected"]) == "BROKE" or i["journeyReference"] == "UTK-PP-261023-008"}
+    deals = {}
+    with engine.connect() as c:
+        c.execute(text("SET TRANSACTION READ ONLY"))
+        set_tenant_context(c, T)
+        for journey_id, ref in wanted.items():
+            try:
+                view = deal(c, tenant_id=T, journey_id=__import__("uuid").UUID(journey_id))
+            except Exception as exc:  # noqa: BLE001
+                deals[ref] = {"error": type(exc).__name__}
+                continue
+            deals[ref] = {
+                "lines": [{"key": r.get("key"), "current": r.get("current"), "booking": r.get("booking"),
+                           "billed": r.get("billed"), "sources": r.get("sources")}
+                          for g in view.get("categories") or [] for r in g.get("components") or []
+                          if r.get("sources") or r.get("current")],
+                "discounts": [{"key": d.get("key"), "current": d.get("current"), "sources": d.get("sources"),
+                               "verdict": d.get("verdict")} for d in view.get("discounts") or []],
+                "summary": view.get("summary"),
+            }
+    print("DEALS READ", len(deals))
+    report = {"copies": report, "deals": deals}
     payload = zlib.compress(json.dumps(report, default=str).encode(), 9)
     key, nonce = AESGCM.generate_key(256), os.urandom(12)
     sealed = nonce + AESGCM(key).encrypt(nonce, payload, None)
