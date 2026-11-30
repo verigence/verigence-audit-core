@@ -12,6 +12,8 @@ on:
 
 permissions:
   contents: write
+  # The deploy workflows read the deploy checks of later commits (never deploy an older commit over a newer one).
+  checks: read
 
 jobs:
   quality:

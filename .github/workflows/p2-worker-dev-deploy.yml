@@ -12,14 +12,52 @@ on:
 
 permissions:
   contents: read
+  checks: read
 
 concurrency:
   group: p2-worker-dev-deploy
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # An older commit's pipeline that finishes after a newer one's must not deploy over it.
+  # 29 Nov 2026: #985 (pushed 17:58 UTC) finished its tests at 18:30 and deployed at 18:31,
+  # six minutes after #987 (pushed 18:04, deployed 18:25) -- the newer code was live for six
+  # minutes and the older one for the next eight hours, with every run green. The deploys
+  # are serialised (the concurrency group), so it is enough to stop when a commit that came
+  # after this one on dev has already been deployed.
+  order:
     if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      newer_live: ${{ steps.newer.outputs.newer_live }}
+    steps:
+      - name: Stop when a newer dev commit is already live
+        id: newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_CHECK: "Deploy tested P2 worker SHA to Railway DEV / deploy"
+        shell: bash
+        run: |
+          set -euo pipefail
+          newer_live=false
+          # The commits on dev after the one this run tested, oldest first.
+          for sha in $(gh api "repos/$REPO/compare/$DEPLOY_SHA...dev" --jq '.commits[].sha'); do
+            deployed="$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+              --jq "[.check_runs[] | select(.name == \"$DEPLOY_CHECK\" and .conclusion == \"success\")] | length")"
+            if [[ "$deployed" != "0" ]]; then
+              echo "::notice title=Deploy skipped::${sha:0:7}, a later commit on dev, is already deployed; ${DEPLOY_SHA:0:7} is not deployed over it."
+              newer_live=true
+              break
+            fi
+          done
+          echo "newer_live=$newer_live" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: order
+    if: github.ref == 'refs/heads/dev' && needs.order.outputs.newer_live != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
