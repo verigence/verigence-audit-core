@@ -1304,9 +1304,11 @@ def fourteenth_pass() -> None:
               j(dict(Counter(f"SKU {x['has_sku']}; Deal standards {x['standards']}; offers {x['offers']}; "
                              f"no-price-master task {x['no_master_task']}" for x in facts).most_common())))
         queue = c.execute(text("""
-            SELECT work_status, count(*) AS n FROM auditcore.p2_work_queue
-             WHERE tenant_id = :t AND correlation_id LIKE '%receipt-priced-2026-11-30%'
-             GROUP BY 1"""), {"t": LIVE}).mappings().all()
+            SELECT q.work_status, count(*) AS n FROM auditcore.p2_work_queue q
+              JOIN auditcore.journeys j ON j.tenant_id = q.tenant_id AND j.journey_id = q.journey_id
+             WHERE q.tenant_id = :t AND q.work_type = 'CONTROL_EVALUATE' AND q.work_key LIKE 'unit:%:NATIVE:%'
+               AND j.journey_reference = ANY(:r)
+             GROUP BY 1"""), {"t": LIVE, "r": refs}).mappings().all()
         print("the refresh's work, by status:", j([dict(x) for x in queue]))
 
 
