@@ -64,6 +64,10 @@ def head(report, b):
                 "purchaseTypes": [(r["label"], r["bookings"]) for r in b["purchaseTypes"]],
                 "financeBy": [(r["label"], r["bookings"]) for r in b["financeBy"]],
                 "fuels": [(r["label"], r["bookings"]) for r in b["fuels"]],
+                "kycMap": {"cells": len(b["kycMap"]["cells"]), "placed": b["kycMap"]["placed"], "noFile": b["kycMap"]["noFile"],
+                           "noPin": b["kycMap"]["noPin"], "offMap": b["kycMap"]["offMap"],
+                           "bookingsInCells": sum(c["journeys"] for c in b["kycMap"]["cells"])},
+                "dmsBookingsInCells": sum(c["journeys"] for c in b["map"]["cells"]),
                 "map": {"cells": len(b["map"]["cells"]), "offMap": b["map"]["offMap"], "outlets": len(b["map"]["outlets"]),
                         "outletsWithPin": sum(1 for o in b["map"]["outlets"] if o["pin"]),
                         "boundaries": [x["key"] for x in b["map"]["boundaries"]]}}
