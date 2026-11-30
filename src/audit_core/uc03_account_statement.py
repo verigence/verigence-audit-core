@@ -1900,6 +1900,49 @@ def cost_sheet_discount(connection: Connection, *, tenant_id: str, journey_id: U
     return sheet.discount_total, str(origin["documentId"])
 
 
+def _unnamed_discount_total(fields: dict[str, Any]) -> Decimal | None:
+    """The discount one NDC copy prints as a single figure: its "Less: Discount" /
+    Discount Details total, or a Discount Details box read as one amount with no
+    label and no rows."""
+    for key in ("discount_value", "discount_details_total"):
+        printed = _amount(fields.get(key))
+        if printed is not None and printed > 0:
+            return printed
+    raw = fields.get("discount_details")
+    if raw in (None, "", "null") or isinstance(raw, (list, dict)) or line_rows(raw):
+        return None
+    amount = _amount(raw)
+    return amount if amount is not None and amount > 0 else None
+
+
+def statement_unnamed_discount(connection: Connection, *, tenant_id: str, journey_id: UUID
+                               ) -> tuple[Decimal, str] | None:
+    """The NDC's discount when it prints it as one figure and names no discount
+    row, and the copy it stands from; None when the NDC names any discount, prints
+    none, or prints one that is not below the vehicle price it charges (a misread).
+
+    29 Nov 2026 (product owner: "discounts shown at one place but audit summary it
+    is not"). Live, UTK-PP-261023-008: the NDC's Discount Details box read
+    "25000", no label. Only labelled rows were taken (``_discount_detail_rows``),
+    so the Deal counted no discount at all, set the Tally invoice's Rs 17,999.72 and
+    Rs 7,000 aside as "not on the NDC" and showed a net payable Rs 25,000 too high.
+    The cost sheet standing in for the NDC already counts such a total
+    (``cost_sheet_discount``); the NDC's own was never read. One such NDC among the
+    1,475 bookings with an NDC on that day."""
+    documents = load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id)
+    forms = [(d, rows) for d in documents for rows in [line_rows(d["fields"].get("line_items"))]
+             if statement_kind(rows) == KIND_FORM]
+    statement, copies = combine_statements(forms)
+    if statement is None or copies.primary is None or statement.discounts:
+        return None
+    price = statement.components.get("ex_showroom_price")
+    for document in [copies.primary, *[d for d in copies.used if d is not copies.primary]]:
+        total = _unnamed_discount_total(document["fields"])
+        if total is not None and price is not None and total < price:
+            return total, str(document["documentId"])
+    return None
+
+
 def standing_figures(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, dict[tuple[str, str], str | None]]:
     """For the Deal: every figure the dealer's books give now, as (line kind,
     key) -> the document it stands from, by source type -- exactly what

@@ -2015,7 +2015,7 @@ def _invoice_analysis(ev: dict[str, Any], state: dict[str, Any]) -> dict[str, An
     * ``review`` -- with a PC / TL SKU on the Journey: invoices naming a
       different SKU at its master price (a Team Lead task). A human decision
       raises no price or disagreement task for itself (review 471 B4)."""
-    named = [(inv, res) for inv, res in ev["invoices"] if res.identified]
+    named = [(inv, res) for inv, res in ev["invoices"] if res.identified and not _pick_against_settled(state, res)]
     by_sku: dict[str, list[tuple[dict[str, Any], WordResult]]] = {}
     for inv, res in named:
         by_sku.setdefault(str(res.row["product_sku_id"]), []).append((inv, res))
@@ -2048,6 +2048,23 @@ def _invoice_analysis(ev: dict[str, Any], state: dict[str, Any]) -> dict[str, An
     inv, res, check = checked[0]  # the newest invoice naming the SKU
     out["fallback"] = {"reading": inv, "result": res, "check": check}
     return out
+
+
+_SETTLED_BY_WORDS = frozenset({BASIS_AUTO_MATCHED, BASIS_AUTO_INVOICE})
+
+
+def _pick_against_settled(state: dict[str, Any], res: WordResult) -> bool:
+    """A SKU picked by price (``_pick_by_price``) never replaces one a document's
+    own words settled at its own price (product owner 2026-11-29: "no way running
+    right things should get impacted"). The price pick fills in where the words
+    stop short; against a SKU the booking form or the vehicle invoice names
+    outright at the master price, the document that only narrows is read as it
+    was before the pick: naming no one SKU. Live dry run 2026-11-29, 1 of 2837:
+    ADI-BM-261126-030, the booking form's "Z4 G MT" at its price against an
+    invoice reading only "SCORPIO-N" at another SKU's price."""
+    return (state.get("product_sku_id") is not None and state.get("match_basis") in _SETTLED_BY_WORDS
+            and bool(res.detail.get("pricePicked"))
+            and str(res.row["product_sku_id"]) != str(state["product_sku_id"]))
 
 
 def _legacy(state: dict[str, Any]) -> bool:
@@ -2177,7 +2194,8 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
     if inv["target"] is not None:
         return {**plan, "action": "INVOICE_SET", "target": inv["target"]}
     res = ev["bookingResult"]
-    if res is not None and res.identified and not ev.get("bookingDisagree"):
+    if (res is not None and res.identified and not ev.get("bookingDisagree")
+            and not _pick_against_settled(state, res)):
         master = _to_decimal(res.row.get("master_ex_showroom"))
         check = price_check(master, ev["booking"].get("exShowroom"))
         dms_target = ev.get("dmsTarget")

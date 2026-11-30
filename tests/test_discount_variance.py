@@ -20,11 +20,16 @@ from audit_core.uc03_discount_variance import (
 )
 
 
-def _view(discounts, *, invoice=True, price="1000000", policy="INVOICE", standard="1000000"):
+def _view(discounts, *, invoice=True, price="1000000", policy="INVOICE", standard="1000000", accessories=None,
+          warranty=None):
+    charges = [{"key": "ex_showroom_price", "standard": standard, "current": price}]
+    if accessories is not None:
+        charges.append({"key": "accessories_cost", "standard": None, "current": accessories})
+    if warranty is not None:
+        charges.append({"key": "additional_warranty_amount", "standard": None, "current": warranty})
     return {
         "summary": {"vehicleInvoiceOnFile": invoice, "billedSource": policy},
-        "categories": [{"code": "VEHICLE", "components": [
-            {"key": "ex_showroom_price", "standard": standard, "current": price}]}],
+        "categories": [{"code": "VEHICLE", "components": charges}],
         "discounts": discounts,
     }
 
@@ -328,37 +333,115 @@ def _kit(entitled="50000", billed=None, eligibility="ELIGIBLE_UNCLAIMED"):
               eligibility=eligibility)
 
 
-def test_an_unused_accessories_kit_given_as_cash_is_the_scheme_availed_not_listed():
-    """Scorpio Classic: the consumer scheme gives a Rs 50,000 accessories kit,
-    the NDC gives Rs 50,000 cash. Product owner 2026-11-21 (decision 1): as
-    per the consumer scheme, so the scheme availed -- not a breach, not listed."""
+def test_a_kit_taken_as_cash_is_cash_above_the_cash_offer_excess():
+    """Scorpio Classic: the consumer scheme gives a Rs 50,000 accessories kit and
+    no cash; the NDC gives Rs 50,000 cash and charges no accessories. Product
+    owner 2026-11-29 ("cash above the cash offer is excess"), replacing
+    2026-11-21's "scheme availed": excess, the whole amount, saying why."""
     cash = _d("CASH_DISCOUNT", "0", "50000", billed_from="document", eligibility="NOT_ELIGIBLE")
-    assert discount_variance_rows(_view([cash, _kit()])) == []
+    [row] = discount_variance_rows(_view([cash, _kit()]))
+    assert (row["status"], row["entitled"], row["variance"]) == (OVER, "0", "50000")
+    assert row["reason"] == ("cash above the scheme's cash offer of Rs 0; Rs 50,000 of the scheme's Accessories_Kit "
+                             "is not charged on the deal, so it was given as money")
 
 
-def test_only_what_is_above_the_cash_entitlement_and_the_kit_is_over():
+def test_accessories_charged_and_taken_off_are_the_kit_in_kind_not_cash():
+    """Live 29 Nov 2026, UTK-PP-261023-008: the scheme gives Rs 13,000 cash and
+    Rs 5,000 free accessories; the NDC charges accessories Rs 5,565 and takes
+    Rs 18,000 off. The customer got the accessories, not Rs 5,000: within, as the
+    scheme availed (2026-11-22: "5000 to be adjusted and 112 the amount to be
+    paid"). The same Rs 18,000 with no accessories charged is Rs 5,000 excess."""
+    from audit_core import uc03_discount_given as dg
+
+    cash = _d("CASH_DISCOUNT", "13000", "17999.72", billed_from="document", eligibility="ELIGIBLE")
+    charged = _view([cash, _kit("5000")], accessories="5565")
+    assert discount_variance_rows(charged) == []
+    [item] = [i for i in dg.assess_view(charged) if i["row"]["key"] == "CASH_DISCOUNT"]
+    assert item["status"] == "WITHIN" and item["schemeAvailed"]["cash"] == Decimal(13000)
+    assert [(t["key"], t["amount"]) for t in item["schemeAvailed"]["inKind"]] == [("ACCESSORIES_KIT", Decimal("4999.72"))]
+    [row] = discount_variance_rows(_view([cash, _kit("5000")]))
+    assert (row["status"], row["entitled"], row["variance"]) == (OVER, "13000", "4999.72")
+    # Accessories of Rs 3,000 charged: Rs 3,000 of the kit is in kind, the rest is cash.
+    [row] = discount_variance_rows(_view([cash, _kit("5000")], accessories="3000"))
+    assert (row["status"], row["entitled"], row["variance"]) == (OVER, "16000", "1999.72")
+    assert "Rs 2,000 of the scheme's Accessories_Kit is not charged on the deal" in row["reason"]
+
+
+def test_only_what_is_above_the_cash_and_the_kit_charged_is_over():
     cash = _d("CASH_DISCOUNT", "10000", "80000", billed_from="document", eligibility="ELIGIBLE")
-    rows = discount_variance_rows(_view([cash, _kit("50000")]))
+    rows = discount_variance_rows(_view([cash, _kit("50000")], accessories="50000"))
     assert [(r["status"], r["entitled"], r["variance"]) for r in rows] == [(OVER, "60000", "20000")]
 
 
-def test_the_whole_consumer_package_taken_as_cash_is_the_scheme_availed():
+def test_the_whole_consumer_package_charged_and_taken_off_is_the_scheme_availed():
     """Thar Roxx AX7L DAT 2WD (Shivnath, 2026-11-21): the September scheme gives
     accessories Rs 50,001 and the 4th-year warranty Rs 19,999, no cash; the NDC
-    charges both and takes "SCHEME Rs 70,000" off. Within the package: availed,
-    with a system remark naming both."""
+    charges both and takes "SCHEME Rs 70,000" off. Charged and taken off: the
+    scheme availed in kind, with a system remark naming both. With neither
+    charged it is Rs 70,000 of cash (2026-11-29)."""
     from audit_core import uc03_discount_given as dg
     from audit_core.uc03_system_remarks import scheme_availed_remarks
 
     cash = _d("CASH_DISCOUNT", "0", "70000", billed_from="document", eligibility="NOT_ELIGIBLE")
     ew = _d("EXT_WARRANTY_4TH_YR", "19999", None, billed_from=None, eligibility="ELIGIBLE_UNCLAIMED")
     discounts = [cash, _kit("50001"), ew]
-    assert discount_variance_rows(_view(discounts)) == []
-    [item] = [i for i in dg.assess(discounts) if i["row"]["key"] == "CASH_DISCOUNT"]
+    view = _view(discounts, accessories="50001", warranty="19999")
+    assert discount_variance_rows(view) == []
+    [item] = [i for i in dg.assess_view(view) if i["row"]["key"] == "CASH_DISCOUNT"]
     assert item["status"] == "WITHIN" and item["entitled"] == Decimal(70000)
     assert [t["key"] for t in item["schemeAvailed"]["inKind"]] == ["ACCESSORIES_KIT", "EXT_WARRANTY_4TH_YR"]
-    [remark] = scheme_availed_remarks(discounts)
+    [remark] = scheme_availed_remarks(view)
     assert remark["code"] == "CONSUMER_SCHEME_AVAILED" and "₹50,001" in remark["text"] and "₹19,999" in remark["text"]
+    assert discount_variance_rows(_view(discounts))[0]["variance"] == "70000" and scheme_availed_remarks(_view(discounts)) == []
+
+
+def test_every_screen_reads_one_judgment_of_a_discount_line():
+    """Product owner 2026-11-29 ("discounts shown at one place but audit summary it
+    is not"): the Deal's tag, the Audit Summary's conclusion and the Excess Discount
+    list are one judgment. Live that day, on 301 bookings, 51 lines read "More than
+    entitled" on the Deal and were not excess on the list."""
+    from audit_core import uc03_discount_given as dg
+    from audit_core.uc03_masters_alignment import ENTITLEMENT_UNKNOWN_RESULTS
+    from audit_core.uc03_p2_audit_summary import CANNOT, EXCEPTION, OK, conclude_benefit
+
+    statement = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "10000",
+                 "documentId": "doc-1"}
+    consumer = _d("CASH_DISCOUNT", "13000", "18000", billed_from="document", eligibility="ELIGIBLE")
+    dealer = {**_d("ADDITIONAL_DISCOUNT", "5000", "7000", billed_from="document", eligibility="ELIGIBLE"),
+              "grid": {"tier": "BASE", "tiers": {"BASE": "5000", "WITH_INSURANCE": "7000"}}}
+    doubted = {**_d("CORPORATE_PRIVILEGE", "2000", "10000", billed_from="document", eligibility="ELIGIBLE",
+                    sources=[statement]), "flags": ["OVER_ENTITLEMENT"]}
+    untyped = _d("UNCLASSIFIED_DISCOUNT", None, "9000", eligibility=None)
+    aside = {**_d("OTHER_SCHEME", "0", "4000"), "current": None, "flags": ["NOT_ON_STATEMENT", "OVER_ENTITLEMENT"]}
+    over = {**_d("EXCHANGE_BONUS", "20000", "35000", billed_from="document", eligibility="ELIGIBLE"),
+            "evidenceStatus": "VERIFIED", "scheme": {"code": "X"}}
+    view = _view([consumer, _kit("5000"), dealer, doubted, untyped, aside, over], policy="ACCOUNT_STATEMENT",
+                 accessories="5565")
+    dg.stamp(view, {"doc-1": "NDC (page 1): Net Value printed Rs 9,00,000, its rows add up to Rs 9,10,000"})
+    rows = {r["key"]: r for r in view["discounts"]}
+    assert {k: r["verdict"]["status"] for k, r in rows.items()} == {
+        "CASH_DISCOUNT": "WITHIN", "ACCESSORIES_KIT": "NOT_GIVEN", "ADDITIONAL_DISCOUNT": "OVER_UNLESS_INHOUSE",
+        "CORPORATE_PRIVILEGE": "READING_IN_DOUBT", "UNCLASSIFIED_DISCOUNT": "ENTITLEMENT_UNKNOWN",
+        "OTHER_SCHEME": "NOT_COUNTED", "EXCHANGE_BONUS": "OVER_ENTITLEMENT"}
+    # The Deal's tag: "More than entitled" on the excess line only.
+    assert [k for k, r in rows.items() if "OVER_ENTITLEMENT" in r["flags"]] == ["EXCHANGE_BONUS"]
+    # The list: the same statuses, the lines within their entitlement left out.
+    listed = {r["key"]: r["status"] for r in discount_variance_rows(view)}
+    assert listed == {k: r["verdict"]["status"] for k, r in rows.items()
+                      if r["verdict"]["status"] not in ("WITHIN", "NOT_GIVEN", "NOT_COUNTED")}
+    # The Audit Summary: an exception on the excess line only, the reason of each other line said.
+    concluded = {k: conclude_benefit(r, unknown_results=ENTITLEMENT_UNKNOWN_RESULTS) for k, r in rows.items()}
+    assert {k: c["conclusion"] for k, c in concluded.items() if c["conclusion"] in (EXCEPTION, OK, CANNOT)} == {
+        "CASH_DISCOUNT": OK, "ADDITIONAL_DISCOUNT": CANNOT, "CORPORATE_PRIVILEGE": CANNOT,
+        "UNCLASSIFIED_DISCOUNT": CANNOT, "EXCHANGE_BONUS": EXCEPTION}
+    assert "charged on the deal and taken off" in concluded["CASH_DISCOUNT"]["reason"]
+    assert "does not add up" in concluded["CORPORATE_PRIVILEGE"]["reason"]
+    # No standard price on the Deal (the model is not identified): nothing is judged, anywhere.
+    blind = _view([dict(over, flags=["OVER_ENTITLEMENT"])], standard=None)
+    dg.stamp(blind)
+    assert blind["discounts"][0]["verdict"]["status"] == "NOT_JUDGED" and blind["discounts"][0]["flags"] == []
+    assert discount_variance_rows(blind) == []
+    assert conclude_benefit(blind["discounts"][0], unknown_results=ENTITLEMENT_UNKNOWN_RESULTS)["conclusion"] == CANNOT
 
 
 def test_a_kit_an_accessories_invoice_uses_is_not_given_as_cash():

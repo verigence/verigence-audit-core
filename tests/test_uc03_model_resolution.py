@@ -430,7 +430,7 @@ def test_integration_model_catalog_exposes_trim_distinct_from_variant(journey) -
     assert trims_by_variant["Z8 S G MT 2WD 7 STR BS6.2 - Refresh"] == "Z8 S"
 
 
-def _model_only_thar(c, form_price: str):
+def _model_only_thar(c, form_price: str, variant: str | None = None):
     lx, ax = _seed_price_list(c, [
         {"model": "THAR", "variant": "LX",
          "components": {"EX_SHOWROOM": "1500000", "INSURANCE": "60000",
@@ -439,7 +439,7 @@ def _model_only_thar(c, form_price: str):
          "components": {"EX_SHOWROOM": "1400000", "INSURANCE": "160000",
                         "REGISTRATION_INDIVIDUAL": "170000", "REGISTRATION_CORPORATE": "200000"}},
     ])
-    _set_journey_product(c, "Thar", None)
+    _set_journey_product(c, "Thar", variant)
     _set_commercial(c, "total_price", "1730000")
     _set_booking_form_ex_showroom(c, form_price)
     return lx, ax
@@ -460,6 +460,27 @@ def test_integration_a_model_only_booking_is_settled_by_the_forms_own_price(jour
     assert vehicle["product_sku_id"] == ax and vehicle["match_basis"] == "AUTO_MATCHED", result
     assert vehicle["match_evidence"]["pricePicked"] == {"from": "AMBIGUOUS", "among": 2}
     assert _open_model_flags(c) == 0
+
+
+def test_a_price_pick_never_replaces_a_sku_the_booking_forms_words_settled(journey) -> None:
+    """Product owner 2026-11-29 ("no way running right things should get
+    impacted"): the booking form names "Thar LX" at the LX's price, so the SKU
+    stands on the form's own words. An invoice reading only "THAR" at the AX's
+    price would be picked to the AX by its price; against a SKU the words
+    settled it is read as before the price pick -- naming no one SKU -- and
+    the LX stays (live dry run: ADI-BM-261126-030)."""
+    c = journey
+    lx, _ax = _model_only_thar(c, "1500000", "LX")
+    mr.sync_model_resolution(c, tenant_id=c.tenant_id, journey_id=c.journey_id, correlation_id="")
+    before = _vehicle(c)
+    assert before["product_sku_id"] == lx and before["match_basis"] == "AUTO_MATCHED"
+
+    _set_invoice_field(c, "model_name_raw", "THAR")
+    _set_invoice_price(c, "1400000")
+    mr.sync_model_resolution_from_invoice(c, tenant_id=c.tenant_id, journey_id=c.journey_id, correlation_id="")
+
+    after = _vehicle(c)
+    assert after["product_sku_id"] == lx and after["match_basis"] == "AUTO_MATCHED"
 
 
 def test_integration_a_model_only_booking_at_a_price_no_sku_has_is_left_to_the_pc(journey) -> None:

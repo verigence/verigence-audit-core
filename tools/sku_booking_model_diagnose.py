@@ -1204,6 +1204,52 @@ def twelfth_pass() -> None:
             print("   set:", j(item))
 
 
+def thirteenth_pass() -> None:
+    """The bookings the earliest receipt now gives a pricing date: how many, which
+    month, whether a price master is in force on it, and whether the Deal holds
+    standards today (those would follow the price master of the receipt's date)."""
+    import audit_core.uc03_booking_day as booking_day
+    from audit_core.uc03_sku_candidates import journey_price_plan, journey_pricing_date
+
+    real = booking_day.FIRST_RECEIPT_SQL
+    none = ("SELECT j.journey_id, NULL::date AS first_receipt FROM auditcore.journeys j "
+            "WHERE j.tenant_id = :t AND false")
+    with engine.connect() as c:
+        set_tenant_context(c, LIVE)
+        rows = c.execute(PASS1, {"t": LIVE}).mappings().all()
+        with_standard = {str(r[0]) for r in c.execute(text(
+            "SELECT DISTINCT journey_id FROM auditcore.commercial_lines "
+            "WHERE tenant_id = :t AND standard_amount IS NOT NULL"), {"t": LIVE})}
+        print(f"\n########## Thirteenth pass, Mahindra Orissa: bookings priced on the earliest receipt, of {len(rows)}")
+        undated, by_month, in_force, standards, sku = 0, Counter(), Counter(), Counter(), Counter()
+        still_none = 0
+        for r in rows:
+            journey_id = UUID(str(r["journey_id"]))
+            booking_day.FIRST_RECEIPT_SQL = none
+            try:
+                before = journey_pricing_date(c, tenant_id=LIVE, journey_id=journey_id)
+            finally:
+                booking_day.FIRST_RECEIPT_SQL = real
+            if before is not None:
+                continue
+            undated += 1
+            after = journey_pricing_date(c, tenant_id=LIVE, journey_id=journey_id)
+            if after is None:
+                still_none += 1
+                continue
+            by_month[after.strftime("%Y-%m")] += 1
+            plan = journey_price_plan(c, tenant_id=LIVE, journey_id=journey_id)
+            key = "price master in force" if plan.get("plan") is not None else "NO price master in force"
+            in_force[key] += 1
+            standards[f"{key}; Deal holds standards today: {str(r['journey_id']) in with_standard}"] += 1
+            sku[f"{key}; SKU today: {str(r['match_basis']) if r['product_sku_id'] else 'none'}"] += 1
+        print("bookings with no pricing date before the receipt rule:", undated, "| still none (no usable receipt date):", still_none)
+        print("priced on the earliest receipt, by its month:", j(dict(sorted(by_month.items()))))
+        print("price master on that date:", j(dict(in_force.most_common())))
+        print("and the Deal's standards today:", j(dict(standards.most_common())))
+        print("and the SKU today:", j(dict(sku.most_common())))
+
+
 PASSES = os.environ.get("PASSES", "123")
 if "1" in PASSES:
     first_pass()
@@ -1229,3 +1275,5 @@ if "B" in PASSES:
     eleventh_pass()
 if "C" in PASSES:
     twelfth_pass()
+if "D" in PASSES:
+    thirteenth_pass()
