@@ -192,6 +192,7 @@ _ROWS_SQL = """
     SELECT r.dump_id, r.row_no, r.dump_kind, r.dealer_id, r.outlet_label, r.event_date, r.booking_number,
            r.dms_booking_number, r.customer_name, r.mobile, r.chassis, r.invoice_number, r.registration_number,
            r.model, r.variant, r.stage, r.consultant, r.outcome, r.match_basis, r.deal_type, r.deal_type_basis,
+           r.missing_reason, r.missing_detail,
            CAST(r.journey_id AS text) AS journey_id, j.journey_reference, CAST(j.outlet_id AS text) AS journey_outlet_id,
            jo.outlet_name AS journey_outlet_name, j.created_by_display_name AS journey_uploaded_by
     FROM auditcore.p2_dms_dump_rows r
