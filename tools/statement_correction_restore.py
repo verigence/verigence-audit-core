@@ -27,8 +27,8 @@ def main() -> int:
           "| failed", report["failed"])
     for item in sorted(report["items"], key=lambda i: (i["decision"] != "RESTORE", str(i["journeyReference"]))):
         if item["decision"] in ("RESTORE", "SKIP_STAGE_REVIEWED", "SKIP_PAGE_NOT_SETTLED", "SKIP_PAGE_UNKNOWN"):
-            print(f"  {item['decision']} {item['journeyReference']} {item['diDocumentId'][:8]} fields {item['fields']} "
-                  f"gap as read {item['gapAsRead']} -> as corrected {item['gapAsCorrected']}")
+            print(f"  {item['decision']} {item['journeyReference']} {item['diDocumentId'][:8]} {item['stage']} "
+                  f"fields {item['fields']} gap as read {item['gapAsRead']} -> as corrected {item['gapAsCorrected']}")
     return 1 if report["failed"] else 0
 
 
