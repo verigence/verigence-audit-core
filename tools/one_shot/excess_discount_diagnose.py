@@ -1,52 +1,87 @@
-"""One-shot, READ ONLY (30 Nov 2026): on one booking's NDC copies, what Document Intelligence
-read and what a person then changed, for the totals and the discount fields. No names."""
+"""One-shot, READ ONLY (30 Nov 2026): the NDC copies a person corrected -- did the reading add
+up to the form's printed totals before the correction, and does it after? No names."""
 from __future__ import annotations
 
-import json
 import os
+from collections import Counter, defaultdict
+from decimal import Decimal
 
 from sqlalchemy import create_engine, text
 
 from audit_core.db import set_tenant_context
+from audit_core.uc03_account_statement import line_rows
+from audit_core.uc03_statement_totals import reading_error
 
 T = os.environ["TENANT_ID"]
-J = "f08ec616-ef8a-4312-940c-ac732d8a4bd2"
-KEYS = ("discount_details", "discount_details_total", "discount_value", "total_cost", "gross_value", "net_value",
-        "total_receipts", "balance_amount", "total_debited", "total_credited", "closing_balance")
-
-
-def j(v):
-    s = json.dumps(v, default=str, ensure_ascii=False)
-    return s[:500]
+MONEY = ("line_items", "discount_details", "discount_details_total", "discount_value", "total_cost", "gross_value",
+         "net_value", "total_receipts", "balance_amount")
 
 
 def main() -> None:
-    engine = create_engine(os.environ["DATABASE_URL"])
+    engine = create_engine(os.environ["DATABASE_URL"], connect_args={"options": "-c statement_timeout=180000"})
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
         set_tenant_context(c, T)
-        for doc_type in ("customer_ledger", "tax_invoice_tally"):
-            rows = c.execute(text("""
-                SELECT di_document_id, field_key, extracted_value, modified_value, effective_value, is_modified, updated_at_utc
-                FROM auditcore.journey_document_extracted_fields
-                WHERE tenant_id=:t AND journey_id=:j AND source_document_type_key=:d
-                  AND (field_key = ANY(:keys) OR field_key ILIKE '%discount%' OR is_modified OR modified_value IS NOT NULL)
-                ORDER BY di_document_id, field_key"""), {"t": T, "j": J, "d": doc_type, "keys": list(KEYS)}).all()
-            for doc, key, extracted, modified, effective, is_modified, at in rows:
-                if any(p in key.lower() for p in ("name", "mobile", "phone", "pan", "address", "email", "gstin")):
-                    continue
-                print(doc_type, str(doc)[:8], key, "| DI read:", j(extracted), "| person:", j(modified), "| used:", j(effective),
-                      "| modified" if is_modified else "", str(at)[:16])
-        print("TASKS", [tuple(r) for r in c.execute(text("""
-            SELECT source_code, task_status, assigned_role_code, left(title, 80), created_at_utc::date, updated_at_utc::date
-            FROM auditcore.p2_tasks WHERE tenant_id=:t AND journey_id=:j ORDER BY created_at_utc"""), {"t": T, "j": J})])
-        print("PROJECT: NDC copies with a field a person changed:", c.execute(text("""
-            SELECT count(DISTINCT di_document_id) FROM auditcore.journey_document_extracted_fields
-            WHERE tenant_id=:t AND source_document_type_key='customer_ledger' AND (is_modified OR modified_value IS NOT NULL)"""),
-            {"t": T}).scalar_one(), "| by field", [tuple(r) for r in c.execute(text("""
-            SELECT field_key, count(*) FROM auditcore.journey_document_extracted_fields
-            WHERE tenant_id=:t AND source_document_type_key='customer_ledger' AND (is_modified OR modified_value IS NOT NULL)
-            GROUP BY 1 ORDER BY 2 DESC LIMIT 12"""), {"t": T})])
+        rows = c.execute(text("""
+            SELECT f.di_document_id, j.journey_reference, f.field_key, f.extracted_value, f.effective_value,
+                   (f.is_modified OR f.modified_value IS NOT NULL) AS changed
+            FROM auditcore.journey_document_extracted_fields f
+            JOIN auditcore.journeys j ON j.tenant_id=f.tenant_id AND j.journey_id=f.journey_id
+            JOIN auditcore.evidence e ON e.tenant_id=f.tenant_id AND e.journey_id=f.journey_id
+                 AND e.di_document_id=f.di_document_id AND e.association_status='ACTIVE'
+            WHERE f.tenant_id=:t AND f.source_document_type_key='customer_ledger'"""), {"t": T}).all()
+        docs: dict[str, dict] = defaultdict(lambda: {"ref": None, "di": {}, "used": {}, "changed": []})
+        for doc, ref, key, extracted, effective, changed in rows:
+            d = docs[str(doc)]
+            d["ref"] = ref
+            d["di"][key] = extracted
+            d["used"][key] = effective
+            if changed and key in MONEY:
+                d["changed"].append(key)
+        counts: Counter = Counter()
+        fields_changed: dict[str, Counter] = defaultdict(Counter)
+        examples: dict[str, list] = defaultdict(list)
+        scalar_rows = Counter()
+        for d in docs.values():
+            if not d["changed"]:
+                continue
+            for key in ("line_items", "discount_details"):
+                if key in d["changed"] and line_rows(d["di"].get(key)) and not line_rows(d["used"].get(key)):
+                    scalar_rows[key] += 1
+                    if len(examples["rows replaced by a single value: " + key]) < 8:
+                        examples["rows replaced by a single value: " + key].append(str(d["ref"]))
+            before, after = reading_error(d["di"]), reading_error(d["used"])
+            if before is None and after is None:
+                kind = "not judged before or after"
+            elif before is None:
+                kind = "not judged before; " + ("adds up after" if after == 0 else "does not add up after")
+            elif after is None:
+                kind = "judged before, not judged after"
+            elif before == 0 and after == 0:
+                kind = "added up before and after"
+            elif before == 0 and after > 0:
+                kind = "ADDED UP as read; DOES NOT after the correction"
+            elif before > 0 and after == 0:
+                kind = "did not add up as read; the correction made it add up"
+            elif after < before:
+                kind = "does not add up either way; closer after the correction"
+            elif after > before:
+                kind = "does not add up either way; further after the correction"
+            else:
+                kind = "does not add up either way; same distance"
+            counts[kind] += 1
+            for key in d["changed"]:
+                fields_changed[kind][key] += 1
+            if len(examples[kind]) < 10:
+                examples[kind].append(f"{d['ref']} changed {sorted(set(d['changed']))} gap {before} -> {after}")
+        print("NDC COPIES WITH A MONEY FIELD CORRECTED BY A PERSON:", sum(counts.values()))
+        for kind, n in counts.most_common():
+            print(f"\n{n}: {kind} | fields {dict(fields_changed[kind])}")
+            for example in examples[kind]:
+                print("    ", example)
+        print("\nROWS REPLACED BY A SINGLE VALUE", dict(scalar_rows))
+        for kind in [k for k in examples if k.startswith("rows replaced")]:
+            print("  ", kind, examples[kind])
 
 
 if __name__ == "__main__":
