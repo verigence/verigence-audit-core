@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 25
     env:
       # The code under test: the pull request's branch.
-      CODE_REF: dev
+      CODE_REF: claude/restore-ndc-readings
       REFS: UTK-SR-261030-001,UTK-PP-261104-004,UTK-PP-261023-008,UTK-PR-261112-001,UTK-SU-261020-004
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
@@ -32,6 +32,18 @@ jobs:
       # Mahindra Orissa, the live Project.
       TENANT_ID: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
       SCAN_SECONDS: '900'
+      REPORT_PUBLIC_KEY: |
+        -----BEGIN PUBLIC KEY-----
+        MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0vjmY1VrUoPjZ5VHdaAN
+        KIWjL2KTK9C7DPjk9JQhTEvHTtYCbU8MIyZvHndrU2k98xpLgc7EYhWz2kTJtABZ
+        X2svrrS6mXhBaQG3iXP4Wm58gyWCzKPS4iXZNWyDYwgsmXJ3noV3m7E7I+lylOOZ
+        3TiXs3WM0PTCgq1986JuSUcYBlYt7Xq+3mlwkL7O0dmq05pTxBrAYcWmgaO+NFo+
+        gWGg3xuHrW3Y6BgxF6GDAfPf8wC6SzOnUruTqa2/ivu+lgsXbiNJ92gvABaJbNM1
+        m10+Gf7GwgU0KJiWWS27PoJHqgQexHS6yJ/Fo8zcfqIUxLEPY5fCQ0jYVnmHuNAN
+        7JELlG0YqLgOK+XL5IsfqFR8zSo3Eb+JXXfzBP4Tn3T+3owsv7wtn7sa3F4J/+SU
+        BcNc6lhR8bDxM/8kcQymGjirWahNnoXjWWrGTz6+GpKgkGZTzLUFy//gxFzvykHl
+        Hq/q+ZvhP+5bzFyMUsGyAUjqHJhJHftXQNRAPo7n1rUhAgMBAAE=
+        -----END PUBLIC KEY-----
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -44,7 +56,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ./code
+          python -m pip install ./code cryptography
           npm install --global @railway/cli
 
       - name: Resolve the database connection

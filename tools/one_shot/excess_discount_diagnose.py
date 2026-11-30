@@ -1,19 +1,63 @@
-"""One-shot, READ ONLY (30 Nov 2026): NDC copies where the reader found the same line twice
-with different amounts and so dropped both ("conflict") -- how many, on which lines, and
-whether the form's printed totals are met when the two are added. No names."""
+"""One-shot, READ ONLY (30 Nov 2026): every NDC copy with a money field a person corrected --
+what the correction changed, who made it and when, and whether the copy's rows meet the
+totals printed on it as read and as corrected. The public log carries counts only; the
+list (people's names, booking references, amounts) is printed encrypted to a key held by
+the session that asked for it."""
 from __future__ import annotations
 
+import base64
+import json
 import os
+import zlib
 from collections import Counter, defaultdict
-from decimal import Decimal
 
+from audit_core.uc03_statement_correction_restore import MONEY_FIELDS, corrected_copies
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine, text
 
 from audit_core.db import set_tenant_context
-from audit_core.uc03_account_statement import KIND_FORM, _amount, _discount_detail_rows, line_rows, read_statement, statement_kind
-from audit_core.uc03_statement_totals import ADDS_UP_TOLERANCE, statement_differences
+from audit_core.task_manager import known_names
+from audit_core.uc03_account_statement import _label, _side_amount, line_rows
+from audit_core.uc03_statement_totals import statement_differences
 
 T = os.environ["TENANT_ID"]
+PUBLIC_KEY = os.environ["REPORT_PUBLIC_KEY"]
+
+
+def rows_of(value) -> Counter:
+    out: Counter = Counter()
+    for row in line_rows(value):
+        side = _side_amount(row)
+        out[(_label(row.get("particulars_raw")), side[0] if side else "-", str(side[1]) if side else "")] += 1
+    return out
+
+
+def short(value, limit=400):
+    s = value if isinstance(value, str) else json.dumps(value, default=str)
+    return s if len(s) <= limit else s[:limit] + "..."
+
+
+def outcome(read, corrected) -> str:
+    if read is None or corrected is None:
+        return "NOT_JUDGED"
+    if read == 0 and corrected == 0:
+        return "FINE_BOTH"
+    if corrected == 0:
+        return "FIXED"
+    if read == 0:
+        return "BROKE"
+    return "CLOSER" if corrected < read else "SAME_GAP" if corrected == read else "FURTHER"
+
+
+def gaps(fields) -> list:
+    from audit_core.uc03_account_statement import _discount_detail_rows
+    fields = {k: v for k, v in fields.items() if v not in (None, "", "null")}
+    details = _discount_detail_rows(fields)
+    if details:
+        fields["line_items"] = [*line_rows(fields.get("line_items")), *details]
+    return [(d["total"], str(d["difference"])) for d in (statement_differences(fields) or [])]
 
 
 def main() -> None:
@@ -21,67 +65,91 @@ def main() -> None:
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
         set_tenant_context(c, T)
-        rows = c.execute(text("""
-            SELECT f.di_document_id, j.journey_reference, f.field_key, f.effective_value
+        items = corrected_copies(c, T)
+        names = known_names(c, tenant_id=T)
+        journeys = sorted({str(i["journeyId"]) for i in items})
+        fields = c.execute(text("""
+            SELECT f.journey_id, f.di_document_id, f.field_key, f.extracted_value, f.effective_value,
+                   (f.is_modified OR f.modified_value IS NOT NULL) AS changed,
+                   f.modified_by_actor_id::text AS by_actor, f.modified_at_utc AT TIME ZONE 'Asia/Kolkata' AS at_ist,
+                   EXISTS (SELECT 1 FROM auditcore.evidence e WHERE e.tenant_id=f.tenant_id AND e.journey_id=f.journey_id
+                           AND e.di_document_id=f.di_document_id AND e.association_status='ACTIVE') AS active
             FROM auditcore.journey_document_extracted_fields f
-            JOIN auditcore.journeys j ON j.tenant_id=f.tenant_id AND j.journey_id=f.journey_id
-            JOIN auditcore.evidence e ON e.tenant_id=f.tenant_id AND e.journey_id=f.journey_id
-                 AND e.di_document_id=f.di_document_id AND e.association_status='ACTIVE'
-            WHERE f.tenant_id=:t AND f.source_document_type_key='customer_ledger'"""), {"t": T}).all()
-        docs: dict[str, dict] = defaultdict(lambda: {"ref": None, "fields": {}})
-        for doc, ref, key, value in rows:
-            docs[str(doc)]["ref"] = ref
-            if value not in (None, "", "null"):
-                docs[str(doc)]["fields"][key] = value
-        counts: Counter = Counter()
-        by_line: Counter = Counter()
-        examples: dict[str, list] = defaultdict(list)
-        for d in docs.values():
-            fields = dict(d["fields"])
-            lines = line_rows(fields.get("line_items"))
-            if statement_kind(lines) != KIND_FORM:
-                continue
-            details = _discount_detail_rows(fields)
-            box_labels = Counter(str(r.get("particulars_raw")) for r in details)
-            if details:
-                fields["line_items"] = [*lines, *details]
-            read = read_statement(line_rows(fields.get("line_items")))
-            counts["NDC forms"] += 1
-            if not read.conflicts:
-                continue
-            counts["forms with a line dropped as a conflict"] += 1
-            for conflict in read.conflicts:
-                by_line[f"{conflict['kind']} {conflict['key']}"] += 1
-            discount_conflicts = [x for x in read.conflicts if x["kind"] == "DISCOUNT"]
-            if not discount_conflicts:
-                continue
-            counts["forms with a DISCOUNT line dropped as a conflict"] += 1
-            dropped = sum((sum(x["amounts"], Decimal(0)) for x in discount_conflicts), Decimal(0))
-            in_box = any(n > 1 for n in box_labels.values())
-            if in_box:
-                counts["  of them: the same label twice inside the Discount Details box"] += 1
-            diffs = statement_differences(fields)
-            if diffs is None:
-                kind = "form prints no total to check"
-            elif not diffs:
-                kind = "adds up even with the rows dropped"
+            WHERE f.tenant_id=:t AND f.source_document_type_key='customer_ledger'
+              AND f.journey_id = ANY(CAST(:j AS uuid[]))
+            ORDER BY f.updated_at_utc"""), {"t": T, "j": journeys}).mappings().all()
+        log = c.execute(text("""
+            SELECT di_document_id, field_key, previous_value, new_value, change_reason, actor_id, actor_role_code,
+                   changed_at_utc AT TIME ZONE 'Asia/Kolkata' AS at_ist, remarks
+            FROM auditcore.journey_field_change_log
+            WHERE tenant_id=:t AND journey_id = ANY(CAST(:j AS uuid[])) AND field_key = ANY(:k)
+            ORDER BY changed_at_utc"""), {"t": T, "j": journeys, "k": list(MONEY_FIELDS)}).mappings().all()
+        outlets = dict(c.execute(text("""
+            SELECT j.journey_id::text, j.created_by_display_name FROM auditcore.journeys j
+            WHERE j.tenant_id=:t AND j.journey_id = ANY(CAST(:j AS uuid[]))"""), {"t": T, "j": journeys}).all())
+    by_doc: dict[str, dict] = defaultdict(lambda: {"read": {}, "used": {}, "by": {}, "active": False, "journey": None})
+    for r in fields:
+        d = by_doc[str(r["di_document_id"])]
+        d["journey"], d["active"] = str(r["journey_id"]), bool(r["active"])
+        d["read"][r["field_key"]], d["used"][r["field_key"]] = r["extracted_value"], r["effective_value"]
+        if r["changed"] and r["field_key"] in MONEY_FIELDS:
+            d["by"][r["field_key"]] = (r["by_actor"], str(r["at_ist"])[:16] if r["at_ist"] else None)
+    log_by: dict[tuple[str, str], list] = defaultdict(list)
+    for r in log:
+        log_by[(str(r["di_document_id"]), r["field_key"])].append(r)
+    report, counts = [], Counter()
+    for item in items:
+        doc_id = str(item["diDocumentId"])
+        d = by_doc[doc_id]
+        kind = outcome(item["gapAsRead"], item["gapAsCorrected"])
+        counts[kind] += 1
+        changes = []
+        for key in item["fields"]:
+            trail = [{"who": names.get(str(e["actor_id"]), str(e["actor_id"])), "actor": str(e["actor_id"]),
+                      "role": e["actor_role_code"], "at": str(e["at_ist"])[:16], "reason": e["change_reason"],
+                      "remarks": e["remarks"]} for e in log_by.get((doc_id, key), [])]
+            actor, at = d["by"].get(key, (None, None))
+            entry = {"field": key, "trail": trail,
+                     "current": {"who": names.get(str(actor), str(actor)), "actor": actor, "at": at}}
+            if key in ("line_items",):
+                read, used = rows_of(d["read"].get(key)), rows_of(d["used"].get(key))
+                entry["removed"] = [list(k) for k in (read - used).elements()]
+                entry["added"] = [list(k) for k in (used - read).elements()]
             else:
-                receipts_gap = next((x["difference"] for x in diffs if x["total"] == "Total Receipts"), None)
-                net_gap = next((x["difference"] for x in diffs if x["total"] == "Net Value"), None)
-                met = any(g is not None and abs(abs(g) - dropped) <= ADDS_UP_TOLERANCE for g in (receipts_gap, net_gap))
-                kind = ("ADDING the dropped rows meets the form's printed total exactly" if met
-                        else "does not add up, and adding the dropped rows does not meet a total")
-            counts["  -> " + kind] += 1
-            if len(examples[kind]) < 10 or d["ref"] == "UTK-PP-261023-008":
-                examples[kind].append(f"{d['ref']} dropped {[(x['key'], [str(a) for a in x['amounts']]) for x in discount_conflicts]} "
-                                      f"gaps {[(x['total'], str(x['difference'])) for x in (diffs or [])]} box={in_box}")
-        for key, n in counts.items():
-            print(n, key)
-        print("LINES DROPPED AS CONFLICTS", dict(by_line.most_common(14)))
-        for kind, items in examples.items():
-            print("\n" + kind)
-            for item in items:
-                print("    ", item[:300])
+                entry["asRead"], entry["asCorrected"] = short(d["read"].get(key)), short(d["used"].get(key))
+            changes.append(entry)
+        row = {"ref": item["journeyReference"], "doc": doc_id[:8], "stage": item["stage"], "outcome": kind,
+               "decision": item["decision"], "gapAsRead": str(item["gapAsRead"]), "gapAsCorrected": str(item["gapAsCorrected"]),
+               "journeyCreatedBy": outlets.get(str(item["journeyId"])), "changes": changes}
+        if kind in ("BROKE", "FURTHER"):
+            row["totalsNotMetAsCorrected"] = gaps(d["used"])
+            row["totalsNotMetAsRead"] = gaps(d["read"])
+            row["totals"] = {k: {"read": short(d["read"].get(k), 40), "used": short(d["used"].get(k), 40)}
+                             for k in ("total_cost", "gross_value", "net_value", "total_receipts", "balance_amount")}
+            others = []
+            for other_id, o in by_doc.items():
+                if other_id == doc_id or o["journey"] != d["journey"] or not o["active"]:
+                    continue
+                other_rows = rows_of(o["used"].get("line_items"))
+                seen = {}
+                for ch in changes:
+                    for label, side, amount in ch.get("removed", []) + ch.get("added", []):
+                        seen.setdefault(label, sorted({a for (l, s, a) in other_rows if l == label}))
+                others.append({"doc": other_id[:8], "corrected": bool(o["by"]), "gaps": gaps(o["used"]), "sameRows": seen,
+                               "totals": {k: short(o["used"].get(k), 40) for k in ("total_cost", "net_value", "total_receipts")}})
+            row["otherCopies"] = others
+        report.append(row)
+    print("COPIES WITH A MONEY FIELD CORRECTED BY A PERSON", len(items), dict(counts))
+    payload = zlib.compress(json.dumps(report, default=str).encode(), 9)
+    key, nonce = AESGCM.generate_key(256), os.urandom(12)
+    sealed = nonce + AESGCM(key).encrypt(nonce, payload, None)
+    wrapped = serialization.load_pem_public_key(PUBLIC_KEY.encode()).encrypt(
+        key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+    print("SEALKEY", base64.b64encode(wrapped).decode())
+    body = base64.b64encode(sealed).decode()
+    for n, start in enumerate(range(0, len(body), 3000)):
+        print(f"SEAL {n:04d} {body[start:start + 3000]}")
+    print("SEALEND", len(body))
 
 
 if __name__ == "__main__":
