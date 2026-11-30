@@ -503,6 +503,23 @@ class _Line:
         return " ".join(w["text"] for w in self.words)
 
 
+# A page's own footer, below its last transaction (HDFC: "Contents of this statement will be
+# considered correct if no error is reported within 30 days of receipt of statement", the
+# branch GSTN, "Registered Office Address: HDFC Bank House, Senapati Bapat Marg, Lower Parel");
+# read as the last transaction's narration until 2026-11-30 -- the remitter's name lost under it.
+_PAGE_FOOTER = re.compile(r"WILL BE CONSIDERED CORRECT|CONTENTS OF THIS STATEMENT|ADDRESS ON THIS STATEMENT|"
+                          r"BRANCH GSTN|GSTIN NUMBER DETAILS|REGISTERED OFFICE|HDFC BANK HOUSE", re.IGNORECASE)
+_BANK_NAME_LINE = re.compile(r"^\W*[A-Z .&]*\bBANK (LTD|LIMITED)\W*$", re.IGNORECASE)
+_STORED_FOOTER = re.compile(r"\s*(\bLIMITED\s+)?\bthis statement will be considered.*$|"
+                            r"\s*(OF)?\s*RECEIPT\s*OF\s*STATEMENT.*$", re.IGNORECASE | re.DOTALL)
+
+
+def without_page_footer(value: Any) -> str:
+    """A narration or reference as read before the page-footer fix, with the footer text cut
+    off (it was always appended after the transaction's own words)."""
+    return _STORED_FOOTER.sub("", str(value or "")).strip()
+
+
 _FOOTER = re.compile(r"TRANSACTION TOTAL|STATEMENT SUMMARY|CLOSING BALANCE|END OF REPORT|END OF STATEMENT|"
                      r"CHEQUE RETURN DETAILS|\*{3,} ?END|TOTAL\s+DR/CR", re.IGNORECASE)
 
@@ -649,9 +666,21 @@ def statement_from_pdf(data: bytes, file_name: str) -> Statement:
             header_pages[line.page] = i
     blocks: list[list[_Line]] = []
     stopped = False
+    footer_page = None
     for i, line in enumerate(lines):
         if stopped:
             break
+        if line.page == footer_page:
+            continue  # the rest of a page below its footer
+        if _PAGE_FOOTER.search(line.text):
+            if not (blocks and blocks[-1][-1].page == line.page):
+                continue  # such words above the page's transactions: that line only
+            footer_page = line.page
+            # the bank's name heading the footer ("HDFC BANK LIMITED")
+            if blocks and len(blocks[-1]) > 1 and blocks[-1][-1].page == line.page \
+                    and _BANK_NAME_LINE.match(blocks[-1][-1].text):
+                blocks[-1].pop()
+            continue
         start = header_pages.get(line.page)
         if start is not None and i <= start + 2 and (i <= start or _is_header_continuation(line)):
             continue
