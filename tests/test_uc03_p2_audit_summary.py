@@ -16,6 +16,7 @@ from p2_support import (
     add_receipt_payment,
     create_p2_journey,
     database_engine,
+    price_master_in_force,
 )
 from sqlalchemy import text
 
@@ -244,6 +245,7 @@ def test_the_section_is_built_on_demand_from_the_other_tabs(journey):
             text("INSERT INTO auditcore.commercial_lines (tenant_id, journey_id, component_key, standard_amount, "
                  "actual_amount) VALUES (:t, :j, 'ex_showroom_price', 1005000, 1005000)"),
             {"t": journey.tenant_id, "j": journey.journey_id})
+        price_master_in_force(connection, journey)
         _source(connection, journey, "COMMERCIAL", "ex_showroom_price", "tax_invoice_tally", "1005000")
         _source(connection, journey, "COMMERCIAL", "insurance_amount", "tax_invoice_tally", "40000")
         _source(connection, journey, "COMMERCIAL", "insurance_amount", "insurance_cover", "40000")
