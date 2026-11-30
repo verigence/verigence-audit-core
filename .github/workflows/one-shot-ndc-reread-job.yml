@@ -1,29 +1,29 @@
-name: One-shot Excess Discount recompute job (DEV, writes on -commit)
+name: One-shot NDC re-read job (DEV, asks Document Intelligence on -commit)
 
-# DISCOUNT_VARIANCE_RECOMPUTE worker job (PR #987, one judgment of a discount line; cash above the
-# cash offer is excess): the Excess Discount list rebuilt, and each booking under review whose
-# excess rows or dealer-grid tier moved checked again. A dry run with a label without "-commit". Prints the job's counts and booking
-# references only.
+# STATEMENT_REREAD worker job with an "-addsup-" label: the NDC copies whose rows do not add up to a
+# total they print are read again; a new reading is kept only when it adds up at least as well.
+# Copies a person corrected, reviewed stages and unsettled pages are left alone. A dry run (nothing
+# asked, nothing written) with a label without "-commit". Prints counts and booking references only.
 on:
   workflow_dispatch:
   push:
-    branches: [claude/one-verdict-recompute-job]
+    branches: [claude/ndc-reread-addsup-job]
     paths:
-      - '.github/workflows/one-shot-discount-recompute-job.yml'
+      - '.github/workflows/one-shot-ndc-reread-job.yml'
 
 permissions:
   contents: read
 
 jobs:
-  recompute:
+  reread:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      LABEL: one-verdict-2026-11-30c-commit
+      LABEL: ndc-reread-addsup-2026-11-30
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -54,7 +54,7 @@ jobs:
           test -n "$url"
           echo "::add-mask::$url"
           echo "DB=$url" >> "$GITHUB_ENV"
-      - name: Enqueue DISCOUNT_VARIANCE_RECOMPUTE and wait for it
+      - name: Enqueue STATEMENT_REREAD and wait for it
         shell: bash
         run: |
           python - <<'PY'
@@ -62,15 +62,15 @@ jobs:
           tenant = os.environ["TENANT"]
           tag = f"{tenant}:{os.environ['LABEL']}"
           with psycopg.connect(os.environ["DB"], autocommit=True) as c:
-              done = c.execute("SELECT job_id, status FROM auditcore.p2_worker_jobs WHERE job_kind='DISCOUNT_VARIANCE_RECOMPUTE' AND tag=%s", (tag,)).fetchone()
+              done = c.execute("SELECT job_id, status FROM auditcore.p2_worker_jobs WHERE job_kind='STATEMENT_REREAD' AND tag=%s", (tag,)).fetchone()
               if done:
                   job_id = done[0]
                   print("ALREADY", done[1])
               else:
                   job_id = c.execute("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
-                                     "VALUES ('DISCOUNT_VARIANCE_RECOMPUTE', %s, '{}', 'claude-github-actions') RETURNING job_id", (tag,)).fetchone()[0]
+                                     "VALUES ('STATEMENT_REREAD', %s, '{}', 'claude-github-actions') RETURNING job_id", (tag,)).fetchone()[0]
                   print("ENQUEUED")
-              for _ in range(690):
+              for _ in range(1020):
                   status, detail = c.execute("SELECT status, detail FROM auditcore.p2_worker_jobs WHERE job_id=%s", (job_id,)).fetchone()
                   if status in ("DONE", "FAILED"):
                       break
@@ -83,12 +83,13 @@ jobs:
               except ValueError:
                   print("DETAIL", (detail or "")[:2000])
                   raise SystemExit(0)
-              print("COMMIT", result.get("commit"))
-              for project, counts in (result.get("tenants") or {}).items():
-                  print("PROJECT", project, {k: v for k, v in counts.items() if k != "rechecked"})
-                  if project != tenant:
+              for project, counts in result.items():
+                  if not isinstance(counts, dict):
+                      print("RESULT", project, str(counts)[:500])
                       continue
-                  for item in counts.get("rechecked") or []:
-                      print("  RECHECK", item["booking"], "| tier", item["tierStored"], "->", item["tierNow"],
-                            "| excess", item["excessBefore"], "->", item["excessAfter"])
+                  print("PROJECT", project, {k: v for k, v in counts.items() if k not in ("picked", "still_do_not")})
+                  if project == tenant:
+                      print("  PICKED", len(counts.get("picked") or []), "bookings:", ", ".join(counts.get("picked") or []))
+                      if counts.get("still_do_not") is not None:
+                          print("  STILL DO NOT ADD UP", len(counts["still_do_not"]), ":", ", ".join(counts["still_do_not"]))
           PY
