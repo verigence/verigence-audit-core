@@ -47,7 +47,11 @@ one document with a variant or price from another):
      and price agree on, one a vehicle invoice set and one a person set are
      never replaced by the DMS.
 
-Price never picks a variant, fuel, gearbox, Private/Commercial or EV/ICE.
+Price (2026-11-29, replacing "price never picks a variant"): when a
+document's words fit several SKUs, its own ex-showroom picks the one of them
+at that price (``_pick_by_price``). Two at the price, or none: nothing is
+picked and the PC is asked. The price never reaches past the SKUs the words
+fit.
 Automatic pins are TENTATIVE (``journey_products.match_basis`` says how they
 were made, ``match_evidence`` keeps the document, words and prices compared)
 and later evidence or a direct PC pick replaces them; a PC or TL decision is
@@ -805,7 +809,11 @@ def _dms_target(
     offered = [b.get("exShowroom") for b in bookings if b.get("exShowroom") is not None]
     allowed: list[tuple[dict[str, Any], WordResult]] = []
     for reading, res in dms:
-        if not res.identified or reading.get("nameAgrees") is False:
+        if reading.get("nameAgrees") is False:
+            continue
+        # The DMS's code fits two or more SKUs ("XUV 7XO AX7L DSL AT": 6- and 7-seater):
+        # the one at the booking form's price is the one (``_pick_by_price``).
+        if not res.identified and not _pick_by_price(res, offered):
             continue
         master = _to_decimal(res.row.get("master_ex_showroom"))
         if any(price_check(master, o) == "MATCH" for o in offered):
@@ -932,9 +940,48 @@ def _identify(
         if len(same_colour) == 1 and len(same_colour) < len(result.candidates):
             result.status, result.row, result.candidates = "IDENTIFIED", same_colour[0], same_colour
             result.detail["colour"] = reading["colour"]
+    _pick_by_price(result, [reading.get("exShowroom")])
     if result.status == "AMBIGUOUS":
         _suggest_nearest_model_by_price(result, reading)
     return result
+
+
+# Product owner 2026-11-29 ("price from form is ok, that shouldnt prevent from sKU
+# identification"): the words narrow, the document's own ex-showroom picks. This replaces
+# "price never picks a variant" (2026-10-20/23) where the words fit several SKUs.
+_PRICE_PICKS = frozenset({"AMBIGUOUS", "REGISTRATION_UNKNOWN"})
+
+
+def _pick_by_price(result: WordResult, offered: list[Any]) -> bool:
+    """When a document's words fit several SKUs ("AX7L DSL AT" fits the 6-
+    and the 7-seater; "B6" the Private and the Commercial), the one whose
+    master ex-showroom is the document's own price (within two rupees) is the
+    SKU -- if it is the only one at that price. Live, 29 Nov 2026: 123 of 216
+    November bookings without a SKU had words fitting two or more; on 190
+    settled bookings the price named the SKU the invoice or the PC settled
+    176 times.
+
+    No price, no fitting SKU at that price, or two at it: nothing changes and
+    the PC is asked as before. The price never reaches past the SKUs the
+    words fit: a word the price list does not carry, words fitting no SKU, or
+    no model named stay as they are. Returns whether it picked."""
+    if result.status not in _PRICE_PICKS:
+        return False
+    pool = result.candidates
+    prices = [_to_decimal(o) for o in offered if o is not None]
+    prices = [p for p in prices if p is not None]
+    if not pool or not prices:
+        return False
+    at_price = {
+        str(row["product_sku_id"]): row for row in pool
+        if any(price_check(_to_decimal(row.get("master_ex_showroom")), p) == "MATCH" for p in prices)
+    }
+    if len(at_price) != 1:
+        return False
+    row = next(iter(at_price.values()))
+    result.detail["pricePicked"] = {"from": result.status, "among": len({str(r["product_sku_id"]) for r in pool})}
+    result.status, result.row, result.candidates = "IDENTIFIED", row, [row]
+    return True
 
 
 def _suggest_nearest_model_by_price(result: WordResult, reading: dict[str, Any]) -> None:
@@ -1012,6 +1059,7 @@ def _evidence(
         "documentExShowroom": str(offered) if offered is not None else None,
         "difference": str(offered - master) if offered is not None and master is not None else None,
         "priceCheck": check,
+        "pricePicked": result.detail.get("pricePicked"),
         "exShowroomBasis": {k: str(v) for k, v in (reading.get("exShowroomBasis") or {}).items()},
         "priceListVersionId": str(plan.get("price_list_version_id")) if plan.get("price_list_version_id") else None,
         "priceList": _plan_label(plan),
@@ -1967,7 +2015,7 @@ def _invoice_analysis(ev: dict[str, Any], state: dict[str, Any]) -> dict[str, An
     * ``review`` -- with a PC / TL SKU on the Journey: invoices naming a
       different SKU at its master price (a Team Lead task). A human decision
       raises no price or disagreement task for itself (review 471 B4)."""
-    named = [(inv, res) for inv, res in ev["invoices"] if res.identified]
+    named = [(inv, res) for inv, res in ev["invoices"] if res.identified and not _pick_against_settled(state, res)]
     by_sku: dict[str, list[tuple[dict[str, Any], WordResult]]] = {}
     for inv, res in named:
         by_sku.setdefault(str(res.row["product_sku_id"]), []).append((inv, res))
@@ -2000,6 +2048,23 @@ def _invoice_analysis(ev: dict[str, Any], state: dict[str, Any]) -> dict[str, An
     inv, res, check = checked[0]  # the newest invoice naming the SKU
     out["fallback"] = {"reading": inv, "result": res, "check": check}
     return out
+
+
+_SETTLED_BY_WORDS = frozenset({BASIS_AUTO_MATCHED, BASIS_AUTO_INVOICE})
+
+
+def _pick_against_settled(state: dict[str, Any], res: WordResult) -> bool:
+    """A SKU picked by price (``_pick_by_price``) never replaces one a document's
+    own words settled at its own price (product owner 2026-11-29: "no way running
+    right things should get impacted"). The price pick fills in where the words
+    stop short; against a SKU the booking form or the vehicle invoice names
+    outright at the master price, the document that only narrows is read as it
+    was before the pick: naming no one SKU. Live dry run 2026-11-29, 1 of 2837:
+    ADI-BM-261126-030, the booking form's "Z4 G MT" at its price against an
+    invoice reading only "SCORPIO-N" at another SKU's price."""
+    return (state.get("product_sku_id") is not None and state.get("match_basis") in _SETTLED_BY_WORDS
+            and bool(res.detail.get("pricePicked"))
+            and str(res.row["product_sku_id"]) != str(state["product_sku_id"]))
 
 
 def _legacy(state: dict[str, Any]) -> bool:
@@ -2129,7 +2194,8 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
     if inv["target"] is not None:
         return {**plan, "action": "INVOICE_SET", "target": inv["target"]}
     res = ev["bookingResult"]
-    if res is not None and res.identified and not ev.get("bookingDisagree"):
+    if (res is not None and res.identified and not ev.get("bookingDisagree")
+            and not _pick_against_settled(state, res)):
         master = _to_decimal(res.row.get("master_ex_showroom"))
         check = price_check(master, ev["booking"].get("exShowroom"))
         dms_target = ev.get("dmsTarget")
