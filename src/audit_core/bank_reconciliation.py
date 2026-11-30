@@ -97,6 +97,7 @@ class Receipt:
     is_loan: bool = False
     source: str = "RECEIPT"
     number: str | None = None
+    method: str | None = None  # the payment method as printed (PHONE PAY, ICICI BANK POS MACHINE RECEIPTS)
 
 
 @dataclass
@@ -222,6 +223,16 @@ def classify_credit(narration: str, holder: str | None) -> str:
     return K_CUSTOMER
 
 
+# Collected through a payment gateway, a QR or a POS machine: the money comes in the gateway's
+# daily settlement (PhonePe, Paytm, Razorpay, the bank's POS), not as a credit of its own.
+_BATCH_METHOD = re.compile(r"PHON\w*\s*\W?\s*O?P\W?A?Y|PHONEPE|\bP+\s*PAY|PAYTM|\bQR\b|RAZOR\s*PAY|\bP\.?O\.?S\b|"
+                           r"SWIPE|SWAP|\bEDC\b|\bD?CARD\b|BHARAT\s*PE|PINE\s*LABS|GPAY|GOOGLE\s*PAY", re.IGNORECASE)
+
+
+def settled_in_batches(*methods: Any) -> bool:
+    return any(_BATCH_METHOD.search(str(m or "")) for m in methods)
+
+
 def mode_class(mode: Any) -> str:
     """CASH / CARD / OTHER."""
     token = _alnum(mode)
@@ -253,12 +264,27 @@ def reference_tokens(reference: Any) -> list[str]:
             and not re.fullmatch(r"20\d{2}(0[1-9]|1[0-2])\d{0,2}", t)]
 
 
+def _segments(*values: Any) -> set[str]:
+    return {p for v in values for p in re.split(r"[^A-Z0-9]+", str(v or "").upper()) if p}
+
+
 def reference_hit(receipt: Receipt, credit: Credit) -> bool:
     haystack = _alnum(f"{credit.narration} {credit.reference or ''} {credit.cheque_number or ''}")
+    segments = _segments(credit.narration, credit.reference, credit.cheque_number)
     for token in reference_tokens(receipt.reference):
         stripped = token.lstrip("0")
         if len(stripped) >= 6 and stripped in haystack:
             return True
+        # A six-digit cheque number with its leading zero ("CLG/043127/221026/...", cheque
+        # 043127; 2026-11-30): the same identifier as a whole part of the narration.
+        if token in segments:
+            return True
+    # The cheque number the statement prints in its own column, with or without the zeros
+    # the receipt left off.
+    receipt_digits = _alnum(receipt.reference)
+    if credit.cheque_number and receipt_digits.isdigit() and receipt_digits.lstrip("0") \
+            and receipt_digits.lstrip("0") == _alnum(credit.cheque_number).lstrip("0"):
+        return True
     # the statement's own reference inside the receipt's ("HDFCH01364 633517/LULU BULU ...")
     receipt_ref = _alnum(receipt.reference)
     for value in (credit.reference, credit.cheque_number):
@@ -296,6 +322,28 @@ def name_hit(names: list[str], narration: str) -> str | None:
             i = compact.find(v, i + 1)
         return False
 
+    def aligned_end(v: str) -> bool:
+        # cut short: the name runs to the end of the narration's field -- the last word of
+        # the narration, or a word followed by a field break
+        i = compact.find(v)
+        while i >= 0:
+            if i in starts and i + len(v) in ends and (i + len(v) == len(compact) or cut_at(i + len(v))):
+                return True
+            i = compact.find(v, i + 1)
+        return False
+
+    raw = str(narration or "").upper()
+    field_ends: set[int] = set()
+    at = 0
+    for piece in re.split(r"([/\-|:])", raw):
+        if piece in ("/", "-", "|", ":"):
+            field_ends.add(at)
+            continue
+        at += len(re.sub(r"[^A-Z]", "", piece))
+
+    def cut_at(position: int) -> bool:
+        return position in field_ends
+
     best = None
     for name in names:
         words = _name_words(name)
@@ -310,6 +358,14 @@ def name_hit(names: list[str], narration: str) -> str | None:
             variants.add(words[-1] + words[0])
         if any(len(v) >= 6 and aligned(v) for v in variants):
             return NAME
+        # The bank's name field cut short in the last word ("RAMESH KUMAR SAHU" printed
+        # "RAMESH KUMAR SA" or "RAM ESH KUMAR SAH"; 2026-11-30): every word but the last whole,
+        # three letters or more of the last, ending where the narration's field ends.
+        if len(words) >= 2 and len(words[-1]) > 3:
+            head = "".join(words[:-1])
+            for cut in range(len(words[-1]) - 1, 2, -1):
+                if len(head) + cut >= 10 and aligned_end(head + words[-1][:cut]):
+                    return NAME
         # an IMPS / UPI payee field cut to 7-10 letters: LAXMINAR, SUSILKUM, CHINUTRA
         if any(7 <= len(t) <= 12 and joined.startswith(t) for t in tokens):
             best = NAME_PREFIX
@@ -357,7 +413,11 @@ def reconcile(receipts: list[Receipt], credits: list[Credit], windows: list[Wind
     results = {r.key: ReceiptResult(receipt=r, outcome=NOT_FOUND) for r in scoped}
     credit_results = {c.key: CreditResult(credit=c) for c in credits}
     free_receipts = {r.key for r in scoped}
-    free_credits = {c.key for c in credits if c.kind != K_INTERNAL}
+    # A credit read as the dealership's own money stays open to the receipt whose reference it
+    # carries: "IMPS/P2A/<IMPS no.>/<payer>/<bank>/Self/..." is a customer's payment, the word
+    # Self the payer's own remark (2026-11-30). Nothing weaker than the reference ties one.
+    free_credits = {c.key for c in credits}
+    internal = {c.key for c in credits if c.kind == K_INTERNAL}
     by_key_r = {r.key: r for r in scoped}
     by_key_c = {c.key: c for c in credits}
 
@@ -394,7 +454,7 @@ def reconcile(receipts: list[Receipt], credits: list[Credit], windows: list[Wind
         for c in credits:
             if c.key in free_credits and eligible(r, c):
                 tier = tier_of(r, c)
-                if tier is not None:
+                if tier is not None and (c.key not in internal or tier == REFERENCE):
                     pairs[r.key][c.key] = tier
 
     def assign(rk: str, cks: list[str], basis: str) -> None:
@@ -460,13 +520,13 @@ def reconcile(receipts: list[Receipt], credits: list[Credit], windows: list[Wind
         r = by_key_r[rk]
         if mode_class(r.mode) == "CASH":
             continue
-        linked = [c for c in credits if c.key in free_credits and _within(r, c)
+        linked = [c for c in credits if c.key in free_credits and c.key not in internal and _within(r, c)
                   and statements_of.get(c.statement_id) and statements_of[c.statement_id].covers(r.receipt_date, r.outlet_id)
                   and c.amount < r.amount and (reference_hit(r, c) or name_hit(r.customer_names, c.narration))]
         found = _subset(linked, r.amount, sizes=(2, 3), amount_of=lambda c: c.amount)
         if found:
             assign(rk, [c.key for c in found], NAME_SPLIT)
-    for ck in sorted(free_credits, key=lambda k: -by_key_c[k].amount):
+    for ck in sorted(free_credits - internal, key=lambda k: -by_key_c[k].amount):
         c = by_key_c[ck]
         linked = [r for r in scoped if r.key in free_receipts and r.key not in ambiguous and _within(r, c)
                   and statements_of.get(c.statement_id) and statements_of[c.statement_id].covers(r.receipt_date, r.outlet_id)
@@ -501,11 +561,19 @@ def reconcile(receipts: list[Receipt], credits: list[Credit], windows: list[Wind
         elif rc == "CARD":
             result.outcome = CARD
             result.note = "Card: settled by the card company in daily batches, net of charges."
+        elif settled_in_batches(result.receipt.mode, result.receipt.method):
+            # PhonePe / Paytm / QR / POS machine (2026-11-30: 1,400+ such receipts were "not
+            # found"): paid in with the gateway's daily settlement, which carries the day's other
+            # collections too, so not one credit per receipt.
+            result.outcome = CARD
+            result.note = (f"Paid by {str(result.receipt.method or result.receipt.mode).strip()[:40]}: comes into the "
+                           "account in the gateway's daily settlement with other collections, not as a credit of "
+                           "its own; no credit names this customer.")
         elif not any(w.within_period(result.receipt.receipt_date) for w in in_scope(result.receipt, windows)):
             result.outcome = OUTSIDE_DATES
             result.note = "Dated outside the statement's transaction dates."
         else:
-            same = [c for c in credits if c.key in free_credits and _within(result.receipt, c)
+            same = [c for c in credits if c.key in free_credits and c.key not in internal and _within(result.receipt, c)
                     and _same_amount(c.amount, result.receipt.amount)]
             result.note = (f"{len(same)} credit(s) of this amount within 5 days, none tied by reference or name."
                            if same else "No credit of this amount within 5 days on the statements on file.")

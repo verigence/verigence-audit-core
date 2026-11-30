@@ -50,6 +50,7 @@ from audit_core.bank_statement_parsers import (
     ScannedPdf,
     StatementUnreadable,
     read_statement,
+    without_page_footer,
 )
 from audit_core.dependencies import get_connection, get_human_principal
 from audit_core.security import HumanPrincipal
@@ -79,7 +80,7 @@ JOURNEY_VERIFIED, JOURNEY_PARTIAL, JOURNEY_NOT_VERIFIED, JOURNEY_CASH_ONLY = (
 OUTCOME_LABELS = {
     br.MATCHED: "Found in bank", br.AMBIGUOUS: "Several possible credits", br.NOT_FOUND: "Not found in bank",
     br.OUTSIDE_DATES: "Outside statement dates",
-    br.CASH: "Cash (not traceable one by one)", br.CARD: "Card (settled in batches)",
+    br.CASH: "Cash (not traceable one by one)", br.CARD: "Card / UPI gateway / POS (settled in batches)",
 }
 BASIS_LABELS = {
     br.REFERENCE: "UTR / reference", br.NAME: "Customer name", br.NAME_PREFIX: "Customer name (shortened)",
@@ -168,12 +169,15 @@ def _credits(connection: Connection, tenant_id: str, statements: list[dict[str, 
             duplicates[key] = seen[identity]
             continue
         seen[identity] = key
+        # Rows read before the page-footer fix carry HDFC's footer text (2026-11-30): left out here.
+        narration = without_page_footer(r["narration"] or "")
         out.append(br.Credit(
             key=key, statement_id=str(r["statement_id"]),
             outlet_id=str(statement["outlet_id"]) if statement["outlet_id"] else None,
             bank=statement["bank_name"], txn_date=r["txn_date"] or r["value_date"], amount=_dec(r["amount"]),
-            narration=r["narration"] or "", reference=r["reference"], cheque_number=r["cheque_number"],
-            kind=br.classify_credit(r["narration"] or "", statement["account_holder"]),
+            narration=narration, reference=without_page_footer(r["reference"]) or None,
+            cheque_number=r["cheque_number"],
+            kind=br.classify_credit(narration, statement["account_holder"]),
         ))
     return out, duplicates
 
@@ -182,7 +186,8 @@ _RECEIPTS_SQL = """
     SELECT p.payment_id, p.journey_id, j.outlet_id, p.amount, p.receipt_number,
            COALESCE(p.receipt_date, p.payment_reference_date, (p.payment_at_utc AT TIME ZONE 'Asia/Kolkata')::date)
              AS receipt_date,
-           COALESCE(p.payment_mode_code, p.payment_method_code) AS mode, p.payment_reference,
+           COALESCE(p.payment_mode_code, p.payment_method_code) AS mode, p.payment_method_code AS method,
+           p.payment_reference,
            p.receipt_bank_name, p.receipt_customer_name, c.legal_name, c.display_name,
            EXISTS (SELECT 1 FROM auditcore.finance_records f
                    WHERE f.tenant_id = p.tenant_id AND f.journey_id = p.journey_id
@@ -231,7 +236,7 @@ def _receipts(connection: Connection, tenant_id: str, dealer_id: str, first: dat
                 receipt_date=r["receipt_date"], mode=r["mode"], reference=r["payment_reference"],
                 bank=r["receipt_bank_name"],
                 customer_names=_names(r["receipt_customer_name"], r["legal_name"], r["display_name"]),
-                is_loan=bool(r["is_loan"]), source="RECEIPT", number=r["receipt_number"],
+                is_loan=bool(r["is_loan"]), source="RECEIPT", number=r["receipt_number"], method=r["method"],
             ))
     return out
 
