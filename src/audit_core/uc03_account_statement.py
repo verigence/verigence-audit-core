@@ -50,6 +50,7 @@ import ast
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID
@@ -1528,6 +1529,10 @@ class Copy:
     # the dealer's DMS printout of the deal: its ex-showroom in paise and its
     # "Scheme Discount" / "Corporate" before GST (see _pre_gst)
     pre_gst: bool = False
+    # the lines of the Deal this page states (lines_stated), and whether its rows give its
+    # own printed totals: read only for a booking whose page stands by its lines
+    stated: frozenset[str] = frozenset()
+    adds_up: bool = False
 
 
 @dataclass
@@ -1539,6 +1544,101 @@ class Combined:
     primary: dict[str, Any] | None = None
     used: list[dict[str, Any]] = field(default_factory=list)
     differences: list[dict[str, Any]] = field(default_factory=list)
+    # For a booking whose page stands by its lines: the lines the standing page does not
+    # state (in STATED_LINES order), and whether its rows give its printed totals. None for
+    # every other booking.
+    not_stated: tuple[str, ...] | None = None
+    adds_up: bool | None = None
+
+
+# ── the page that stands is the one that states every line (product owner 2026-12-01) ──
+# "cant you identify which pages for each dealership give you maximum information and use that
+# only, instead of doing first cum first serve"; "one rule should be that it should have all
+# line items clearly mentioned.. ex showroom, TCS, insurance (self or dealer), accessories,
+# discounts of different types"; "go a make this rule for the new journeys".
+#
+# Until then the newest full copy stood (2026-11-02), whatever it stated: UTK-RM-261030-007's
+# cost-sheet page, uploaded after its Account Statement, took over with a discount box the
+# reader could not name. Live on 1 Dec 2026, 1,491 bookings with an NDC form: the standing page
+# gave its own printed totals on 59%; the page that does, where one is on file, on 66%.
+#
+# For a booking created from STANDS_BY_LINES_FROM (India time), among the NDC forms on file:
+#   1. a page that states all five lines stands before one that does not;
+#   2. then a page whose rows give its own printed totals (uc03_statement_totals);
+#   3. then the page stating more of the lines;
+#   4. then the order as before (the newest).
+# The dealer's DMS printout still never stands while an NDC form is on file (2026-11-22), and
+# nothing else changes: the other copies are compared with the standing one as before.
+# A line is stated when the page gives its amount, or prints its row with no amount -- a blank
+# insurance row is the customer's own insurance, said by the page. A page read before Document
+# Intelligence kept the rows without an amount (customer_ledger schema 1.2,
+# ``rows_without_amount``) states only what it gives an amount for.
+STANDS_BY_LINES_FROM = date(2026, 12, 2)
+STATED_LINES = ("ex_showroom", "tcs", "insurance", "accessories", "discounts")
+STATED_LINE_LABELS = {"ex_showroom": "ex-showroom price", "tcs": "TCS", "insurance": "insurance",
+                      "accessories": "accessories", "discounts": "discounts by type"}
+# No TCS on a car of Rs 9,99,999 or less (product owner 2026-11-04): such a page need not print it.
+_TCS_FREE_UP_TO = Decimal(999999)
+_ACCESSORY_LINES = frozenset({"accessories_cost", THIRD_PARTY_ACCESSORIES_KEY, "essential_kit_amount",
+                              "genuine_accessories_amount"})
+_INSURANCE_ROW = re.compile(r"INSURANCE\b.*")
+# The discounts whose type the page does not say.
+_UNTYPED_DISCOUNTS = frozenset({"OTHER_SCHEME"})
+
+
+def rows_without_amount(fields: dict[str, Any]) -> list[dict[str, Any]]:
+    """The rows a page prints with no amount (blank, nil, a dash, 0): Document Intelligence's
+    ``rows_without_amount`` ({"label", "section"}), and any line item read with a label and
+    no amount. Each as {"label", "boxed"} (``boxed``: a row of the discount box)."""
+    out: list[dict[str, Any]] = []
+    raw = fields.get("rows_without_amount")
+    for row in (line_rows(raw) if raw not in (None, "", "null") else []):
+        label = _label(row.get("label") or row.get("name") or row.get("particulars_raw"))
+        if label:
+            out.append({"label": label, "boxed": "DISCOUNT" in str(row.get("section") or "").upper()})
+    for row in line_rows(fields.get("line_items")):
+        label = _label(row.get("particulars_raw"))
+        if label and _side_amount(row) is None:
+            out.append({"label": label, "boxed": bool(row.get("discount_detail"))})
+    return out
+
+
+def lines_stated(fields: dict[str, Any], read: StatementRead) -> frozenset[str]:
+    """Which of STATED_LINES one NDC page states: with an amount as the reader took it, or
+    as a row printed with no amount."""
+    nil = rows_without_amount(fields)
+    nil_charges = {key for row in nil if not row["boxed"]
+                   for key, pattern in _CHARGES if pattern.fullmatch(row["label"])}
+    nil_discount = any(discount_named(row["label"], boxed=row["boxed"]) is not None for row in nil)
+    stated: set[str] = set()
+    price = read.components.get("ex_showroom_price")
+    if price:
+        stated.add("ex_showroom")
+    if "tcs_amount" in read.components or "tcs_amount" in nil_charges or (price and price <= _TCS_FREE_UP_TO):
+        stated.add("tcs")
+    labels = [_label(row.get("particulars_raw")) for row in line_rows(fields.get("line_items"))]
+    if "insurance_amount" in read.components or "insurance_amount" in nil_charges \
+            or any(_INSURANCE_ROW.fullmatch(label) for label in labels):
+        stated.add("insurance")
+    if _ACCESSORY_LINES & (set(read.components) | nil_charges):
+        stated.add("accessories")
+    if (read.discounts or nil_discount) and not (_UNTYPED_DISCOUNTS & set(read.discounts)):
+        stated.add("discounts")
+    return frozenset(stated)
+
+
+def _rows_give_printed_totals(fields: dict[str, Any]) -> bool:
+    from audit_core.uc03_statement_totals import ADDS_UP_TOLERANCE, reading_error
+
+    error = reading_error(fields)
+    return error is not None and error <= ADDS_UP_TOLERANCE
+
+
+def _by_lines_first(copies: list[Copy]) -> list[Copy]:
+    """``copies`` (newest first) with the pages that state every line first, then those whose
+    rows give their printed totals, then those stating more lines; ties keep their order."""
+    return sorted(copies, key=lambda c: (len(c.stated) == len(STATED_LINES), c.adds_up, len(c.stated)),
+                  reverse=True)
 
 
 def _copy_day(fields: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -1576,12 +1676,15 @@ def _another_vehicle(copy: Copy, primary: Copy) -> bool:
     return max(mine, theirs) / min(mine, theirs) >= _ANOTHER_VEHICLE_RATIO
 
 
-def combine_copies(copies: list[Copy]) -> Combined:
-    """Each figure from the copy that gives it (see the section comment)."""
+def combine_copies(copies: list[Copy], *, by_lines: bool = False) -> Combined:
+    """Each figure from the copy that gives it (see the section comment). ``by_lines``: the
+    page that states every line stands (STANDS_BY_LINES_FROM), not the newest."""
     out = Combined()
     if not copies:
         return out
     ordered = _newest_first(copies)
+    if by_lines:
+        ordered = _by_lines_first(ordered)
     full = [c for c in ordered if c.full]
     # The NDC stands whenever one is on file: a full NDC, else an NDC page,
     # never the DMS printout while there is one (2026-11-22: the printout,
@@ -1589,6 +1692,9 @@ def combine_copies(copies: list[Copy]) -> Combined:
     primary = next((c for c in full if not c.pre_gst),
                    next((c for c in ordered if not c.pre_gst), full[0] if full else ordered[0]))
     out.primary = primary.document
+    if by_lines:
+        out.not_stated = tuple(line for line in STATED_LINES if line not in primary.stated)
+        out.adds_up = primary.adds_up
     # A copy pricing another vehicle (a customer ledger of two vehicles,
     # ADI-RD-261113-019: Rs 19,39,939 against the deal's 9,62,500) is no copy
     # of this deal: none of its figures is taken or compared.
@@ -1688,14 +1794,19 @@ def combine_statements(
     """The statement the Deal reads, from every statement form on file. With
     one copy this is exactly read_statement of it."""
     reads = {id(document): read_statement(rows) for document, rows in forms}
+    # The booking's page stands by its lines when its documents say so (load_ledger_documents).
+    by_lines = any(document.get("standsByLines") for document, _ in forms)
     copies = [
         Copy(document=document, day=_copy_day(document["fields"], _STATEMENT_DATE_FIELDS),
              figures=_statement_figures(reads[id(document)]),
              full="ex_showroom_price" in reads[id(document)].components,
-             pre_gst=_pre_gst(rows, reads[id(document)]))
+             pre_gst=_pre_gst(rows, reads[id(document)]),
+             stated=lines_stated({**document["fields"], "line_items": rows}, reads[id(document)])
+             if by_lines else frozenset(),
+             adds_up=by_lines and _rows_give_printed_totals({**document["fields"], "line_items": rows}))
         for document, rows in forms
     ]
-    combined = combine_copies(copies)
+    combined = combine_copies(copies, by_lines=by_lines)
     if combined.primary is None:
         return None, combined
     out = StatementRead(kind=KIND_FORM)
@@ -2024,6 +2135,21 @@ def standing_figures(connection: Connection, *, tenant_id: str, journey_id: UUID
 
 
 # ── the journey ──────────────────────────────────────────────────────────────
+def stands_by_lines(connection: Connection, *, tenant_id: str, journey_id: UUID) -> bool:
+    """Whether this booking's standing NDC page is the one that states every line: a booking
+    created from STANDS_BY_LINES_FROM, India time (product owner 2026-12-01: "make this rule
+    for the new journeys")."""
+    rows = job_reads.rows(
+        connection,
+        """
+            SELECT (created_at_utc AT TIME ZONE 'Asia/Kolkata')::date >= :since AS by_lines
+            FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j
+            """,
+        {"t": tenant_id, "j": journey_id, "since": STANDS_BY_LINES_FROM},
+    )
+    return bool(rows and rows[0]["by_lines"])
+
+
 def load_ledger_documents(
     connection: Connection, *, tenant_id: str, journey_id: UUID, document_type: str = ACCOUNT_STATEMENT_TYPE,
 ) -> list[dict[str, Any]]:
@@ -2051,7 +2177,10 @@ def load_ledger_documents(
         })
         if row["effective_value"] not in (None, "", "null"):
             doc["fields"][str(row["field_key"])] = row["effective_value"]
+    by_lines = bool(documents) and document_type == ACCOUNT_STATEMENT_TYPE and stands_by_lines(
+        connection, tenant_id=tenant_id, journey_id=journey_id)
     for doc in documents.values():
+        doc["standsByLines"] = by_lines
         details = _discount_detail_rows(doc["fields"])
         if details:
             doc["fields"]["line_items"] = [*line_rows(doc["fields"].get("line_items")), *details]
@@ -2111,7 +2240,10 @@ def _discount_detail_rows(fields: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     existing = line_rows(fields.get("line_items"))
 
-    taken = {(discount_named(_label(r.get("particulars_raw"))) or _label(r.get("particulars_raw")),
+    # A row already merged from the box (load_ledger_documents) is named as a box row, so
+    # merging the same fields a second time adds nothing.
+    taken = {(discount_named(_label(r.get("particulars_raw")), boxed=bool(r.get("discount_detail")))
+              or _label(r.get("particulars_raw")),
               _amount(r.get("credit_amount")) or _amount(r.get("debit_amount"))) for r in existing}
     out = []
     for detail in details:
@@ -2717,6 +2849,22 @@ def ndc_charges(connection: Connection, *, tenant_id: str, journey_id: UUID
         return dict(read_erp_settlement(settlements[0]).components), postings
     sheet, _copies = journey_cost_sheet(connection, tenant_id=tenant_id, journey_id=journey_id)
     return (dict(sheet.components) if sheet is not None else None), postings
+
+
+def ndc_lines_not_stated(connection: Connection, *, tenant_id: str, journey_id: UUID
+                         ) -> tuple[str, ...] | None:
+    """For a booking whose NDC page stands by its lines (STANDS_BY_LINES_FROM): the lines the
+    standing page does not state, as words for a person, empty when it states them all. None
+    for any other booking, and with no NDC form read."""
+    documents = load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id)
+    forms = [(d, rows) for d in documents
+             if (rows := line_rows((d.get("fields") or {}).get("line_items"))) and statement_kind(rows) == KIND_FORM]
+    if not forms:
+        return None
+    _statement, copies = combine_statements(forms)
+    if copies.not_stated is None:
+        return None
+    return tuple(STATED_LINE_LABELS[line] for line in copies.not_stated)
 
 
 _FREE_LINE_LABELS = {
