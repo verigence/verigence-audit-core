@@ -1,0 +1,106 @@
+name: One-shot worker job for the NDC discount box change (DEV, writes on -commit)
+
+# Worker jobs for PR #997 (a row of the NDC's discount box is a discount, named by one word):
+# PAGE_IMAGES to look at the pages named (read only; the picture stays on the job row and is
+# never printed here), then BOOKING_REBUILD on the bookings whose NDC reads differently and
+# DISCOUNT_VARIANCE_RECOMPUTE. A dry run with a label without "-commit". Prints the job's status
+# and counts only -- never an amount, a name or a picture.
+# Run again by changing KIND / LABEL / REPORTS below.
+on:
+  push:
+    branches: [claude/ndc-discount-box-job]
+    paths:
+      - '.github/workflows/one-shot-ndc-discount-box-job.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-ndc-discount-box-job
+  cancel-in-progress: false
+
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
+      KIND: PAGE_IMAGES
+      LABEL: ndc-box-pages-2026-12-01a
+      REPORTS: 'UTK-RM-261030-009:4,UTK-RM-261030-007:2,UTK-RM-261030-007:1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install 'psycopg[binary]>=3.2,<4'
+          npm install --global @railway/cli@5.70.0
+      - name: Reach the live database
+        shell: bash
+        run: |
+          set -euo pipefail
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          url="$(python - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  print(value)
+                  break
+          PY
+          )"
+          rm -f /tmp/vars.json
+          test -n "$url"
+          echo "::add-mask::$url"
+          echo "DB=$url" >> "$GITHUB_ENV"
+      - name: Enqueue the job and wait for it
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, time, psycopg
+          tenant, kind = os.environ["TENANT"], os.environ["KIND"]
+          tag = f"{tenant}:{os.environ['LABEL']}"
+          reports = [r.strip() for r in os.environ.get("REPORTS", "").split(",") if r.strip()]
+          with psycopg.connect(os.environ["DB"], autocommit=True) as c:
+              done = c.execute("SELECT job_id, status FROM auditcore.p2_worker_jobs WHERE job_kind=%s AND tag=%s", (kind, tag)).fetchone()
+              if done:
+                  job_id = done[0]
+                  print("ALREADY", done[1])
+              else:
+                  job_id = c.execute("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+                                     "VALUES (%s, %s, %s, 'claude-github-actions') RETURNING job_id", (kind, tag, reports)).fetchone()[0]
+                  print("ENQUEUED", kind, len(reports), "reports")
+              for _ in range(840):
+                  status, detail = c.execute("SELECT status, detail FROM auditcore.p2_worker_jobs WHERE job_id=%s", (job_id,)).fetchone()
+                  if status in ("DONE", "FAILED"):
+                      break
+                  time.sleep(10)
+              print("STATUS", status)
+              print("TIMES", c.execute("SELECT requested_at_utc, started_at_utc, finished_at_utc, now() "
+                                       "FROM auditcore.p2_worker_jobs WHERE job_id=%s", (job_id,)).fetchone())
+              if kind == "PAGE_IMAGES":
+                  print("DETAIL_CHARS", len(detail or ""))  # the pictures are never printed
+                  raise SystemExit(0)
+              try:
+                  result = json.loads(detail or "{}")
+              except ValueError:
+                  print("DETAIL", (detail or "")[:1500])
+                  raise SystemExit(0)
+
+              def counts(value):
+                  if isinstance(value, dict):
+                      return {k: counts(v) for k, v in value.items()}
+                  if isinstance(value, list):
+                      return f"{len(value)} items"
+                  return value if isinstance(value, (int, float, bool)) or value is None else str(value)[:60]
+
+              print("RESULT", json.dumps(counts(result))[:6000])
+          PY
