@@ -1,19 +1,24 @@
-"""One-shot, READ ONLY (30 Nov 2026): for the named bookings, each discount line's verdict as
-the code gives it today (given, entitled, variance, reason) and the rows stored for the Excess
-discount list. Booking references and amounts only; no names."""
+"""One-shot, READ ONLY (1 Dec 2026): the NDC copies whose rows do not meet a total they print,
+by booking prefix -- which total fails, by how much, and whether the gap equals one row of the
+form (a row the total leaves out or counts twice). Counts and form row labels only; no names."""
 from __future__ import annotations
 
 import os
+from collections import Counter, defaultdict
+from decimal import Decimal
 
 from sqlalchemy import create_engine, text
 
 from audit_core.db import set_tenant_context
-from audit_core.uc03_discount_variance import discount_variance_rows
-from audit_core.uc03_p2_journey360 import deal
-from audit_core.uc03_statement_totals import charges_in_doubt
+from audit_core.uc03_account_statement import (
+    _discount_detail_rows,
+    _label,
+    _side_amount,
+    line_rows,
+)
+from audit_core.uc03_statement_totals import statement_differences
 
 T = os.environ["TENANT_ID"]
-REFS = [r.strip() for r in os.environ["REFS"].split(",") if r.strip()]
 
 
 def main() -> None:
@@ -21,34 +26,68 @@ def main() -> None:
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
         set_tenant_context(c, T)
-        for ref in REFS:
-            row = c.execute(text("""
-                SELECT j.journey_id, r.discount_variance FROM auditcore.journeys j
-                LEFT JOIN auditcore.p2_journey_runtime r ON r.tenant_id=j.tenant_id AND r.journey_id=j.journey_id
-                WHERE j.tenant_id=:t AND j.journey_reference=:r"""), {"t": T, "r": ref}).first()
-            if row is None:
-                print("==", ref, "NOT FOUND")
-                continue
-            view = deal(c, tenant_id=T, journey_id=row[0])
-            stored = sorted((str(x.get("key")), str(x.get("status")), str(x.get("variance")))
-                            for x in (row[1] or []) if isinstance(x, dict) and x.get("status") not in (None, "WITHIN", "NOT_GIVEN"))
-            computed = sorted((str(x.get("key")), str(x.get("status")), str(x.get("variance")))
-                              for x in discount_variance_rows(view, charges_in_doubt(c, tenant_id=T, journey_id=row[0]))
-                              if x.get("status") not in (None, "WITHIN", "NOT_GIVEN"))
-            print("==", ref, "| STORED == COMPUTED" if stored == computed else "| STORED DIFFERS")
-            print("   stored  ", stored)
-            print("   computed", computed)
-            for d in view.get("discounts") or []:
-                v = d.get("verdict") or {}
-                if v.get("status") in (None, "NOT_GIVEN"):
-                    continue
-                print("   LINE", d.get("key"), "| current", d.get("current"), "|", v.get("status"), "| given", v.get("given"),
-                      "| entitled", v.get("entitled"), "| variance", v.get("variance"), "|", v.get("reason"))
-                print("        sources", [(s.get("documentType"), s.get("amount")) for s in d.get("sources") or []])
-            for g in view.get("categories") or []:
-                for r in g.get("components") or []:
-                    if r.get("key") in ("accessories_cost", "additional_warranty_amount", "extended_warranty_amount"):
-                        print("   CHARGE", r.get("key"), "| current", r.get("current"), "| standard", r.get("standard"))
+        rows = c.execute(text("""
+            SELECT j.journey_reference, f.di_document_id, f.field_key, f.effective_value,
+                   (f.is_modified OR f.modified_value IS NOT NULL) AS changed
+            FROM auditcore.journey_document_extracted_fields f
+            JOIN auditcore.journeys j ON j.tenant_id=f.tenant_id AND j.journey_id=f.journey_id
+            WHERE f.tenant_id=:t AND f.source_document_type_key='customer_ledger'
+              AND EXISTS (SELECT 1 FROM auditcore.evidence e WHERE e.tenant_id=f.tenant_id AND e.journey_id=f.journey_id
+                          AND e.di_document_id=f.di_document_id AND e.association_status='ACTIVE')
+            ORDER BY f.updated_at_utc"""), {"t": T}).mappings().all()
+    docs: dict[str, dict] = defaultdict(lambda: {"ref": None, "fields": {}, "changed": False})
+    for r in rows:
+        d = docs[str(r["di_document_id"])]
+        d["ref"] = r["journey_reference"]
+        d["fields"][r["field_key"]] = r["effective_value"]
+        d["changed"] = d["changed"] or bool(r["changed"])
+    stats: dict[str, Counter] = defaultdict(Counter)
+    which: dict[str, Counter] = defaultdict(Counter)
+    equals: dict[str, Counter] = defaultdict(Counter)
+    sizes: dict[str, list] = defaultdict(list)
+    for d in docs.values():
+        prefix = str(d["ref"])[:6]
+        fields = {k: v for k, v in d["fields"].items() if v not in (None, "", "null")}
+        lines = [*line_rows(fields.get("line_items")), *_discount_detail_rows(fields)]
+        fields["line_items"] = lines
+        try:
+            differences = statement_differences(fields)
+        except Exception:  # noqa: BLE001
+            stats[prefix]["error"] += 1
+            continue
+        if differences is None:
+            stats[prefix]["not_judged"] += 1
+            continue
+        if not differences:
+            stats[prefix]["adds_up"] += 1
+            continue
+        stats[prefix]["short"] += 1
+        if d["changed"]:
+            stats[prefix]["short_and_corrected_by_a_person"] += 1
+        which[prefix][" + ".join(sorted(str(x["total"]) for x in differences))] += 1
+        gap = max((abs(Decimal(str(x["difference"]))) for x in differences), default=Decimal(0))
+        sizes[prefix].append(gap)
+        amounts = defaultdict(list)
+        for row in lines:
+            side = _side_amount(row)
+            if side and side[1]:
+                amounts[_label(row.get("particulars_raw"))].append(abs(Decimal(str(side[1]))))
+        hit = [label for label, values in amounts.items() for x in differences
+               if any(abs(v - abs(Decimal(str(x["difference"])))) <= 1 for v in values)]
+        equals[prefix]["gap equals one row: " + (sorted(set(hit))[0][:40] if hit else "no single row")] += 1
+    for prefix in sorted(stats, key=lambda p: -stats[p]["short"]):
+        s = stats[prefix]
+        if s["short"] < 5:
+            continue
+        gaps = sorted(sizes[prefix])
+        print("==", prefix, dict(s), "| median gap", gaps[len(gaps) // 2], "| <=1000:", sum(1 for g in gaps if g <= 1000),
+              "| 1k-10k:", sum(1 for g in gaps if 1000 < g <= 10000), "| >10k:", sum(1 for g in gaps if g > 10000))
+        print("   totals not met:", which[prefix].most_common(5))
+        print("   ", [(k, v) for k, v in equals[prefix].most_common(8) if v >= 2])
+    total = Counter()
+    for s in stats.values():
+        total.update(s)
+    print("ALL", dict(total))
 
 
 if __name__ == "__main__":
