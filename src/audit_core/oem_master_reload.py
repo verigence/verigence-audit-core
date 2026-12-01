@@ -1653,14 +1653,26 @@ def _offers_of(connection: Connection, tenant_id: str, on: date, categories: tup
     privilege category on the same variant: all are kept, in order."""
     rows = connection.execute(text(
         """
-        WITH started AS (
-            SELECT DISTINCT ON (v.discount_scheme_id) v.discount_scheme_id, v.discount_scheme_version_id, v.effective_to
+        WITH in_force AS (
+            SELECT v.discount_scheme_id, v.discount_scheme_version_id, v.version_no, v.effective_from,
+                   v.effective_to, v.created_at_utc, v.combinability_code, v.precedence_rank
             FROM auditcore.discount_scheme_versions v
             JOIN auditcore.discount_schemes ds
               ON ds.tenant_id = v.tenant_id AND ds.discount_scheme_id = v.discount_scheme_id
             WHERE v.tenant_id = :t AND v.lifecycle_status = 'PUBLISHED' AND v.effective_from <= :on
               AND ds.scheme_category = ANY(:cats)
-            ORDER BY v.discount_scheme_id, v.effective_from DESC, v.created_at_utc DESC
+        ), latest AS (
+            SELECT discount_scheme_id, max(effective_from) AS effective_from FROM in_force GROUP BY 1
+        ), batch AS (
+            SELECT f.discount_scheme_id, max(f.created_at_utc) AS created_at_utc FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            GROUP BY 1
+        ), started AS (
+            -- the deal check's own reading (uc03_deal_reconciliation._candidate_rows): the
+            -- newest date's versions one upload created together all stand
+            SELECT f.* FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            JOIN batch b ON b.discount_scheme_id = f.discount_scheme_id AND b.created_at_utc = f.created_at_utc
         )
         SELECT ds.scheme_code, pm.model_name, COALESCE(pv.variant_name, '(every variant)') AS variant_name,
                b.benefit_key, b.amount_value, CAST(e.criteria AS text) AS criteria
@@ -1743,7 +1755,11 @@ def _continue_standing_schemes(connection: Connection, *, tenant_id: str, catego
     """Every scheme of these categories standing on ``eve`` with an offer and
     ending before ``until``, published again from ``start`` to ``until`` with
     the same eligibility and benefit rows: the master continues as it stood,
-    nothing read again."""
+    nothing read again. Where one upload created several versions of a scheme
+    on its date (two bulletin rows collided into one scheme: October's
+    exchange "XUV 3XO" and "XUV300"), all are continued together, so the deal
+    check reads December exactly as it read 30 Nov (both, the lower amount,
+    flagged ambiguous)."""
     from audit_core.discount_schemes import (
         create_discount_scheme_version,
         publish_discount_scheme_version,
@@ -1751,14 +1767,26 @@ def _continue_standing_schemes(connection: Connection, *, tenant_id: str, catego
 
     standing = connection.execute(text(
         """
-        WITH started AS (
-            SELECT DISTINCT ON (v.discount_scheme_id) v.*
+        WITH in_force AS (
+            SELECT v.discount_scheme_id, v.discount_scheme_version_id, v.version_no, v.effective_from,
+                   v.effective_to, v.created_at_utc, v.combinability_code, v.precedence_rank
             FROM auditcore.discount_scheme_versions v
             JOIN auditcore.discount_schemes ds
               ON ds.tenant_id = v.tenant_id AND ds.discount_scheme_id = v.discount_scheme_id
             WHERE v.tenant_id = :t AND v.lifecycle_status = 'PUBLISHED' AND v.effective_from <= :eve
               AND ds.scheme_category = ANY(:cats)
-            ORDER BY v.discount_scheme_id, v.effective_from DESC, v.created_at_utc DESC
+        ), latest AS (
+            SELECT discount_scheme_id, max(effective_from) AS effective_from FROM in_force GROUP BY 1
+        ), batch AS (
+            SELECT f.discount_scheme_id, max(f.created_at_utc) AS created_at_utc FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            GROUP BY 1
+        ), started AS (
+            -- the deal check's own reading (uc03_deal_reconciliation._candidate_rows): the
+            -- newest date's versions one upload created together all stand
+            SELECT f.* FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            JOIN batch b ON b.discount_scheme_id = f.discount_scheme_id AND b.created_at_utc = f.created_at_utc
         )
         SELECT s.discount_scheme_id, s.discount_scheme_version_id, s.combinability_code, s.precedence_rank,
                s.effective_to
@@ -1766,7 +1794,7 @@ def _continue_standing_schemes(connection: Connection, *, tenant_id: str, catego
         WHERE (s.effective_to IS NULL OR s.effective_to >= :eve)
           AND EXISTS (SELECT 1 FROM auditcore.discount_scheme_benefits b
                       WHERE b.tenant_id = :t AND b.discount_scheme_version_id = s.discount_scheme_version_id)
-        ORDER BY s.discount_scheme_id
+        ORDER BY s.discount_scheme_id, s.version_no
         """
     ), {"t": tenant_id, "eve": eve, "cats": list(categories)}).mappings().all()
     continued = already = 0
@@ -2010,6 +2038,8 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
     check(f"every exchange / scrappage / welcome / corporate offer standing on {eve} stands on {DEC_CHECK_DATE}",
           bool(eve_continued) and continued == eve_continued, len(eve_continued),
           {"same": sum(1 for k in eve_continued if continued.get(k) == eve_continued[k]),
+           "differ": sorted(str(k) for k in eve_continued.keys() & continued.keys()
+                            if continued[k] != eve_continued[k])[:20],
            "onlyNovember": sorted(map(str, eve_continued.keys() - continued.keys()))[:20],
            "onlyDecember": sorted(map(str, continued.keys() - eve_continued.keys()))[:20]})
     check(f"... and on {DEC_TO}", _offers_of(connection, tenant_id, DEC_TO, continued_categories) == eve_continued,
@@ -2019,9 +2049,10 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
     check(f"the consumer offers standing on {eve} unchanged",
           _offers_of(connection, tenant_id, eve, ("CONSUMER",)) == eve_consumer, len(eve_consumer),
           len(_offers_of(connection, tenant_id, eve, ("CONSUMER",))))
-    check(f"the exchange / corporate offers standing on {eve} unchanged",
-          _offers_of(connection, tenant_id, eve, continued_categories) == eve_continued, len(eve_continued),
-          len(_offers_of(connection, tenant_id, eve, continued_categories)))
+    eve_continued_after = _offers_of(connection, tenant_id, eve, continued_categories)
+    check(f"the exchange / corporate offers standing on {eve} unchanged", eve_continued_after == eve_continued,
+          len(eve_continued), sorted(str(k) for k in eve_continued.keys() | eve_continued_after.keys()
+                                     if eve_continued.get(k) != eve_continued_after.get(k))[:20])
     december = _offers_of(connection, tenant_id, DEC_CHECK_DATE, ("CONSUMER",))
     older = connection.execute(text(
         """
