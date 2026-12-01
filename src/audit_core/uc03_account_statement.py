@@ -1566,20 +1566,24 @@ class Combined:
 # For every booking, old or new: the newest full NDC form stands as before, unless another full
 # NDC form on file takes its place (``_page_that_stands``). A page takes its place only when
 #   * its own printed totals prove its charges and discounts (``page_proof``), and
-#   * it states every one of the five lines below that the newest states, and
+#   * it gives every charge and discount row the newest gives (a discount the newest gives
+#     without saying its type is given when the page's discounts, each by type, add up to the
+#     newest's), and states every one of the five lines below that the newest states, and
 #   * it is not a statement dated earlier than the newest (the later deal stands, as before), and
 #   * it is better: the newest is not proven as far, or states fewer of the lines.
 # The dealer's DMS printout still never stands while an NDC form is on file (2026-11-22), and
 # nothing else changes: the other copies are compared with the standing one as before.
 #
 # Why not simply "the page that adds up" or "the page with most lines" (both tried on the live
-# bookings, 1 Dec 2026: 1,504 with an NDC form, 302 with two or more forms):
+# bookings, 1 Dec 2026: 1,504 with an NDC form, 302 with two or more forms; pages looked at):
 #   * a page that adds up may say less: SHI-YK-261027-011's page of one row ("Exshowroom Price"
 #     and the same figure as Total Cost) adds up and would have taken the deal's discount away;
-#     SHI-YO-261127-013's proven page prints no discount, the Offer Letter beside it Rs 27,000;
+#     SHI-YO-261127-013's Account Statement adds up with its discount box left empty, the Offer
+#     Letter beside it gives Rs 27,000; UTK-PR-261112-004's Final Vehicle Accounts Statement
+#     gives an Other Discount of Rs 7,000 the proven earlier page does not;
 #   * a page with more lines may be read wrong: its rows not giving its own totals.
-# With this rule no booking loses its discounts; the standing page's charges are proven on 15
-# more bookings (1,086 to 1,101) and the standing page changes on 23. Choosing the page is a
+# With this rule no booking loses a row of its Deal; the standing page's charges are proven on
+# 10 more bookings (1,086 to 1,096) and the standing page changes on 17. Choosing the page is a
 # small lever: on 397 bookings no page on file proves its charges, whichever stands (see
 # uc03_discount_given, a second document's figure).
 #
@@ -1683,11 +1687,25 @@ def _newest_first(copies: list[Copy]) -> list[Copy]:
     return sorted(copies, key=order, reverse=True)
 
 
+def _discount_total(copy: Copy) -> Decimal:
+    return sum((amount for (kind, _), amount in copy.figures.items() if kind == "DISCOUNT"), Decimal(0))
+
+
 def _page_that_stands(newest: Copy, others: list[Copy]) -> Copy:
     """The NDC form that stands: ``newest``, or the page of ``others`` (in their order) that
     takes its place (see the section comment)."""
     def takes_its_place(page: Copy) -> bool:
         if page.proof[0] != PROVEN or not page.stated >= newest.stated:
+            return False
+        # every charge and discount row the newest gives, the page gives too (its amount may
+        # differ: it is the proven one). A row only the newest gives would leave the Deal.
+        only_newest = [key for key in newest.figures
+                       if key[0] in ("COMMERCIAL", "DISCOUNT") and key not in page.figures]
+        if any(kind == "COMMERCIAL" or key not in _UNTYPED_DISCOUNTS for kind, key in only_newest):
+            return False
+        # ... but for a discount the newest gives without saying its type, when the page's
+        # discounts, each by type, add up to the newest's: the same money, named.
+        if only_newest and abs(_discount_total(page) - _discount_total(newest)) > TOLERANCE:
             return False
         if page.day is not None and newest.day is not None and page.day < newest.day:
             return False

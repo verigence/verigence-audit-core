@@ -3,8 +3,9 @@ which pages ... give you maximum information and use that only, instead of doing
 first cum first serve"; "it should have all line items clearly mentioned"; "apply
 rules uniformly across all journeys"; "you decide which page will be best ... i want
 minimal errors"): the newest full page as before, unless another page proves itself
-by its own printed totals, states every line the newest states, is not dated earlier,
-and is better (the newest not proven as far, or stating fewer lines). Pure: no database."""
+by its own printed totals, gives every row and states every line the newest does, is
+not dated earlier, and is better (the newest not proven as far, or stating fewer
+lines). Pure: no database."""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -70,6 +71,24 @@ def test_a_proven_page_that_says_less_does_not_take_the_place_of_the_newest() ->
     read, copies = module.combine_statements([with_discount, no_discount])
     assert copies.primary is with_discount[0]
     assert read.discounts == {"CASH_DISCOUNT": D(20000)}
+
+
+def test_a_proven_page_missing_a_row_the_newest_gives_does_not_take_its_place() -> None:
+    """UTK-PR-261112-004 (both pages looked at): the Final Vehicle Accounts Statement gives
+    Scheme Discount Rs 20,000 and Other Discount Rs 7,000, and was read with one digit of its
+    vehicle cost wrong, so its rows do not give its Total Cost. An earlier page adds up and
+    gives the scheme discount only: standing, it would take the Rs 7,000 out of the Deal."""
+    other = {"particulars_raw": "Other Discount (if any)", "credit_amount": 7000}
+    final = _doc([*FULL, other], minutes=30, total_cost="1300000", total_receipts="1264000")
+    earlier = _doc(FULL, **FULL_TOTALS)
+    read, copies = module.combine_statements([final, earlier])
+    assert copies.primary is final[0]
+    assert read.discounts == {"CASH_DISCOUNT": D(20000), "ADDITIONAL_DISCOUNT": D(7000)}
+    # the page giving that row too, with another amount, does: its amount is the proven one
+    proven = _doc([*FULL, {**other, "credit_amount": 9000}], total_cost="1257000", total_receipts="1266000")
+    read, copies = module.combine_statements([final, proven])
+    assert copies.primary is proven[0]
+    assert read.discounts["ADDITIONAL_DISCOUNT"] == D(9000)
 
 
 def test_a_page_that_is_not_proven_never_takes_the_place_of_the_newest() -> None:
