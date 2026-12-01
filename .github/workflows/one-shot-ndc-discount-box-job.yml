@@ -38,7 +38,8 @@ jobs:
       - name: Install
         run: |
           python -m pip install 'psycopg[binary]>=3.2,<4'
-          npm install --global @railway/cli@5.70.0
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && break || sleep 20; done
+          railway --version
       - name: Reach the live database
         shell: bash
         run: |
