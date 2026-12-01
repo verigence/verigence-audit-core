@@ -126,8 +126,14 @@ def _upload(d, data: bytes = STATEMENT, name: str = "statement.csv"):
             mock.patch.object(bs, "_dealers", return_value=[{"dealerId": str(d.dealer_id)}]), \
             mock.patch.object(bs, "_name_of", return_value="Tester"):
         _as_runtime(c, d.tenant_id)
-        return bs.upload_bank_statement(d.tenant_id, SimpleNamespace(subject="user-1"), None, c,
+        read = bs.upload_bank_statement(d.tenant_id, SimpleNamespace(subject="user-1"), None, c,
                                         UploadFile(io.BytesIO(data), filename=name), d.dealer_id, None)
+        assert read["checking"] is True
+        # the worker's BANK_RECONCILE job, queued by the upload, done here
+        assert c.execute(text("SELECT count(*) FROM auditcore.p2_worker_jobs WHERE job_kind = 'BANK_RECONCILE' "
+                              "AND status = 'PENDING' AND :d = ANY(reports)"), {"d": str(d.dealer_id)}).scalar() >= 1
+        bs.reconcile_dealer(c, tenant_id=d.tenant_id, dealer_id=str(d.dealer_id))
+        return bs._read_statement(c, d.tenant_id, read["statementId"])
 
 
 def test_upload_reconciles_and_updates_statuses(dealer):
@@ -311,9 +317,12 @@ def test_a_phonepe_receipt_is_found_in_the_bank_through_its_settlement(dealer):
                 mock.patch.object(bs, "_dealers", return_value=[{"dealerId": str(dealer.dealer_id)}]), \
                 mock.patch.object(bs, "_name_of", return_value="Tester"):
             _as_runtime(c, dealer.tenant_id)
-            return bs.upload_gateway_settlement(dealer.tenant_id, SimpleNamespace(subject="user-1"), None, c,
+            read = bs.upload_gateway_settlement(dealer.tenant_id, SimpleNamespace(subject="user-1"), None, c,
                                                 UploadFile(io.BytesIO(PHONEPE_REPORT), filename="settlement.csv"),
                                                 dealer.dealer_id)
+            bs.reconcile_dealer(c, tenant_id=dealer.tenant_id, dealer_id=str(dealer.dealer_id))
+            return next(r for r in bs._gateway_reports(c, dealer.tenant_id, [str(dealer.dealer_id)])
+                        if r["reportId"] == read["reportId"])
 
     report = upload_report()
     assert (report["payments"], report["newPayments"], report["settlements"], report["settlementsOnStatement"]) == (
