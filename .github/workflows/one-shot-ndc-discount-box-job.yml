@@ -28,9 +28,9 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      KIND: PAGE_IMAGES
-      LABEL: ndc-page-stands-papers-6
-      REPORTS: 'UTK-SU-261020-006:27'
+      KIND: DISCOUNT_VARIANCE_RECOMPUTE
+      LABEL: ndc-compare-2026-12-01
+      REPORTS: ''
     steps:
       - uses: actions/setup-python@v5
         with:
