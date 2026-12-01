@@ -1015,6 +1015,39 @@ def _split_outside_parentheses(text: str, separators: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+# A bulletin's note in brackets whose opening bracket the document left out:
+# December 2026's "Thar\nDiscontinue Models)" (every other row prints
+# "(Discontinue Models)"). The note starts at the last note word before the
+# stray ")"; with no note word the text is left as written (and a model cell
+# naming no model still stops the upload).
+_NOTE_WORDS = re.compile(
+    r"\b(?:discontinu\w*|not\s+on|excluding|except|excl\.?|including|incl\.?|for\s+all|all\s+variants?)",
+    re.IGNORECASE,
+)
+
+
+def close_open_note(text: str | None) -> str:
+    """``text`` with the missing "(" of a note put back ("Thar Discontinue
+    Models)" -> "Thar (Discontinue Models)"); otherwise unchanged."""
+    value = str(text or "")
+    if value.count(")") <= value.count("("):
+        return value
+    depth = 0
+    for index, char in enumerate(value):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth:
+                depth -= 1
+                continue
+            words = list(_NOTE_WORDS.finditer(value, 0, index))
+            if not words:
+                return value
+            start = words[-1].start()
+            return close_open_note(f"{value[:start].rstrip()} ({value[start:]}")
+    return value
+
+
 def _balanced_groups(text: str) -> tuple[str, list[str]]:
     """Text with every balanced (...) group removed, and the groups' contents.
     "XUV 3XO (Excluding EDGE & REVX M(O) PM AT )" -> ("XUV 3XO", ["Excluding
@@ -1075,7 +1108,7 @@ def parse_model_qualifiers(part: str) -> tuple[str, dict[str, Any]]:
       "for All Variants", "(All Variants)" -> allVariants
       "(Including REVX)", "including Refresh", "(Incl Thar OG Variants)" -> includes
     The parentheses are stripped balanced, so "M(O)" inside one survives."""
-    text = re.sub(r"\*+", " ", part or "")
+    text = close_open_note(re.sub(r"\*+", " ", part or ""))
     base, groups = _balanced_groups(text)
     qualifiers: dict[str, Any] = {}
 
@@ -1139,6 +1172,9 @@ def variant_loose_key(name: str | None) -> str:
     text = re.sub(r"\s*&\s*MOCHA\s+INTERIORS?\s*$", " ", text)
     text = re.sub(r"\bBS\s*-?\s*\d+(?:\.\d+)?\b", " ", text)
     text = re.sub(r"-\s*E\b", " ", text)
+    # A bulletin may also write the release marker without its dash: December
+    # 2026's Bolero Neo "N4/N8/N10/N11 Refresh" is the list's "N4 BS6.2 - Refresh".
+    text = re.sub(r"\s+REFRESH\s*$", "", text.strip())
     while True:
         stripped = re.sub(r"[\s-]*-\s*(?:NEW|REFRESH|N)\s*$", "", text.strip())
         if stripped == text.strip():
@@ -1278,7 +1314,7 @@ def _parse_consumer_tables(page_tables: list[list[list[list[Any]]]], full_text: 
                 factor = _money(raw[3])
                 is_ev_row = factor is not None and abs(factor - _EV_BNDP_FACTOR) < Decimal("0.001")
                 signature = tuple(_money(c) for c in raw[2:9])
-                product = cells[0] or carry_product
+                product = close_open_note(cells[0]) or carry_product
                 if not product and previous_page_row is not None and signature == previous_page_signature:
                     # The page break cut one bulletin row in two (October's
                     # VEERO "V2 / V2 CNG / V4 CNG"): same figures, the rest of
