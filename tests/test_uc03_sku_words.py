@@ -250,3 +250,24 @@ def test_xuv_700_on_a_booking_form_is_read_as_the_xuv_7xo_and_the_variant_still_
     assert named("XUV 700", "AX7L DSL AT 6 STR") == named("XUV 7XO", "AX7L DSL AT 6 STR")
     # An electric pack's words fit no XUV 7XO: never pinned to one.
     assert named("XUV 700", "Pack 3 B79")[0] != "IDENTIFIED"
+
+
+def test_a_cng_variant_is_named_only_by_the_cng_word() -> None:
+    """December 2026's price list first prints XUV 3XO CNG variants, written
+    "AX5 PM CNG MT" (a petrol engine that also runs on CNG). "AX5 PM MT"
+    still names the petrol row alone; "CNG" names the CNG row."""
+    rows = [_row("XUV3XO", "AX5 PM MT", fuel="PETROL", transmission="MT"),
+            _row("XUV3XO", "AX5 PM AT", fuel="PETROL", transmission="AT"),
+            _row("XUV3XO", "AX5 PM CNG MT", fuel="CNG", transmission="MT"),
+            _row("XUV3XO", "REVX EDGE(O) PM MT", fuel="PETROL", transmission="MT"),
+            _row("XUV3XO", "REVX EDGE(O) PM CNG MT", fuel="CNG", transmission="MT")]
+
+    def named(variant):
+        result = identify(rows=rows, model_text="XUV 3XO", variant_text=variant, aliases=ALIASES)
+        return result.status, (result.row or {}).get("variant_name")
+
+    assert named("AX5 PM MT") == ("IDENTIFIED", "AX5 PM MT")
+    assert named("AX5 PM CNG MT") == ("IDENTIFIED", "AX5 PM CNG MT")
+    assert named("AX5 CNG") == ("IDENTIFIED", "AX5 PM CNG MT")
+    assert named("REVX EDGE(O) PM MT") == ("IDENTIFIED", "REVX EDGE(O) PM MT")
+    assert named("REVX EDGE (O) PETROL CNG MT") == ("IDENTIFIED", "REVX EDGE(O) PM CNG MT")

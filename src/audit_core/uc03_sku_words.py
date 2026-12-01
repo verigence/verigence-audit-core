@@ -231,6 +231,11 @@ def read_words(tokens: list[str], *, model_name: str | None) -> Reading:
         if token.replace("+", "") in model_words:
             continue
         trim.add(token)
+    # A CNG vehicle is a petrol engine that also runs on CNG, and the list writes it so:
+    # "AX5 PM CNG MT" (December 2026's first XUV 3XO CNG variants). The CNG word decides:
+    # read as petrol, "AX5 PM MT" named both the petrol and the CNG row (2026-12-01).
+    if "CNG" in fuels and fuels <= {"CNG", "PETROL"}:
+        attrs["fuel"] = "CNG"
     conflicts = frozenset(k for k, values in seen.items() if len(values) > 1 and k != "fuel")
     return Reading(trim=frozenset(trim), attrs=attrs, ev_word=ev_word, fuels=frozenset(fuels),
                    conflicts=conflicts)

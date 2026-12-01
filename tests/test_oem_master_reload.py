@@ -652,6 +652,12 @@ def test_a_veero_trim_names_every_body_and_maxx_hd_2_0_sx_is_the_sxi_ac() -> Non
     assert named("MAXX HD 1.7 VXi BS6.2") == []  # not the VXi AC
 
 
+def find_book_sku_for(conn, tenant_id, model, variant, on):
+    from audit_core.oem_price_masters import find_book_sku
+
+    return find_book_sku(conn, tenant_id=tenant_id, model_text=model, variant_text=variant, effective_on=on)
+
+
 def test_december_grid_and_bulletin_stand_on_their_own_and_the_rest_continues(tenant) -> None:
     """Product owner, 1 Dec 2026: "This is consumer and dealer grid for Dec..
     whatever not provided will continue from previous.. but Dealer discount
@@ -685,6 +691,13 @@ def test_december_grid_and_bulletin_stand_on_their_own_and_the_rest_continues(te
     (done,) = run_master_reload(engine, f"{tag}-december-commit", tenant_ids=[tenant_id])
     assert done["status"] == "COMMITTED", [c for c in done.get("checks", []) if not c["ok"]] or done.get("error")
     assert done["reprice"]["from"] == "2026-12-01" and done["reprice"]["failed"] == []
+    price = next(u for u in done["uploads"] if u["kind"] == "PRICE_LIST")
+    assert price["effectiveFrom"] == date(2026, 12, 1)
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
+        cng = find_book_sku_for(conn, tenant_id, "XUV 3XO", "AX5 PM CNG MT", date(2026, 12, 10))
+        cng_nov = find_book_sku_for(conn, tenant_id, "XUV 3XO", "AX5 PM CNG MT", date(2026, 11, 20))
+    assert cng["sku"]["ex_showroom"] == Decimal("1119001.05") and cng_nov["sku"] is None
     (again,) = run_master_reload(engine, f"{tag}-december-commit", tenant_ids=[tenant_id])
     assert again["status"] == "ALREADY_DONE"
 

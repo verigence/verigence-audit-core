@@ -1563,14 +1563,34 @@ def reread_consumer_bulletins_tenant(connection: Connection, *, tenant_id: str, 
 # - Consumer bulletin "Monthly Consumer Scheme Bulletin Dec'26_All Vin,
 #   Bhubaneswar RO, w.e.f. 1st Dec'26", 1-31 Dec; a November scheme December
 #   does not name is withdrawn from 1 Dec.
-# - Not provided, so continued: the price book (November's stands, open
-#   ended); the exchange / scrappage / welcome schemes and the corporate
+# - Price book "Price List PV & CV Dec'26" + "Price List XUV3XO EV Dec'26" (supplied
+#   later the same day) from 1 Dec; what it does not print keeps November's figure,
+#   not on sale (standing rule, 2 Nov).
+# - Not provided, so continued: the exchange / scrappage / welcome schemes and the corporate
 #   privilege policy standing on 30 Nov (October's documents, valid to 30 Nov
 #   by the rule of 5 Nov) continue from 1 to 31 Dec: each standing version is
 #   published again on 1 Dec with the same rows (``_continue_standing_schemes``).
 DEC_FROM = date(2026, 12, 1)
 DEC_TO = date(2026, 12, 31)
 DEC_CHECK_DATE = date(2026, 12, 10)
+# The dealer's "Price List PV & CV Dec'26" and "Price List XUV3XO EV Dec'26", consolidated
+# by tools/mahindra_consolidate_price_list.py in November's layout and spellings. Every
+# vehicle both months print has the same figures; December adds four XUV 3XO CNG
+# variants; it does not print BE 6, BE 6 SPORTEQ, XEV 9E, XEV 9S (the EV workbook holds
+# only the XUV 3XO EV tabs) or the old-series Scorpio N row: November's figure, not on sale.
+DEC_PRICE_FILE = "2026-12/Mahindra_Consolidated_Price_List_01Dec2026.xlsx"
+DEC_PRINTED_SKUS = 259
+DEC_NEW_SKUS = 4
+DEC_SPOT_PRICES: tuple[tuple[str, str, date, Decimal], ...] = (
+    # new in December
+    ("XUV 3XO", "AX5 PM CNG MT", date(2026, 12, 10), Decimal("1119001.05")),
+    # printed both months, same figure
+    ("XUV 7XO", "AX DSL MT 7 STR", date(2026, 12, 10), Decimal("1536498.97")),
+    ("MAXX CITY", "MAXX CITY 1.5 LX BS6.2", date(2026, 12, 10), Decimal("852000.62")),
+    # not printed in December: November's figure
+    ("BE 6", "BE 6 One B59 R18 C11", date(2026, 12, 10), Decimal("1965000.45")),
+    ("SCORPIO N", "Z8 L D AT 2WD 7 STR BS6.2 - N - ADAS", date(2026, 12, 10), Decimal("2276500.23")),
+)
 DEC_GRID_FILE = "2026-12/Odisha PV & CV Discount Grid-1st Dec26.xlsx"
 DEC_CONSUMER_FILE = "2026-12/Consumer Scheme Bhubaneswar RO_Dec'26.pdf"
 DEC_CONSUMER_ROWS = 56
@@ -1822,13 +1842,89 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
     book_eve = _book_items(connection, tenant_id, eve)
     uploads: list[dict[str, Any]] = []
 
-    # 1) the price book: not provided, November's continues
-    for on in (DEC_FROM, DEC_CHECK_DATE, DEC_TO):
+    # 1) the price book (supplied the same day): December's own figures, what it
+    #    does not print at November's figure, not on sale (standing rule, 2 Nov)
+    def sku_count() -> int:
+        return int(connection.execute(text(
+            "SELECT count(*) FROM auditcore.product_skus s JOIN auditcore.product_models m ON m.model_id = s.model_id "
+            "WHERE m.oem_id = :o"), {"o": project["oem_id"]}).scalar_one())
+
+    standing_plan, standing_items = _book_items(connection, tenant_id, DEC_FROM)
+    skus_before = sku_count()
+    path = DATA_DIR / DEC_PRICE_FILE
+    content = path.read_bytes()
+    book = parse_price_list(content, filename=path.name)
+    check(f"{path.name}: the date the book prints", book.effective_from_hint == DEC_FROM, str(DEC_FROM),
+          str(book.effective_from_hint))
+    check(f"{path.name}: every row reconciles", not book.errors, [], book.errors[:20])
+    check(f"{path.name}: rows", len(book.price_rows) == DEC_PRINTED_SKUS, DEC_PRINTED_SKUS, len(book.price_rows))
+    stats: dict[str, Any] = {}
+    upload_id = connection.execute(text(
+        """
+        INSERT INTO auditcore.oem_master_uploads (
+            tenant_id, oem_code, master_kind, source_filename, source_sha256, effective_from, status,
+            row_counts, preview, uploaded_by_actor_id
+        ) VALUES (:t, :oem, 'PRICE_LIST', :name, :sha, :eff, 'STAGED', CAST(:rows AS jsonb),
+                  CAST(:preview AS jsonb), :actor) RETURNING upload_id
+        """
+    ), {"t": tenant_id, "oem": project["oem_code"], "name": path.name, "sha": hashlib.sha256(content).hexdigest(),
+        "eff": DEC_FROM, "rows": json.dumps({"priceRows": len(book.price_rows), **book.meta}, default=str),
+        "preview": json.dumps({"reloadTag": tag, "warnings": book.warnings}), "actor": actor}).scalar_one()
+    version_id, sku_by_code = ingest_price_list(connection, tenant_id=tenant_id, oem_id=project["oem_id"],
+                                                effective_from=DEC_FROM, parsed=book, actor_id=actor, stats=stats)
+    stored = _store_master_file(tenant_id=tenant_id, oem_code=project["oem_code"], kind="PRICE_LIST", on=DEC_FROM,
+                                upload_id=upload_id, path=path, content=content) if store else None
+    connection.execute(text(
+        """
+        UPDATE auditcore.oem_master_uploads
+        SET status = 'PUBLISHED', published_at_utc = now(), price_list_version_id = :v, source_object_key = :key,
+            row_counts = row_counts || CAST(:stats AS jsonb)
+        WHERE tenant_id = :t AND upload_id = :u
+        """
+    ), {"v": version_id, "key": stored, "stats": json.dumps(stats, default=str), "t": tenant_id, "u": upload_id})
+    uploads.append({"file": path.name, "kind": "PRICE_LIST", "effectiveFrom": DEC_FROM, "uploadId": upload_id,
+                    "stored": stored is not None,
+                    **{k: stats.get(k) for k in ("uploaded", "changed", "unchanged", "carriedForward",
+                                                 "carriedNotOnSale", "oldSeriesNotOnSale", "journeysRechecked")}})
+    for on in (DEC_FROM, DEC_CHECK_DATE):
         plan = find_effective_price_plan(connection, tenant_id=tenant_id, effective_on=on)
-        check(f"the price book in force on {eve} stands on {on}",
-              plan is not None and book_eve[0] is not None
-              and plan["price_list_version_id"] == book_eve[0]["price_list_version_id"],
-              str((book_eve[0] or {}).get("price_list_version_id")), str((plan or {}).get("price_list_version_id")))
+        check(f"the new book is the one in force on {on}",
+              plan is not None and plan["price_list_version_id"] == version_id, str(version_id),
+              str((plan or {}).get("price_list_version_id")))
+    book_eve_after = _book_items(connection, tenant_id, eve)
+    check(f"the book in force on {eve} unchanged", book_eve_after[1] == book_eve[1] and (
+        (book_eve_after[0] or {}).get("price_list_version_id") == (book_eve[0] or {}).get("price_list_version_id")),
+        len(book_eve[1]), len(book_eve_after[1]))
+    _, items = _book_items(connection, tenant_id, DEC_CHECK_DATE)
+    printed = set(sku_by_code.values())
+    new_skus = {sku for sku, _, _ in items}
+    standing_skus = {sku for sku, _, _ in standing_items}
+    check("the new book prices every SKU the November book did, plus what December prints",
+          new_skus == printed | standing_skus, len(printed | standing_skus), len(new_skus))
+    in_force = {(sku, component): amount for sku, component, amount in items}
+    kept = {(sku, component): amount for sku, component, amount in standing_items if sku not in printed}
+    check("every SKU December does not print at its November figure",
+          all(in_force.get(key) == amount for key, amount in kept.items()), len(kept),
+          sum(1 for key, amount in kept.items() if in_force.get(key) == amount))
+    check("SKUs minted (the XUV 3XO CNG variants December first prints)", sku_count() - skus_before == DEC_NEW_SKUS,
+          DEC_NEW_SKUS, sku_count() - skus_before)
+    check("model identity conflicts", not stats.get("modelIdentityConflicts"), 0,
+          stats.get("modelIdentityConflicts") or 0)
+    for model, variant, on, amount in DEC_SPOT_PRICES:
+        found = find_book_sku(connection, tenant_id=tenant_id, model_text=model, variant_text=variant, effective_on=on)
+        actual = Decimal(str(found["sku"]["ex_showroom"])) if found["sku"] else found["reason"]
+        check(f"{model} {variant} ex-showroom on {on}", actual == amount, str(amount), str(actual))
+    if standing_plan is not None:
+        november_printed = sorted({(str(m), str(v)) for m, v in connection.execute(text(
+            "SELECT metadata -> 'printedAs' ->> 'model', metadata -> 'printedAs' ->> 'variant' "
+            "FROM auditcore.price_list_items WHERE tenant_id = :t AND price_list_version_id = :v "
+            "AND component_key = 'EX_SHOWROOM' AND metadata ? 'printedAs' AND NOT (metadata ? 'carriedReason')"),
+            {"t": tenant_id, "v": standing_plan["price_list_version_id"]}).all()})
+        november_printed += [("SCORPIO N", v) for m, v in november_printed if m.upper() == "SCORPIO-N"]
+        named = _readings_named(connection, tenant_id=tenant_id, old_version=standing_plan["price_list_version_id"],
+                                new_version=version_id, printed=november_printed)
+        check(f"the SKU resolver names the same SKU on both books for every reading ({named['readings']})",
+              not named["changed"], [], named["changed"][:40])
 
     # 2) the dealer discount grid, on its own lines
     path = DATA_DIR / DEC_GRID_FILE
