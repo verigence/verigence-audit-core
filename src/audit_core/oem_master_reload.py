@@ -1626,10 +1626,11 @@ DEC_CONSUMER_VARIANT_OFFERS: tuple[tuple[str, str, dict[str, str] | None], ...] 
 DEC_CONSUMER_LOST: tuple[str, ...] = ()
 
 
-def _offers_of(connection: Connection, tenant_id: str, on: date, categories: tuple[str, ...]) -> dict[tuple, dict]:
-    """(scheme code, model, variant) -> benefit -> amount, of the schemes of
-    these categories standing on the date (rows the price list does not
-    carry left out)."""
+def _offers_of(connection: Connection, tenant_id: str, on: date, categories: tuple[str, ...]) -> dict[tuple, tuple]:
+    """(scheme code, model, variant) -> every (benefit, amount, eligibility
+    criteria) of the schemes of these categories standing on the date (rows
+    the price list does not carry left out). A corporate scheme has a row per
+    privilege category on the same variant: all are kept, in order."""
     rows = connection.execute(text(
         """
         WITH started AS (
@@ -1642,7 +1643,7 @@ def _offers_of(connection: Connection, tenant_id: str, on: date, categories: tup
             ORDER BY v.discount_scheme_id, v.effective_from DESC, v.created_at_utc DESC
         )
         SELECT ds.scheme_code, pm.model_name, COALESCE(pv.variant_name, '(every variant)') AS variant_name,
-               b.benefit_key, b.amount_value
+               b.benefit_key, b.amount_value, CAST(e.criteria AS text) AS criteria
         FROM started s
         JOIN auditcore.discount_schemes ds ON ds.tenant_id = :t AND ds.discount_scheme_id = s.discount_scheme_id
         JOIN auditcore.discount_scheme_eligibility e
@@ -1655,11 +1656,12 @@ def _offers_of(connection: Connection, tenant_id: str, on: date, categories: tup
           AND COALESCE(e.criteria->>'scope', '') <> 'UNRESOLVED'
         """
     ), {"t": tenant_id, "on": on, "cats": list(categories)}).mappings().all()
-    offers: dict[tuple, dict] = {}
+    collected: dict[tuple, list] = {}
     for row in rows:
-        offers.setdefault((str(row["scheme_code"]), str(row["model_name"]), str(row["variant_name"])), {})[
-            str(row["benefit_key"])] = str(Decimal(str(row["amount_value"])).quantize(Decimal(1)))
-    return offers
+        collected.setdefault((str(row["scheme_code"]), str(row["model_name"]), str(row["variant_name"])), []).append(
+            (str(row["benefit_key"]), str(Decimal(str(row["amount_value"])).quantize(Decimal(1))),
+             json.dumps(json.loads(row["criteria"] or "{}"), sort_keys=True)))
+    return {key: tuple(sorted(values)) for key, values in collected.items()}
 
 
 def _publish_scheme_file(connection: Connection, *, tenant_id: str, project: dict[str, Any], kind: str,
@@ -1769,7 +1771,7 @@ def _continue_standing_schemes(connection: Connection, *, tenant_id: str, catego
                 tenant_id, discount_scheme_version_id, dealer_id, outlet_id, model_id, variant_id, colour_id,
                 product_sku_id, customer_type_code, criteria)
             SELECT tenant_id, :new, dealer_id, outlet_id, model_id, variant_id, colour_id, product_sku_id,
-                   customer_type_code, criteria || jsonb_build_object('continuedFromVersion', CAST(:old AS text))
+                   customer_type_code, criteria
             FROM auditcore.discount_scheme_eligibility WHERE tenant_id = :t AND discount_scheme_version_id = :old
             """
         ), {"t": tenant_id, "new": version_id, "old": row["discount_scheme_version_id"]})
@@ -1957,10 +1959,11 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
             actual = next((Decimal(str(b["amount_value"])) for b in benefits if b["canonical_key"] == key), None)
         check(f"{model} {variant} {key} on {on}", actual == amount, str(amount), str(actual))
 
-    def per_variant(offers: dict[tuple, dict]) -> dict[tuple[str, str], dict[str, str]]:
+    def per_variant(offers: dict[tuple, tuple]) -> dict[tuple[str, str], dict[str, str]]:
         out: dict[tuple[str, str], dict[str, str]] = {}
         for (_, model, variant), benefits in offers.items():
-            out.setdefault((model, variant), {}).update(benefits)
+            for key, amount, _criteria in benefits:
+                out.setdefault((model, variant), {})[key] = amount
         return out
 
     consumer_changes = _offer_changes(per_variant(eve_consumer), per_variant(december))
