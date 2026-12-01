@@ -700,6 +700,10 @@ def test_december_grid_and_bulletin_stand_on_their_own_and_the_rest_continues(te
     assert cng["sku"]["ex_showroom"] == Decimal("1119001.05") and cng_nov["sku"] is None
     (again,) = run_master_reload(engine, f"{tag}-december-commit", tenant_ids=[tenant_id])
     assert again["status"] == "ALREADY_DONE"
+    # under another tag: December is not loaded a second time
+    (other,) = run_master_reload(engine, f"{tag}-b-december-commit", tenant_ids=[tenant_id])
+    assert other["status"] == "COMMITTED" and other["alreadyLoadedBy"] == f"{tag}-december-commit"
+    assert "reprice" not in other
 
     assert standing(date(2026, 11, 30)) == (eve_consumer, eve_continued)  # the eve as it was
     december_consumer, december_continued = standing(date(2026, 12, 31))

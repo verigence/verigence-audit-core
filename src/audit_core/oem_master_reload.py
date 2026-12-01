@@ -1853,6 +1853,13 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
 
     set_platform_super_admin_context(connection)
     set_tenant_context(connection, tenant_id)
+    # December is loaded once per Project: a Project a December commit already loaded
+    # (under another tag) is left as it is.
+    done_before = connection.execute(text(
+        "SELECT reload_tag FROM auditcore.oem_master_reload_runs WHERE tenant_id = :t AND status = 'COMMITTED' "
+        "AND reload_tag LIKE '%-december-commit' AND reload_tag <> :g LIMIT 1"), {"t": tenant_id, "g": tag}).scalar()
+    if done_before:
+        return {"checks": [], "passed": True, "uploads": [], "alreadyLoadedBy": done_before}
     # One transaction for the whole month (~25 min on the live Project, 1 Dec 2026), with
     # long stretches of reading-by-reading comparison between statements: the database's
     # 5-minute idle-in-transaction limit is lifted for this transaction only.
@@ -1939,8 +1946,10 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
     check("every SKU December does not print at its November figure",
           all(in_force.get(key) == amount for key, amount in kept.items()), len(kept),
           sum(1 for key, amount in kept.items() if in_force.get(key) == amount))
-    check("SKUs minted (the XUV 3XO CNG variants December first prints)", sku_count() - skus_before == DEC_NEW_SKUS,
-          DEC_NEW_SKUS, sku_count() - skus_before)
+    # The SKU catalogue is the OEM's, shared by its Projects: the first Project loaded
+    # mints the four CNG variants, the next finds them (live, 1 Dec 2026).
+    check("SKUs minted (the XUV 3XO CNG variants December first prints; none if another Project did)",
+          0 <= sku_count() - skus_before <= DEC_NEW_SKUS, f"0..{DEC_NEW_SKUS}", sku_count() - skus_before)
     check("model identity conflicts", not stats.get("modelIdentityConflicts"), 0,
           stats.get("modelIdentityConflicts") or 0)
     for model, variant, on, amount in DEC_SPOT_PRICES:
@@ -2303,7 +2312,7 @@ def run_master_reload(engine: Engine, tag: str, *, tenant_ids: list[str] | None 
             finally:
                 connection.close()
             start = _job_starts(tag)
-            if status == "COMMITTED" and start is not None:
+            if status == "COMMITTED" and start is not None and not outcome.get("alreadyLoadedBy"):
                 outcome["reprice"] = reprice_deals(engine, tenant_id=tenant_id, start=start, tag=tag)
             _finish(engine, tag, tenant_id, status, outcome)
             logger.info("oem_master_reload_finished", tenant_id=tenant_id, tag=tag, status=status,
