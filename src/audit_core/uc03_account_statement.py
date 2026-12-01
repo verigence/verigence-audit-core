@@ -270,10 +270,12 @@ _DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 # never a charge, whatever its word.
 #
 # Product owner 2026-12-01 ("discount 18000 and 5000 are coming ... total discount is showing only
-# 18000", "excess amount not shown"). Live, Utkal's cost-sheet form of the NDC on two MAXX HD
-# bookings: UTK-RM-261030-007's box read "Scheme 18,000 / Other 7,000" and UTK-RM-261030-009's
-# "Scheme 18,000 / Accessory 5,000". Only the long names were known ("Scheme Discount", "Other
-# Discount (if any)" on Utkal's account statement), so "Scheme" and "Other" were both counted as
+# 18000", "excess amount not shown"). Live, the "Account Statement" form whose Discount Details
+# box prints the rows Scheme, Insurance, Exchange Bonus, Loyalty, Other, Extended warranty,
+# Accessory, MR and Total (the pages of both bookings were looked at, 1 Dec 2026):
+# UTK-RM-261030-007's box reads "Scheme 18,000 / Other 7,000" and UTK-RM-261030-009's "Scheme
+# 18,000 / Accessory 5,000 / Total 23,000". Only the long names were known ("Scheme Discount",
+# "Other Discount (if any)" on the Vehicle Account Statement), so "Scheme" and "Other" were both counted as
 # the statement's other discount -- one line of Rs 25,000 with no entitlement to judge it by, so
 # no excess was shown -- and "Accessory" was read as the accessories charge: two amounts for one
 # charge, so the Rs 5,140 of accessories and the Rs 5,000 given against them both left the Deal.
@@ -1557,9 +1559,9 @@ class Combined:
 # line items clearly mentioned.. ex showroom, TCS, insurance (self or dealer), accessories,
 # discounts of different types"; "go a make this rule for the new journeys".
 #
-# Until then the newest full copy stood (2026-11-02), whatever it stated: UTK-RM-261030-007's
-# cost-sheet page, uploaded after its Account Statement, took over with a discount box the
-# reader could not name. Live on 1 Dec 2026, 1,491 bookings with an NDC form: the standing page
+# Until then the newest full copy stood (2026-11-02), whatever it stated: on UTK-RM-261030-007
+# the Account Statement page filed again on 5 Nov took over from the Vehicle Account Statement,
+# with a Discount Details box the reader could not name. Live on 1 Dec 2026, 1,491 bookings with an NDC form: the standing page
 # gave its own printed totals on 59%; the page that does, where one is on file, on 66%.
 #
 # For a booking created from STANDS_BY_LINES_FROM (India time), among the NDC forms on file:
@@ -1570,9 +1572,10 @@ class Combined:
 # The dealer's DMS printout still never stands while an NDC form is on file (2026-11-22), and
 # nothing else changes: the other copies are compared with the standing one as before.
 # A line is stated when the page gives its amount, or prints its row with no amount -- a blank
-# insurance row is the customer's own insurance, said by the page. A page read before Document
-# Intelligence kept the rows without an amount (customer_ledger schema 1.2,
-# ``rows_without_amount``) states only what it gives an amount for.
+# insurance row is the customer's own insurance, said by the page -- and the insurance also by
+# the In-House / Self box the form ticks under Insurance Details (``insurance_arranged_by``).
+# A page read before Document Intelligence kept these (customer_ledger schema 1.2,
+# ``rows_without_amount`` and ``insurance_arranged_by``) states only what it gives an amount for.
 STANDS_BY_LINES_FROM = date(2026, 12, 2)
 STATED_LINES = ("ex_showroom", "tcs", "insurance", "accessories", "discounts")
 STATED_LINE_LABELS = {"ex_showroom": "ex-showroom price", "tcs": "TCS", "insurance": "insurance",
@@ -1617,8 +1620,9 @@ def lines_stated(fields: dict[str, Any], read: StatementRead) -> frozenset[str]:
     if "tcs_amount" in read.components or "tcs_amount" in nil_charges or (price and price <= _TCS_FREE_UP_TO):
         stated.add("tcs")
     labels = [_label(row.get("particulars_raw")) for row in line_rows(fields.get("line_items"))]
+    ticked = str(fields.get("insurance_arranged_by") or "").strip().strip('"').upper()
     if "insurance_amount" in read.components or "insurance_amount" in nil_charges \
-            or any(_INSURANCE_ROW.fullmatch(label) for label in labels):
+            or ticked in ("IN_HOUSE", "SELF") or any(_INSURANCE_ROW.fullmatch(label) for label in labels):
         stated.add("insurance")
     if _ACCESSORY_LINES & (set(read.components) | nil_charges):
         stated.add("accessories")

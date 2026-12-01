@@ -94,6 +94,15 @@ def test_a_row_printed_with_no_amount_states_its_line() -> None:
     assert module.lines_stated(bare, module.read_statement(bare["line_items"])) == {"ex_showroom", "tcs", "discounts"}
 
 
+def test_the_box_ticked_under_insurance_details_states_the_insurance() -> None:
+    """UTK-RM-261030-007's page: the insurance row blank and "Self" ticked."""
+    rows = [{"particulars_raw": "Ex Showroom", "debit_amount": 1011500}]
+    read = module.read_statement(rows)
+    assert "insurance" not in module.lines_stated({"line_items": rows}, read)
+    assert "insurance" in module.lines_stated({"line_items": rows, "insurance_arranged_by": "SELF"}, read)
+    assert "insurance" in module.lines_stated({"line_items": rows, "insurance_arranged_by": '"IN_HOUSE"'}, read)
+
+
 def test_a_discount_box_row_with_no_amount_states_the_discounts() -> None:
     rows = [{"particulars_raw": "Vehicle cost", "debit_amount": 900000}]
     fields = {"line_items": rows, "rows_without_amount": [{"label": "Scheme", "section": "discounts"},
