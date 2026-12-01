@@ -82,26 +82,10 @@ def _deal_remarks(connection: Connection, *, tenant_id: str, journey_id: UUID) -
                                                              journey_id=journey_id)[0])
     if third_party is not None:
         remarks.append(third_party)
-    from audit_core.uc03_account_statement import ndc_free_rows, ndc_lines_not_stated
+    from audit_core.uc03_account_statement import ndc_free_rows
 
     remarks.extend(free_on_ndc_remarks(ndc_free_rows(connection, tenant_id=tenant_id, journey_id=journey_id)))
-    not_stated = lines_not_stated_remark(ndc_lines_not_stated(connection, tenant_id=tenant_id, journey_id=journey_id))
-    if not_stated is not None:
-        remarks.append(not_stated)
     return remarks
-
-
-def lines_not_stated_remark(lines: tuple[str, ...] | None) -> dict[str, Any] | None:
-    """The lines the NDC page in use does not state (product owner 2026-12-01: the page used
-    "should have all line items clearly mentioned.. ex showroom, TCS, insurance (self or
-    dealer), accessories, discounts of different types"). Said so, never left silent: no page
-    on file states them, so the Deal has them from nowhere."""
-    if not lines:
-        return None
-    listed = lines[0] if len(lines) == 1 else ", ".join(lines[:-1]) + " and " + lines[-1]
-    return _remark("NDC_LINES_NOT_STATED", "Lines the NDC does not state",
-                   f"No NDC page on file states every line of the deal. The page in use does not state: {listed}.",
-                   "Deal")
 
 
 def free_on_ndc_remarks(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

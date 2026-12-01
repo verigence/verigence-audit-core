@@ -1,9 +1,10 @@
-"""The NDC page that stands is the one that states every line (product owner
-2026-12-01: "identify which pages ... give you maximum information and use that
-only, instead of doing first cum first serve"; "it should have all line items
-clearly mentioned.. ex showroom, TCS, insurance (self or dealer), accessories,
-discounts of different types"; "make this rule for the new journeys").
-Pure: no database."""
+"""Which NDC page stands, for every booking (product owner 2026-12-01: "identify
+which pages ... give you maximum information and use that only, instead of doing
+first cum first serve"; "it should have all line items clearly mentioned"; "apply
+rules uniformly across all journeys"; "you decide which page will be best ... i want
+minimal errors"): the page whose rows give its own printed totals, then the
+statement dated later, then the page stating more of the lines, then the one filed
+last. Pure: no database."""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -11,7 +12,6 @@ from decimal import Decimal as D
 from uuid import uuid4
 
 from audit_core import uc03_account_statement as module
-from audit_core.uc03_system_remarks import lines_not_stated_remark
 
 NOW = datetime(2026, 12, 3, tzinfo=UTC)
 
@@ -33,12 +33,13 @@ THIN = [
 ]
 
 
-def _doc(rows: list[dict], *, minutes: int = 0, by_lines: bool = True, **fields) -> tuple[dict, list[dict]]:
+def _doc(rows: list[dict], *, minutes: int = 0, **fields) -> tuple[dict, list[dict]]:
     return ({"documentId": uuid4(), "evidenceId": uuid4(), "linkedAtUtc": NOW + timedelta(minutes=minutes),
-             "fields": dict(fields), "standsByLines": by_lines}, rows)
+             "fields": dict(fields)}, rows)
 
 
-def test_the_page_stating_every_line_stands_over_a_newer_page_that_does_not() -> None:
+def test_the_page_that_gives_its_printed_totals_stands_over_a_newer_page_that_does_not() -> None:
+    """UTK-RM-261030-007: the page filed again on 5 Nov took over from the one that added up."""
     full, thin = _doc(FULL, **FULL_TOTALS), _doc(THIN, minutes=30)
     read, copies = module.combine_statements([thin, full])
     assert copies.primary is full[0]
@@ -48,36 +49,64 @@ def test_the_page_stating_every_line_stands_over_a_newer_page_that_does_not() ->
     assert read.components["insurance_amount"] == D(40000)
 
 
-def test_a_booking_before_the_rule_keeps_the_newest_copy() -> None:
-    full, thin = _doc(FULL, by_lines=False, **FULL_TOTALS), _doc(THIN, minutes=30, by_lines=False)
-    _, copies = module.combine_statements([thin, full])
-    assert copies.primary is thin[0]
-    assert copies.not_stated is None and copies.adds_up is None
+def test_a_page_that_adds_up_stands_over_one_stating_more_lines_that_does_not() -> None:
+    """Minimal errors first: a page proved by its own totals before a fuller page that is not."""
+    proven = _doc([r for r in FULL if r["particulars_raw"] != "Insurance amount"],
+                  total_cost="1217000", total_receipts="1257000")
+    fuller = _doc(FULL, minutes=30, total_cost="1300000", total_receipts="1257000")
+    _, copies = module.combine_statements([fuller, proven])
+    assert copies.primary is proven[0]
+    assert copies.adds_up is True and copies.not_stated == ("insurance",)
 
 
-def test_of_two_pages_stating_every_line_the_one_that_adds_up_stands() -> None:
-    adds_up = _doc(FULL, **FULL_TOTALS)
-    does_not = _doc(FULL, minutes=30, total_cost="1300000", total_receipts="1257000")
-    _, copies = module.combine_statements([does_not, adds_up])
-    assert copies.primary is adds_up[0]
+def test_of_two_pages_that_add_up_the_one_stating_more_lines_stands() -> None:
+    fewer = _doc([r for r in FULL if r["particulars_raw"] != "Insurance amount"], minutes=30,
+                 total_cost="1217000", total_receipts="1257000")
+    every = _doc(FULL, **FULL_TOTALS)
+    _, copies = module.combine_statements([fewer, every])
+    assert copies.primary is every[0]
 
 
-def test_with_no_page_stating_every_line_the_one_stating_more_stands_and_the_gaps_are_said() -> None:
+def test_with_no_page_adding_up_the_one_stating_more_lines_stands() -> None:
     more = _doc([*THIN, {"particulars_raw": "Insurance amount", "debit_amount": 40000}])
     less = _doc(THIN, minutes=30)
     _, copies = module.combine_statements([less, more])
     assert copies.primary is more[0]
+    assert copies.adds_up is False
     # ex-showroom above Rs 9,99,999 with no TCS row; the discount's type is not said
     assert copies.not_stated == ("tcs", "discounts")
-    remark = lines_not_stated_remark(tuple(module.STATED_LINE_LABELS[line] for line in copies.not_stated))
-    assert remark is not None and remark["code"] == "NDC_LINES_NOT_STATED"
-    assert remark["text"].endswith("does not state: TCS and discounts by type.")
 
 
-def test_pages_stating_the_same_keep_the_newest_first() -> None:
+def test_pages_alike_keep_the_newest_first() -> None:
     older, newer = _doc(THIN), _doc(THIN, minutes=30)
     _, copies = module.combine_statements([older, newer])
     assert copies.primary is newer[0]
+    older, newer = _doc(FULL, **FULL_TOTALS), _doc(FULL, minutes=30, **FULL_TOTALS)
+    _, copies = module.combine_statements([older, newer])
+    assert copies.primary is newer[0]
+
+
+def test_of_two_pages_that_add_up_the_statement_dated_later_stands() -> None:
+    """The later deal, as before (2026-11-02), though the earlier page states more lines."""
+    earlier = _doc(FULL, minutes=30, invoice_date="2026-10-01", **FULL_TOTALS)
+    later = _doc([r for r in FULL if r["particulars_raw"] != "Insurance amount"], invoice_date="2026-10-20",
+                 total_cost="1217000", total_receipts="1257000")
+    _, copies = module.combine_statements([earlier, later])
+    assert copies.primary is later[0]
+
+
+def test_a_page_that_adds_up_stands_over_a_statement_dated_later_that_does_not() -> None:
+    proven = _doc(FULL, invoice_date="2026-10-01", **FULL_TOTALS)
+    unproven = _doc(FULL, minutes=30, invoice_date="2026-10-20", total_cost="1300000", total_receipts="1257000")
+    _, copies = module.combine_statements([unproven, proven])
+    assert copies.primary is proven[0]
+
+
+def test_one_page_stands_as_before() -> None:
+    only = _doc(THIN)
+    read, copies = module.combine_statements([only])
+    assert copies.primary is only[0]
+    assert read.discounts == {"OTHER_SCHEME": D(20000)}
 
 
 def test_a_row_printed_with_no_amount_states_its_line() -> None:
@@ -131,8 +160,3 @@ def test_merging_the_discount_box_twice_adds_nothing() -> None:
     merged = {**fields, "line_items": [*fields["line_items"], *module._discount_detail_rows(fields)]}
     assert len(merged["line_items"]) == 3
     assert module._discount_detail_rows(merged) == []
-
-
-def test_nothing_to_say_when_every_line_is_stated_or_the_rule_does_not_apply() -> None:
-    assert lines_not_stated_remark(()) is None
-    assert lines_not_stated_remark(None) is None

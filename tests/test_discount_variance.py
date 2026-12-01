@@ -655,3 +655,83 @@ def test_the_rule_does_not_pass_a_discount_it_could_not_judge():
 
     outcome = excess_discount(_Facts())
     assert outcome.outcome == "SKIPPED" and "Not judged yet" in outcome.reason and "page 2" in outcome.reason
+
+
+def test_a_second_document_giving_the_same_figure_confirms_a_reading_in_doubt():
+    """Product owner 2026-12-01: "read and compare, if you are able to sync, it becomes
+    stronger case"; "we should be able to arrive at excess discounts given.. that is bottom
+    line". A discount above its entitlement on an NDC that does not add up is judged when the
+    invoice, the Tally ledger or a credit note gives the same figure; another figure, the
+    booking form's offer or a second name of the NDC itself confirms nothing."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 3): Net Value printed Rs 12,10,000, its rows add up to Rs 11,46,000"}
+    ndc = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "25000.00",
+           "documentId": "doc-1"}
+
+    def judged(*others: dict) -> dict:
+        row = _d("ADDITIONAL_DISCOUNT", "5000", "25000.00", billed_from="statement", eligibility="ELIGIBLE",
+                 sources=[ndc, *others])
+        [item] = discount_variance_rows(_view([row], policy="ACCOUNT_STATEMENT"), doubt)
+        return item
+
+    assert judged()["status"] == dg.READING_IN_DOUBT
+    invoice = {"document": "Vehicle invoice", "documentType": "vehicle_invoice", "documentId": "inv-1"}
+    assert judged({**invoice, "amount": "25000.40"})["status"] == OVER
+    # the invoice prints the discount before GST as the NDC gives it
+    assert judged({**invoice, "amount": "32000.00", "printedBeforeGst": "25000.00"})["status"] == OVER
+    assert judged({"document": "Customer ledger (Tally)", "documentType": "customer_ledger_tally",
+                   "amount": "25000", "documentId": "led-1"})["status"] == OVER
+    # ADI-RD-261116-040: the invoice gives another figure -- still in doubt
+    assert judged({**invoice, "amount": "7000.00"})["status"] == dg.READING_IN_DOUBT
+    assert judged({"document": "Booking form", "documentType": "booking_form", "amount": "25000",
+                   "documentId": "bk-1"})["status"] == dg.READING_IN_DOUBT
+    assert judged({"document": "NDC", "documentType": "customer_ledger", "amount": "25000",
+                   "documentId": "doc-1"})["status"] == dg.READING_IN_DOUBT
+    # the judgment says what confirmed it
+    row = _d("ADDITIONAL_DISCOUNT", "5000", "25000.00", billed_from="statement", eligibility="ELIGIBLE",
+             sources=[ndc, {**invoice, "amount": "25000.00"}])
+    [item] = dg.assess([row], doubt)
+    assert item["status"] == dg.OVER and item["confirmedBy"] == "the Vehicle invoice gives the same figure"
+    assert dg.verdict_of(item)["confirmedBy"] == item["confirmedBy"]
+    # ... on every screen, beside the line
+    assert dg.verdict_of(item)["reason"] == "the NDC does not add up, but the Vehicle invoice gives the same figure"
+
+
+def test_an_invoice_whose_discounts_add_up_to_the_ndcs_confirms_every_line_of_it():
+    """UTK-RM-261030-007's shape: the NDC's Scheme Rs 18,000 and Other Rs 7,000, the invoice one
+    discount of Rs 25,000 set aside as not the NDC's own. One discount split differently on the
+    two documents: the readings agree."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 2): Net Value printed Rs 10,02,765, its rows add up to Rs 10,07,905"}
+
+    def ndc(amount: str) -> dict:
+        return {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": amount,
+                "documentId": "doc-1"}
+
+    def rows(invoiced: str) -> list[dict]:
+        scheme = _d("CASH_DISCOUNT", "18000", "18000", billed_from="statement", eligibility="ELIGIBLE",
+                    sources=[ndc("18000")])
+        dealer = _d("ADDITIONAL_DISCOUNT", "5000", "7000", billed_from="statement", eligibility="ELIGIBLE",
+                    sources=[ndc("7000")])
+        aside = {**_d("UNCLASSIFIED_DISCOUNT", None, invoiced, eligibility=None), "current": None,
+                 "flags": ["INVOICES_DISAGREE"],
+                 "sources": [{"document": "Vehicle invoice", "documentType": "vehicle_invoice", "amount": invoiced,
+                              "documentId": "inv-1"}]}
+        return [scheme, dealer, aside]
+
+    assert dg.total_confirmed_by(rows("25000.00")) == "Vehicle invoice"
+    by_key = {i["row"]["key"]: i for i in dg.assess(rows("25000.00"), doubt)}
+    assert by_key["ADDITIONAL_DISCOUNT"]["status"] == dg.OVER
+    assert by_key["ADDITIONAL_DISCOUNT"]["variance"] == Decimal(2000)
+    assert by_key["ADDITIONAL_DISCOUNT"]["confirmedBy"] == "the discounts on the Vehicle invoice add up to the NDC's"
+    # another total confirms nothing
+    assert dg.total_confirmed_by(rows("20000.00")) is None
+    by_key = {i["row"]["key"]: i for i in dg.assess(rows("20000.00"), doubt)}
+    assert by_key["ADDITIONAL_DISCOUNT"]["status"] == dg.READING_IN_DOUBT
+    # two invoices are never added together to make the NDC's total
+    two = rows("12500.00")
+    two.append({**two[-1], "key": "OTHER_SCHEME",
+                "sources": [{**two[-1]["sources"][0], "documentId": "inv-2"}]})
+    assert dg.total_confirmed_by(two) is None

@@ -265,10 +265,93 @@ def disagreeing_figures(row: dict[str, Any], amount: Decimal) -> Decimal | None:
     return ledger[0]
 
 
+# ── a second document giving the same figure confirms the reading (product owner 2026-12-01) ──
+# "read and compare, if you are able to sync, it becomes stronger case"; "essentially we should
+# be able to arrive at excess discounts given.. that is bottom line"; "i want minimal errors".
+# Until then a discount above its entitlement, read from an NDC whose rows do not give its
+# printed totals, was never judged, whatever the booking's other documents said. Live on 1 Dec
+# 2026, of 445 bookings whose standing NDC page gives a discount and does not prove itself, the
+# vehicle invoice prints the same discount on 118: line for line on 70, as one total on 48.
+# A second NDC page of another form giving the same figure was 3 bookings: not built.
+#
+# The reading of a line is confirmed, and the line judged as on a page that adds up, when
+#   * another document gives the same figure for the line: an invoice (GST-inclusive, or as it
+#     prints it before GST), the Tally ledger, a credit note (``confirmed_by``); or
+#   * the discounts one such document prints add up to the total of the lines the NDC gives
+#     (``total_confirmed_by``): one discount split differently on the two documents.
+# Within Rs 10, as two documents giving one benefit agree (uc03_p2_journey360). A document
+# giving another figure confirms nothing (ADI-RD-261116-040: the NDC's Rs 82,000 against the
+# invoice's Rs 27,000 stays in doubt). What the booking form offered is no second reading of
+# what was given.
+SAME_FIGURE_TOLERANCE = Decimal(10)
+
+
+def _second_document(source: dict[str, Any]) -> bool:
+    """A billing document (an invoice, a credit note) or the dealer's Tally ledger: not the
+    NDC / cost sheet / settlement the figure is read from under any of its names, not the
+    booking form's offer."""
+    kind = source.get("documentType")
+    if _norm_type(kind) in _STATEMENT_NORM:
+        return False
+    return _norm_type(kind) == _TALLY_NORM or _column_for(kind) == "billed"
+
+
+def _figures(source: dict[str, Any]) -> list[Decimal]:
+    """What the document gives: its amount, and what it prints before GST when kept."""
+    return [v for v in (_dec(source.get("amount")), _dec(source.get("printedBeforeGst"))) if v is not None]
+
+
+def confirmed_by(row: dict[str, Any], amount: Decimal) -> str | None:
+    """The second document that gives the same ``amount`` for this line, else None."""
+    return next((s.get("document") or s.get("documentType") for s in row.get("sources") or []
+                 if _second_document(s) and any(abs(v - amount) <= SAME_FIGURE_TOLERANCE for v in _figures(s))),
+                None)
+
+
+def _from_statement(row: dict[str, Any], amount: Decimal) -> bool:
+    return any(_norm_type(s.get("documentType")) in _STATEMENT_NORM and _dec(s.get("amount")) is not None
+               and (abs(_dec(s.get("amount")) - amount) <= 1 or s.get("total")) for s in row.get("sources") or [])
+
+
+def total_confirmed_by(discounts: list[dict[str, Any]]) -> str | None:
+    """The second document whose discounts add up to the total of the lines the NDC / cost
+    sheet gives, else None. Each document on its own: two invoices are never added."""
+    statement_total = Decimal(0)
+    for row in discounts:
+        if has_figure(row):
+            amount, _ = given(row)
+            if amount is not None and _from_statement(row, amount):
+                statement_total += amount
+    if statement_total <= 0:
+        return None
+    totals: dict[str, dict[str, Any]] = {}
+    for row in discounts:
+        for source in row.get("sources") or []:
+            # "checks": the same entry copied onto the line it checks -- counted on its own line.
+            if not _second_document(source) or source.get("checks") or not source.get("documentId"):
+                continue
+            amount = _dec(source.get("amount"))
+            if amount is None:
+                continue
+            entry = totals.setdefault(str(source["documentId"]), {
+                "document": source.get("document") or source.get("documentType"),
+                "amount": Decimal(0), "printed": Decimal(0), "allPrinted": True})
+            entry["amount"] += amount
+            printed = _dec(source.get("printedBeforeGst"))
+            entry["printed"] += printed or Decimal(0)
+            entry["allPrinted"] = entry["allPrinted"] and printed is not None
+    for entry in totals.values():
+        if abs(entry["amount"] - statement_total) <= SAME_FIGURE_TOLERANCE or (
+                entry["allPrinted"] and abs(entry["printed"] - statement_total) <= SAME_FIGURE_TOLERANCE):
+            return str(entry["document"])
+    return None
+
+
 def doubtful_reading(row: dict[str, Any], amount: Decimal, in_doubt: dict[str, str] | None) -> str | None:
     """Why the given ``amount`` cannot be trusted yet: every NDC / cost-sheet copy that
     gives it does not add up (``in_doubt``: document id -> why). None when one copy
-    giving it adds up, or none is in doubt."""
+    giving it adds up, or none is in doubt. (A second document may still confirm it:
+    ``confirmed_by`` / ``total_confirmed_by``.)"""
     if not in_doubt:
         return None
     # A statement's discount total this line makes up with others ("total") gives it too.
@@ -390,7 +473,9 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
     * ENTITLEMENT_UNKNOWN: no master to compare with (``unknown_reason``);
     * READING_IN_DOUBT: above the entitlement, but read from an NDC / cost sheet
       that does not add up (``in_doubt``, uc03_statement_totals.charges_in_doubt):
-      listed apart with why, never counted as excess (2026-11-17);
+      listed apart with why, never counted as excess (2026-11-17) -- unless a second
+      document gives the same figure, or the same total (``confirmedBy``, 2026-12-01):
+      the line is then judged like any other;
     * the consumer offer: cash above the scheme's cash offer is excess (product
       owner 2026-11-29). Only the part the NDC charges for and takes off -- the
       accessories the kit gives free, the free extended warranty (``charged``,
@@ -414,6 +499,7 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
     it counted), variance (the excess or the shortfall), kit, reason (and
     ifInhouse: the higher tier's allowance, on OVER_UNLESS_INHOUSE)."""
     in_kind_left = list(in_kind_available(discounts, charged))
+    total_by = total_confirmed_by(discounts) if in_doubt else None
     out: list[dict[str, Any]] = []
     for row in discounts:
         if not has_figure(row):
@@ -430,9 +516,16 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
         extra = amount - entitled_amount
         doubt = doubtful_reading(row, amount, in_doubt) if extra > LINE_TOLERANCE else None
         if doubt is not None:
-            out.append({**base, "status": READING_IN_DOUBT, "entitled": entitled_amount, "variance": extra,
-                        "reason": f"the NDC does not add up: {doubt}"})
-            continue
+            # The NDC does not prove this reading; a second document may (2026-12-01).
+            second = confirmed_by(row, amount)
+            if second is not None:
+                base = {**base, "confirmedBy": f"the {second} gives the same figure"}
+            elif total_by is not None:
+                base = {**base, "confirmedBy": f"the discounts on the {total_by} add up to the NDC's"}
+            else:
+                out.append({**base, "status": READING_IN_DOUBT, "entitled": entitled_amount, "variance": extra,
+                            "reason": f"the NDC does not add up: {doubt}"})
+                continue
         # The NDC decides (product owner 2026-11-15: "NDC should be the source
         # for all comparisons"): a Tally ledger giving another amount is shown
         # beside the row, never a status of its own.
@@ -462,9 +555,9 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
         covering = higher_tier_covering(row, amount) if extra > LINE_TOLERANCE else None
         if covering is not None:
             tier, allowance = covering
-            out.append({**base, "status": IF_NOT_INHOUSE, "entitled": entitled_amount, "variance": extra,
-                        "ifInhouse": allowance,
-                        "reason": f"within the grid's {_rupees(allowance)} if {_TIER_WORDS[tier]}"})
+            out.append(_confirmation_said({
+                **base, "status": IF_NOT_INHOUSE, "entitled": entitled_amount, "variance": extra,
+                "ifInhouse": allowance, "reason": f"within the grid's {_rupees(allowance)} if {_TIER_WORDS[tier]}"}))
             continue
         if extra > LINE_TOLERANCE:
             status = OVER
@@ -476,8 +569,17 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
             status = UNDER
         else:
             status = "WITHIN"
-        out.append({**base, "status": status, "entitled": entitled_amount, "variance": extra})
+        out.append(_confirmation_said({**base, "status": status, "entitled": entitled_amount, "variance": extra}))
     return out
+
+
+def _confirmation_said(item: dict[str, Any]) -> dict[str, Any]:
+    """The line's reason also says what confirmed a reading the NDC does not prove: the reason
+    is what every screen shows beside the line."""
+    if not item.get("confirmedBy"):
+        return item
+    said = f"the NDC does not add up, but {item['confirmedBy']}"
+    return {**item, "reason": f"{item['reason']}; {said}" if item.get("reason") else said}
 
 
 # ---------------------------------------------------------------- one verdict per line
@@ -531,6 +633,8 @@ def verdict_of(item: dict[str, Any]) -> dict[str, Any]:
         out["ifInhouse"] = _text(item["ifInhouse"])
     if item.get("ledger") is not None:
         out["ledger"] = _text(item["ledger"])
+    if item.get("confirmedBy"):
+        out["confirmedBy"] = item["confirmedBy"]
     if availed:
         out["schemeAvailed"] = {"cash": _text(availed["cash"]),
                                 "inKind": [{**t, "amount": _text(t["amount"])} for t in availed["inKind"]]}
