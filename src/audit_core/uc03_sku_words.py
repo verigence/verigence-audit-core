@@ -609,6 +609,13 @@ def identify(
         if fallback.status == "IDENTIFIED" and (fallback.row or {}).get("carried"):
             fallback.detail["carried"] = True
             return fallback
+        # A model the month's list does not print at all (December 2026: the dealer's EV
+        # workbook holds only the XUV 3XO EV tabs, so BE 6, XEV 9E, XEV 9S are carried at
+        # November's figure): its carried rows are all the book has of it, and they answer
+        # as the model did the month before -- a shortlist, an unknown word -- not "no model".
+        if result.status == "NO_MODEL" and fallback.status != "NO_MODEL":
+            fallback.detail["carried"] = True
+            return fallback
     return result
 
 

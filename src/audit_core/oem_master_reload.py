@@ -1853,6 +1853,10 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
 
     set_platform_super_admin_context(connection)
     set_tenant_context(connection, tenant_id)
+    # One transaction for the whole month (~25 min on the live Project, 1 Dec 2026), with
+    # long stretches of reading-by-reading comparison between statements: the database's
+    # 5-minute idle-in-transaction limit is lifted for this transaction only.
+    connection.execute(text("SET LOCAL idle_in_transaction_session_timeout = 0"))
     project = connection.execute(text(
         "SELECT p.oem_id, o.oem_code FROM auditcore.projects p JOIN auditcore.oems o ON o.oem_id = p.oem_id "
         "WHERE p.tenant_id = :t"), {"t": tenant_id}).mappings().one()
