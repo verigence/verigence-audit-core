@@ -264,6 +264,41 @@ _DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("ADDITIONAL_DISCOUNT", r"(OTHER DISCOUNT( ?\(IF ANY\))?|CASH DISCOUNT|ADDITIONAL DISCOUNT|DEALER DISCOUNT)( .*)?"),
     )
 )
+# The rows of the statement's own discount box ("Less: Discount", "Discount Details"). The box's
+# heading says they are discounts, so the dealer names each by one word; and a row of the box is
+# never a charge, whatever its word.
+#
+# Product owner 2026-12-01 ("discount 18000 and 5000 are coming ... total discount is showing only
+# 18000", "excess amount not shown"). Live, Utkal's cost-sheet form of the NDC on two MAXX HD
+# bookings: UTK-RM-261030-007's box read "Scheme 18,000 / Other 7,000" and UTK-RM-261030-009's
+# "Scheme 18,000 / Accessory 5,000". Only the long names were known ("Scheme Discount", "Other
+# Discount (if any)" on Utkal's account statement), so "Scheme" and "Other" were both counted as
+# the statement's other discount -- one line of Rs 25,000 with no entitlement to judge it by, so
+# no excess was shown -- and "Accessory" was read as the accessories charge: two amounts for one
+# charge, so the Rs 5,140 of accessories and the Rs 5,000 given against them both left the Deal.
+# A box row that repeats a named row of the form ("Scheme" beside "Scheme Discount", the same
+# amount) was counted a second time as the other discount. 79 NDC copies on 78 bookings read
+# differently for it on that day; against their own printed discount total 14 more of them add
+# up and none stops adding up.
+_BOXED_DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (key, re.compile(pattern)) for key, pattern in (
+        ("CASH_DISCOUNT", r"SCHEME"),
+        ("ADDITIONAL_DISCOUNT", r"OTHER"),
+        ("CORPORATE_PRIVILEGE", r"CORPORATE"),
+        (FREE_ACCESSORIES_KEY, r"ACCESSOR(Y|IES)"),
+    )
+)
+
+
+def discount_named(label: str, *, boxed: bool = False) -> str | None:
+    """The benefit a discount row names; ``boxed`` for a row of the statement's discount box,
+    which may name it by one word. None when no benefit type has the name."""
+    named = next((key for key, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
+    if named is None and boxed:
+        named = next((key for key, pattern in _BOXED_DISCOUNTS if pattern.fullmatch(label)), None)
+    return named
+
+
 # Aditya's form prints "Cash" among its payment rows, and the dealer writes on the row what it
 # is. Written as a benefit it is not money received (live 2026-11-29, the rows read as payments
 # across 1,231 NDCs: "Cash Bonus" 2, "Cash CR Note" 1, "Cash Dealer Discount" 1, "Cash Cash
@@ -783,7 +818,9 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             out.free_rows.append({"key": "accessories_cost", "label": label, "amount": amount, "free": None,
                                   "side": side[0], "asValue": True})
             continue
-        charge = next((k for k, pattern in _CHARGES if pattern.fullmatch(label)), None)
+        # A row of the discount box is a discount whatever its word: never a charge.
+        boxed = bool(row.get("discount_detail"))
+        charge = None if boxed else next((k for k, pattern in _CHARGES if pattern.fullmatch(label)), None)
         if charge == "other_charges" and _ADDED_KIT.search(label):
             # A kit written into another row of the Offer Letter ("PERMIT Add
             # Boss kit 18,398" beside "ACCESSORIES Free 30,000": the kit costs
@@ -794,7 +831,7 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
         if charge is not None:
             give("COMMERCIAL", charge, amount, _other_charge_row(label) if charge == "other_charges" else "")
             continue
-        discount = next((k for k, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
+        discount = discount_named(label, boxed=boxed)
         if discount is not None and _CHARGER_ADJUSTMENT.fullmatch(label):
             # "CASH DISCOUNT (11.2kw Charger Stock In)" Rs 71,429 (ADI-BM-261114-008,
             # recheck 2026-11-14): the charger's value settled with the customer,
@@ -804,7 +841,7 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
         if discount is not None:
             give("DISCOUNT", discount, amount)
             continue
-        if row.get("discount_detail"):
+        if boxed:
             # Printed among the statement's discounts under a name no benefit
             # type matches ("Loyalty Govt Corporate", "Accessory MR"): a
             # discount all the same, counted as the statement's other discount.
@@ -2074,17 +2111,14 @@ def _discount_detail_rows(fields: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     existing = line_rows(fields.get("line_items"))
 
-    def benefit(label: str) -> str | None:
-        return next((k for k, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
-
-    taken = {(benefit(_label(r.get("particulars_raw"))) or _label(r.get("particulars_raw")),
+    taken = {(discount_named(_label(r.get("particulars_raw"))) or _label(r.get("particulars_raw")),
               _amount(r.get("credit_amount")) or _amount(r.get("debit_amount"))) for r in existing}
     out = []
     for detail in details:
         label, amount = _label(detail.get("label") or detail.get("name")), _amount(detail.get("amount"))
         if not label or amount is None or amount == 0:
             continue
-        if ((benefit(label) or label), abs(amount)) in taken:
+        if ((discount_named(label, boxed=True) or label), abs(amount)) in taken:
             continue
         out.append({"particulars_raw": detail.get("label") or detail.get("name"), "credit_amount": abs(amount),
                     "discount_detail": True})
