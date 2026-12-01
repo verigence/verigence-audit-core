@@ -1,0 +1,107 @@
+name: One-shot December masters (live worker job, writes on -commit)
+
+# MASTER_RELOAD "-december" (PR #996): the December dealer discount grid and consumer
+# bulletin from 1 Dec, the other masters continued, every Journey priced from 1 Dec
+# re-priced. A dry run with a label without "-commit". Prints the job's checks and counts.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/run-december-masters]
+    paths:
+      - '.github/workflows/one-shot-december-masters.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  december:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      TAG: 2026-12-01-december
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install 'psycopg[binary]>=3.2,<4'
+          npm install --global @railway/cli@5.70.0
+      - name: Reach the live database
+        shell: bash
+        run: |
+          set -euo pipefail
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          url="$(python - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  print(value)
+                  break
+          PY
+          )"
+          rm -f /tmp/vars.json
+          test -n "$url"
+          echo "::add-mask::$url"
+          echo "DB=$url" >> "$GITHUB_ENV"
+      - name: Enqueue MASTER_RELOAD and wait for it
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, time, psycopg
+          tag = os.environ["TAG"]
+          with psycopg.connect(os.environ["DB"], autocommit=True) as c:
+              print("SCHEMA", c.execute("SELECT version_num FROM alembic_version").fetchone())
+              done = c.execute("SELECT job_id, status FROM auditcore.p2_worker_jobs WHERE job_kind='MASTER_RELOAD' AND tag=%s",
+                               (tag,)).fetchone()
+              if done:
+                  job_id = done[0]
+                  print("ALREADY", done[1])
+              else:
+                  job_id = c.execute("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+                                     "VALUES ('MASTER_RELOAD', %s, '{}', 'claude-github-actions') RETURNING job_id",
+                                     (tag,)).fetchone()[0]
+                  print("ENQUEUED", tag)
+              for _ in range(690):
+                  status, detail = c.execute("SELECT status, detail FROM auditcore.p2_worker_jobs WHERE job_id=%s",
+                                             (job_id,)).fetchone()
+                  if status in ("DONE", "FAILED"):
+                      break
+                  time.sleep(10)
+              print("STATUS", status)
+              try:
+                  results = json.loads(detail or "[]")
+              except ValueError:
+                  print("DETAIL", (detail or "")[:3000])
+                  raise SystemExit(0)
+              names = dict(c.execute("SELECT tenant_id, project_name FROM auditcore.projects").fetchall())
+              for r in results:
+                  print("=" * 100)
+                  print("PROJECT", r.get("tenantId"), names.get(r.get("tenantId")), "|", r.get("status"), "|", r.get("error"))
+                  for chk in r.get("checks") or []:
+                      print("  ", "OK  " if chk["ok"] else "FAIL", chk["check"],
+                            "" if chk["ok"] else f"| expected {chk['expected']} | actual {json.dumps(chk['actual'], default=str)[:1500]}")
+                  for u in r.get("uploads") or []:
+                      print("  UPLOAD", u.get("kind"), u.get("file"), u.get("effectiveFrom"), "published", u.get("published"),
+                            "tombstoned", u.get("tombstoned"), "stored", u.get("stored"))
+                      for x in (u.get("unresolvedVariants") or []):
+                          print("     not applied:", x.get("row"), x.get("models"), x.get("variantTexts"))
+                  print("  CONTINUED", r.get("continuedSchemes"))
+                  print("  NO GRID LINE", r.get("modelsWithoutGridLine"))
+                  for g in r.get("gridByModel") or []:
+                      print("  GRID", g.get("model"), "|", g.get("line"), "|", g.get("tiers"), "| earlier grid" if g.get("fromPreviousGrid") else "")
+                  ch = r.get("consumerChanges") or {}
+                  for k in ("gained", "lost", "changed"):
+                      print(f"  CONSUMER {k}: {len(ch.get(k) or [])}")
+                      for x in (ch.get(k) or [])[:200]:
+                          print("     ", x)
+                  print("  REPRICE", r.get("reprice"))
+          PY
