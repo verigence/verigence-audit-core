@@ -32,7 +32,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install 'psycopg[binary]>=3.2,<4'
-          python -m pip install --quiet .
+          python -m pip install --quiet -e .
       - name: Reach the live database
         # Railway's GraphQL API, not the CLI: the CLI's binary download from GitHub releases
         # failed on 1 Dec 2026 ("jwt:expired"). Same token, same read of the service variables.
@@ -96,6 +96,11 @@ jobs:
                                         "WHERE reload_tag LIKE '2026-12-01%' ORDER BY 1, 2")).all():
                   print("RUN", tuple(row))
           tenant = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"
+          import time, logging
+          with engine.connect() as c:
+              print("TIMEOUTS", c.execute(text("SELECT current_setting('statement_timeout'), "
+                    "current_setting('idle_in_transaction_session_timeout')")).one())
+          t0 = time.time()
           connection = engine.connect()
           tx = connection.begin()
           try:
@@ -114,6 +119,7 @@ jobs:
           except Exception:
               traceback.print_exc()
           finally:
+              print("SECONDS", round(time.time() - t0))
               tx.rollback()
               connection.close()
           PY
