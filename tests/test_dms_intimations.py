@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -81,11 +81,33 @@ def setup():
         delete_tenant_data(engine, journey.tenant_id)
 
 
-def _today() -> date:
-    """Today as the Project counts it (its time zone, Asia/Kolkata here), the day the DMS code
-    works by (uc03_p2_dms_dumps._today). Not the database's CURRENT_DATE: that is the UTC day,
-    one day behind from 00:00 to 05:30 IST, when a report "for today" then found no dump."""
+def _real_today() -> date:
+    """Today as the Project counts it (its time zone, Asia/Kolkata here). Not the database's
+    CURRENT_DATE: that is the UTC day, one day behind from 00:00 to 05:30 IST."""
     return datetime.now(UTC).astimezone(ZoneInfo("Asia/Kolkata")).date()
+
+
+def _today() -> date:
+    """The day these tests run as. In a month's first days the dumps here (filed under the month
+    of two days back) would date their rows outside their own period -- every test failed on
+    1 Dec 2026 -- so then the tests run as the last day of the month before."""
+    today = _real_today()
+    return today if today.day >= 4 else today.replace(day=1) - timedelta(days=1)
+
+
+@pytest.fixture(autouse=True)
+def pinned_clock(monkeypatch):
+    """The DMS code's own clock pinned to the tests' day, in every module that reads it."""
+    import audit_core.uc03_p2_dates as dates_module
+
+    day = _today()
+    for module in ("uc03_p2_dms_dumps", "uc03_p2_dms_intimations", "uc03_p2_dms_reports",
+                   "uc03_p2_dms_outlet_report", "uc03_p2_dms_field_sync", "uc03_p2_delivery_dates"):
+        loaded = __import__(f"audit_core.{module}", fromlist=["_today"])
+        if hasattr(loaded, "_today"):
+            monkeypatch.setattr(loaded, "_today", lambda *_args, **_kwargs: day)
+    monkeypatch.setattr(dates_module, "programme_today", lambda *_args, **_kwargs: day)
+    return day
 
 
 def _dump(s, kind: str, rows: list[dict], back: int = 0) -> str:

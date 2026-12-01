@@ -19,7 +19,12 @@ from uuid import uuid4
 from openpyxl import load_workbook
 from p2_support import add_evidence, add_extracted_field, add_page
 from sqlalchemy import text
-from test_dms_intimations import _dump, _today, setup  # noqa: F401 -- the fixture
+from test_dms_intimations import (  # noqa: F401 -- the fixtures
+    _dump,
+    _today,
+    pinned_clock,
+    setup,
+)
 
 from audit_core import uc03_p2_dms_dumps as dumps
 from audit_core.db import set_tenant_context

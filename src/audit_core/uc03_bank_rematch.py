@@ -43,7 +43,9 @@ def _dealers(connection: Connection, tenant_id: str, only: list[str]) -> list[di
             SELECT DISTINCT CAST(s.dealer_id AS text) AS dealer_id, d.dealer_name
             FROM auditcore.p2_bank_statements s
             JOIN auditcore.dealers d ON d.tenant_id = s.tenant_id AND d.dealer_id = s.dealer_id
-            WHERE s.tenant_id = :t AND s.status = 'ACTIVE'
+            WHERE s.tenant_id = :t
+            -- every dealership with a statement on file, current or not: one whose last statement
+            -- was replaced or retired has its old verdicts cleared (2026-12-01, Utkal)
             ORDER BY d.dealer_name
         """),
         {"t": tenant_id},
