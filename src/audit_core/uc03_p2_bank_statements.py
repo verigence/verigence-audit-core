@@ -1546,6 +1546,188 @@ def export_bank_statement_report(
         headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+# --------------------------------------------------------------------------- not verified, for given dates
+
+NO_STATEMENT = "NO_STATEMENT"
+_WHY = {**OUTCOME_LABELS, NO_STATEMENT: "No bank statement on file for this date"}
+
+
+def not_verified(connection: Connection, *, tenant_id: str, dealers: list[dict[str, Any]], first: date,
+                 last: date) -> dict[str, Any]:
+    """Every receipt dated within the dates and what the bank shows for it, all statements on
+    file together (product owner 2026-12-01: statements come daily; one report over them). A
+    receipt is verified when found in the bank; the rest say why not -- not found, a gateway /
+    POS settlement, cash, several possible credits, or no statement for its date."""
+    receipts_out: list[dict[str, Any]] = []
+    credits_out: list[dict[str, Any]] = []
+    summary: list[dict[str, Any]] = []
+    for dealer in dealers:
+        dealer_id = dealer["dealerId"]
+        receipts = _receipts(connection, tenant_id, dealer_id, first, last)
+        verdicts = {r["receipt_key"]: r for r in connection.execute(
+            text("SELECT receipt_key, outcome, match_basis, note FROM auditcore.p2_bank_receipt_matches "
+                 "WHERE tenant_id = :t AND dealer_id = CAST(:d AS uuid) AND is_current"),
+            {"t": tenant_id, "d": dealer_id}).mappings()}
+        journeys = {str(r["journey_id"]): r for r in connection.execute(
+            text("""
+                SELECT j.journey_id, j.journey_reference, COALESCE(c.legal_name, c.display_name) AS customer,
+                       o.outlet_name, b.status AS bank_status
+                FROM auditcore.journeys j
+                LEFT JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
+                LEFT JOIN auditcore.dealer_outlets o ON o.tenant_id = j.tenant_id AND o.outlet_id = j.outlet_id
+                LEFT JOIN auditcore.p2_journey_bank_status b ON b.tenant_id = j.tenant_id AND b.journey_id = j.journey_id
+                WHERE j.tenant_id = :t AND j.journey_id = ANY(CAST(:ids AS uuid[]))
+            """),
+            {"t": tenant_id, "ids": sorted({r.journey_id for r in receipts})}).mappings()} if receipts else {}
+        tally: dict[str, list[Decimal]] = {}
+        for r in receipts:
+            verdict = verdicts.get(r.key)
+            outcome = verdict["outcome"] if verdict else NO_STATEMENT
+            entry = tally.setdefault(outcome, [Decimal(0), Decimal(0)])
+            entry[0] += 1
+            entry[1] += r.amount
+            j = journeys.get(r.journey_id, {})
+            receipts_out.append({
+                "dealerName": dealer["dealerName"], "outletName": j.get("outlet_name"),
+                "journeyId": r.journey_id, "journeyReference": j.get("journey_reference"),
+                "customerName": j.get("customer"), "receiptNumber": r.number, "receiptDate": r.receipt_date,
+                "amount": r.amount, "mode": r.method or r.mode, "reference": r.reference,
+                "outcome": outcome, "why": _WHY.get(outcome, outcome),
+                "basis": BASIS_LABELS.get(verdict["match_basis"], verdict["match_basis"]) if verdict else None,
+                "note": verdict["note"] if verdict else None,
+            })
+        credits = connection.execute(
+            text("""
+                SELECT t.txn_date, t.amount, t.narration, t.credit_kind, s.bank_name, s.account_number
+                FROM auditcore.p2_bank_statement_txns t
+                JOIN auditcore.p2_bank_statements s ON s.tenant_id = t.tenant_id AND s.statement_id = t.statement_id
+                WHERE t.tenant_id = :t AND s.dealer_id = CAST(:d AS uuid) AND s.status = 'ACTIVE'
+                  AND t.direction = 'CR' AND t.duplicate_of IS NULL AND t.outcome = 'UNIDENTIFIED'
+                  AND t.txn_date BETWEEN :f AND :l
+                ORDER BY t.txn_date, t.amount DESC
+            """),
+            {"t": tenant_id, "d": dealer_id, "f": first, "l": last}).mappings().all()
+        for c in credits:
+            credits_out.append({"dealerName": dealer["dealerName"], "date": c["txn_date"], "amount": c["amount"],
+                                "bank": c["bank_name"], "account": c["account_number"], "narration": c["narration"],
+                                "kind": KIND_LABELS.get(c["credit_kind"], c["credit_kind"])})
+        mine = [x for x in receipts_out if x["dealerName"] == dealer["dealerName"]]
+        by_journey: dict[str, list[dict[str, Any]]] = {}
+        for x in mine:
+            by_journey.setdefault(x["journeyId"], []).append(x)
+        summary.append({
+            "dealerName": dealer["dealerName"], "receipts": len(receipts),
+            "amount": sum((r.amount for r in receipts), Decimal(0)),
+            "outcomes": {k: {"count": v[0], "amount": v[1]} for k, v in tally.items()},
+            "journeys": len(by_journey),
+            "journeysVerified": sum(1 for rs in by_journey.values() if all(x["outcome"] == br.MATCHED for x in rs)),
+            "creditsNotIdentified": len(credits), "creditsNotIdentifiedAmount": sum(
+                (c["amount"] for c in credits), Decimal(0)),
+        })
+    journeys_out: list[dict[str, Any]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for x in receipts_out:
+        grouped.setdefault(x["journeyId"], []).append(x)
+    for rs in grouped.values():
+        left = [x for x in rs if x["outcome"] != br.MATCHED]
+        if not left:
+            continue
+        first_row = rs[0]
+        why = {}
+        for x in left:
+            why[x["why"]] = why.get(x["why"], 0) + 1
+        journeys_out.append({
+            "dealerName": first_row["dealerName"], "outletName": first_row["outletName"],
+            "journeyId": first_row["journeyId"], "journeyReference": first_row["journeyReference"],
+            "customerName": first_row["customerName"], "receipts": len(rs),
+            "amount": sum((x["amount"] for x in rs), Decimal(0)),
+            "verified": sum((x["amount"] for x in rs if x["outcome"] == br.MATCHED), Decimal(0)),
+            "notVerified": sum((x["amount"] for x in left), Decimal(0)), "notVerifiedReceipts": len(left),
+            "why": "; ".join(f"{k} ({v})" for k, v in sorted(why.items())),
+        })
+    journeys_out.sort(key=lambda x: (x["dealerName"] or "", -x["notVerified"]))
+    return {"from": first, "to": last, "summary": summary, "journeys": journeys_out,
+            "receipts": sorted([x for x in receipts_out if x["outcome"] != br.MATCHED],
+                               key=lambda x: (x["dealerName"] or "", x["receiptDate"] or first, x["journeyReference"] or "")),
+            "creditsNotIdentified": credits_out}
+
+
+def build_not_verified_workbook(report: dict[str, Any]) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    workbook = Workbook()
+    bold, head = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="161616")
+
+    def sheet(title: str, columns: list[str], rows: list[list[Any]], first: bool = False) -> None:
+        ws = workbook.active if first else workbook.create_sheet()
+        ws.title = title
+        ws.append(columns)
+        for cell in ws[1]:
+            cell.font, cell.fill = bold, head
+        for row in rows:
+            ws.append([float(v) if isinstance(v, Decimal) else v for v in row])
+        ws.freeze_panes = "A2"
+        for column in ws.columns:
+            width = max((len(str(c.value)) for c in column if c.value is not None), default=8)
+            ws.column_dimensions[column[0].column_letter].width = min(max(width + 2, 10), 60)
+
+    order = [br.MATCHED, br.NOT_FOUND, br.CARD, br.CASH, br.AMBIGUOUS, br.OUTSIDE_DATES, NO_STATEMENT]
+    sheet("Summary", ["Dealership", "Receipts dated", "Amount"] + [f"{_WHY[o]} (receipts)" for o in order]
+          + [f"{_WHY[o]} (Rs)" for o in order] + ["Journeys", "Journeys fully verified", "Journeys not verified",
+                                                   "Bank credits not identified", "Their amount (Rs)"],
+          [[s["dealerName"], s["receipts"], s["amount"]]
+           + [s["outcomes"].get(o, {}).get("count", 0) for o in order]
+           + [s["outcomes"].get(o, {}).get("amount", 0) for o in order]
+           + [s["journeys"], s["journeysVerified"], s["journeys"] - s["journeysVerified"], s["creditsNotIdentified"],
+              s["creditsNotIdentifiedAmount"]] for s in report["summary"]], first=True)
+    sheet("Journeys not verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipts dated", "Amount (Rs)",
+                                    "Verified (Rs)", "Not verified (Rs)", "Receipts not verified", "Why"],
+          [[j["dealerName"], j["outletName"], j["journeyReference"], j["customerName"], j["receipts"], j["amount"],
+            j["verified"], j["notVerified"], j["notVerifiedReceipts"], j["why"]] for j in report["journeys"]])
+    sheet("Receipts not verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipt no.", "Receipt date",
+                                    "Amount (Rs)", "Mode", "Reference / UTR", "Why", "Note"],
+          [[r["dealerName"], r["outletName"], r["journeyReference"], r["customerName"], r["receiptNumber"],
+            r["receiptDate"], r["amount"], r["mode"], r["reference"], r["why"], r["note"]] for r in report["receipts"]])
+    sheet("Bank credits not identified", ["Dealership", "Date", "Amount (Rs)", "Bank", "Account", "Narration",
+                                          "Read as"],
+          [[c["dealerName"], c["date"], c["amount"], c["bank"], c["account"], c["narration"], c["kind"]]
+           for c in report["creditsNotIdentified"]])
+    out = io.BytesIO()
+    workbook.save(out)
+    return out.getvalue()
+
+
+@router.get("/bank-statements/not-verified/file")
+def export_not_verified(
+    tenant_id: str,
+    principal: Annotated[HumanPrincipal, Depends(get_human_principal)],
+    client: Annotated[SecurityAuthorizationClient, Depends(get_security_authorization_client)],
+    connection: Annotated[Connection, Depends(get_connection)],
+    from_: Annotated[date, Query(alias="from")],
+    to: date,
+    dealerId: UUID | None = None,
+) -> StreamingResponse:
+    """Excel: the Journeys whose receipts dated within the dates are not all found in the bank,
+    every such receipt with why, and the bank credits of those dates no receipt explains -- all
+    statements on file together."""
+    held = _access(connection, tenant_id, principal, client)
+    if to < from_:
+        raise HTTPException(status_code=422, detail="The end date is before the start date.")
+    if (to - from_).days > 92:
+        raise HTTPException(status_code=422, detail="Choose at most three months.")
+    dealers = _dealers(connection, tenant_id, principal.subject, "ADMIN" in held)
+    if dealerId is not None:
+        dealers = [d for d in dealers if d["dealerId"] == str(dealerId)]
+        if not dealers:
+            raise HTTPException(status_code=403, detail="That dealership is not one you cover.")
+    report = not_verified(connection, tenant_id=tenant_id, dealers=dealers, first=from_, last=to)
+    name = f"Bank-Not-Verified_{from_:%Y-%m-%d}_to_{to:%Y-%m-%d}.xlsx"
+    return StreamingResponse(io.BytesIO(build_not_verified_workbook(report)), media_type=(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 # --------------------------------------------------------------------------- the Journey's own view
 
 def journey_bank_matches(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, dict[str, Any]]:
