@@ -29,8 +29,8 @@ jobs:
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
       KIND: PAGE_IMAGES
-      LABEL: ndc-page-stands-papers-5
-      REPORTS: 'UTK-RM-261124-002:1'
+      LABEL: ndc-page-stands-papers-6
+      REPORTS: 'UTK-SU-261020-006:27'
     steps:
       - uses: actions/setup-python@v5
         with:
