@@ -270,12 +270,19 @@ def disagreeing_figures(row: dict[str, Any], amount: Decimal) -> Decimal | None:
 # be able to arrive at excess discounts given.. that is bottom line"; "i want minimal errors".
 # Until then a discount above its entitlement, read from an NDC whose rows do not give its
 # printed totals, was never judged, whatever the booking's other documents said. Live on 1 Dec
-# 2026, of 1,104 bookings whose NDC gives a discount: the standing page's charges and discounts
-# give its printed totals on 807, and 20 print no total to check; of the other 277 the vehicle
-# invoice prints the same discount on 68 (the same line on 66, as one total on 2); 201 are
-# confirmed by nothing -- 195 of them print no discount total, and their invoice prints no
-# discount or another one. A second NDC page of another form giving the same figure was 3
-# bookings, and a page's own discount total proving its discount rows 8: not built.
+# 2026, of 1,099 bookings whose NDC gives a discount: the standing page's charges and discounts
+# give its printed totals on 796, and 20 print no total to check; of the other 283 the vehicle
+# invoice prints the same discount on 69 (the same line on 67, as one total on 2); 202 are
+# confirmed by nothing -- 196 of them print no discount total, and their invoice prints no
+# discount or another one. A page's own discount total proving its discount rows would be 12
+# more: not built.
+#
+# Two NDC pages on file that give one discount line different amounts do not agree either
+# (``pages_apart``; live, 16 of the 302 bookings with two or more NDC forms). UTK-SU-261020-006,
+# both pages looked at: the Vehicle Account Statement gives Other Discount Rs 7,000, the Final
+# Vehicle Accounts Statement was read Rs 9,000 -- with its accessories and both its totals
+# Rs 2,000 out the same way, so that page still adds up. The line is listed apart with both
+# amounts, like a reading the page's own totals do not prove.
 #
 # The reading of a line is confirmed, and the line judged as on a page that adds up, when
 #   * another document gives the same figure for the line: an invoice (GST-inclusive, or as it
@@ -348,6 +355,16 @@ def total_confirmed_by(discounts: list[dict[str, Any]]) -> str | None:
                 entry["allPrinted"] and abs(entry["printed"] - statement_total) <= SAME_FIGURE_TOLERANCE):
             return str(entry["document"])
     return None
+
+
+def pages_apart(row: dict[str, Any], in_doubt: dict[str, str] | None) -> str | None:
+    """The two amounts when another NDC page on file gives this line a different one
+    (``in_doubt``: "<document id>:<discount key>" -> the amounts), else None."""
+    if not in_doubt:
+        return None
+    return next((in_doubt[key] for s in row.get("sources") or []
+                 if _norm_type(s.get("documentType")) in _STATEMENT_NORM
+                 and (key := f"{s.get('documentId')}:{row.get('key')}") in in_doubt), None)
 
 
 def doubtful_reading(row: dict[str, Any], amount: Decimal, in_doubt: dict[str, str] | None) -> str | None:
@@ -475,7 +492,8 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
 
     * ENTITLEMENT_UNKNOWN: no master to compare with (``unknown_reason``);
     * READING_IN_DOUBT: above the entitlement, but read from an NDC / cost sheet
-      that does not add up (``in_doubt``, uc03_statement_totals.charges_in_doubt):
+      that does not add up, or given a different amount by another NDC page
+      (``in_doubt``, uc03_statement_totals.charges_in_doubt):
       listed apart with why, never counted as excess (2026-11-17) -- unless a second
       document gives the same figure, or the same total (``confirmedBy``, 2026-12-01):
       the line is then judged like any other;
@@ -518,16 +536,20 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
         entitled_amount = entitled(row)
         extra = amount - entitled_amount
         doubt = doubtful_reading(row, amount, in_doubt) if extra > LINE_TOLERANCE else None
+        doubt = f"the NDC does not add up: {doubt}" if doubt is not None else None
+        if doubt is None and extra > LINE_TOLERANCE:
+            apart = pages_apart(row, in_doubt)
+            doubt = f"the NDC's pages give different amounts: {apart}" if apart is not None else None
         if doubt is not None:
             # The NDC does not prove this reading; a second document may (2026-12-01).
             second = confirmed_by(row, amount)
             if second is not None:
-                base = {**base, "confirmedBy": f"the {second} gives the same figure"}
+                base = {**base, "confirmedBy": f"the {second} gives the same figure", "doubt": doubt}
             elif total_by is not None:
-                base = {**base, "confirmedBy": f"the discounts on the {total_by} add up to the NDC's"}
+                base = {**base, "confirmedBy": f"the discounts on the {total_by} add up to the NDC's", "doubt": doubt}
             else:
                 out.append({**base, "status": READING_IN_DOUBT, "entitled": entitled_amount, "variance": extra,
-                            "reason": f"the NDC does not add up: {doubt}"})
+                            "reason": doubt})
                 continue
         # The NDC decides (product owner 2026-11-15: "NDC should be the source
         # for all comparisons"): a Tally ledger giving another amount is shown
@@ -581,7 +603,7 @@ def _confirmation_said(item: dict[str, Any]) -> dict[str, Any]:
     is what every screen shows beside the line."""
     if not item.get("confirmedBy"):
         return item
-    said = f"the NDC does not add up, but {item['confirmedBy']}"
+    said = f"{str(item.get('doubt') or 'the NDC does not add up').split(':')[0]}, but {item['confirmedBy']}"
     return {**item, "reason": f"{item['reason']}; {said}" if item.get("reason") else said}
 
 

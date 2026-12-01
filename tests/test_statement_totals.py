@@ -362,8 +362,13 @@ def test_the_copies_whose_charges_do_not_add_up_are_in_doubt(monkeypatch):
              "difference": D(-50000)}]},
     ]
     monkeypatch.setattr(st, "copies_not_adding_up", lambda *a, **k: (2, copies))
+    monkeypatch.setattr(st, "pages_disagree_on_discounts", lambda *a, **k: {})
     doubt = st.charges_in_doubt(None, tenant_id="t", journey_id=None)
     assert list(doubt) == ["a"] and "Net Value printed Rs 12,10,000" in doubt["a"]
+    # with them, the discount lines two NDC pages give with different amounts (2026-12-01)
+    apart = {"c:ADDITIONAL_DISCOUNT": "Rs 9,000 on the page in use, Rs 7,000 on another"}
+    monkeypatch.setattr(st, "pages_disagree_on_discounts", lambda *a, **k: apart)
+    assert st.charges_in_doubt(None, tenant_id="t", journey_id=None) == {"a": doubt["a"], **apart}
 
 
 # ── which discounts an NDC gives after its net value (2026-11-29) ────────────

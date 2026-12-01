@@ -359,14 +359,25 @@ def charges_in_doubt(connection: Connection, *, tenant_id: str, journey_id: UUID
     id, with why. A discount read from such a copy is not judged as excess until the
     reading is corrected: the product owner's first sum, "all these values should add
     up as one sum" (2026-11-17). A PC's closure of the reading task does not change it:
-    a closure is not a reading."""
+    a closure is not a reading. With them, the discount lines two NDC forms give with
+    different amounts (2026-12-01)."""
     _, copies = copies_not_adding_up(connection, tenant_id=tenant_id, journey_id=journey_id)
     out: dict[str, str] = {}
     for copy in copies:
         charges = [d for d in copy["differences"] if d["total"] != "Total Receipts"]
         if charges:
             out[copy["documentId"]] = describe([{**copy, "differences": charges}])
+    # A discount line two NDC forms on file give with different amounts is in doubt too
+    # (product owner 2026-12-01, "read and compare"): "<document id>:<discount key>" -> the
+    # two amounts. Read by uc03_discount_given only; no document has such an id.
+    out.update(pages_disagree_on_discounts(connection, tenant_id=tenant_id, journey_id=journey_id))
     return out
+
+
+def pages_disagree_on_discounts(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, str]:
+    from audit_core.uc03_account_statement import discounts_pages_disagree_on
+
+    return discounts_pages_disagree_on(connection, tenant_id=tenant_id, journey_id=journey_id)
 
 
 def _rupees(value: Decimal) -> str:

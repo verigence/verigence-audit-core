@@ -98,3 +98,11 @@ def test_a_box_row_under_a_name_no_benefit_has_is_still_the_other_discount() -> 
     fields = {"line_items": [{"particulars_raw": "Vehicle cost", "debit_amount": 1100000}],
               "discount_details": [{"label": "Loyalty", "amount": 20000}, {"label": "Other", "amount": 7000}]}
     assert _read(fields).discounts == {"OTHER_SCHEME": D(20000), "ADDITIONAL_DISCOUNT": D(7000)}
+
+
+def test_merging_the_discount_box_twice_adds_nothing() -> None:
+    fields = {"line_items": [{"particulars_raw": "Vehicle cost", "debit_amount": 1011500}],
+              "discount_details": [{"label": "Scheme", "amount": 18000}, {"label": "Other", "amount": 7000}]}
+    merged = {**fields, "line_items": [*fields["line_items"], *module._discount_detail_rows(fields)]}
+    assert len(merged["line_items"]) == 3
+    assert module._discount_detail_rows(merged) == []

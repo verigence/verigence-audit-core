@@ -735,3 +735,72 @@ def test_an_invoice_whose_discounts_add_up_to_the_ndcs_confirms_every_line_of_it
     two.append({**two[-1], "key": "OTHER_SCHEME",
                 "sources": [{**two[-1]["sources"][0], "documentId": "inv-2"}]})
     assert dg.total_confirmed_by(two) is None
+
+
+def test_two_ndc_pages_giving_a_line_different_amounts_put_it_in_doubt():
+    """Product owner 2026-12-01 ("read and compare"). UTK-SU-261020-006, both pages looked at: the
+    Vehicle Account Statement gives Other Discount Rs 7,000, the Final Vehicle Accounts Statement
+    was read Rs 9,000 and still adds up. Which is right is a question for the paper: the line is
+    listed apart with both amounts, unless a second document gives the figure in use."""
+    from audit_core import uc03_discount_given as dg
+    from audit_core.uc03_p2_audit_rules import excess_discount
+
+    ndc = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "9000.00",
+           "documentId": "doc-1"}
+    apart = {"doc-1:ADDITIONAL_DISCOUNT": "Rs 9,000 on the page in use, Rs 7,000 on another"}
+
+    def row(*others: dict) -> dict:
+        return _d("ADDITIONAL_DISCOUNT", "5000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[ndc, *others])
+
+    [item] = dg.assess([row()], apart)
+    assert item["status"] == dg.READING_IN_DOUBT
+    assert item["reason"] == ("the NDC's pages give different amounts: Rs 9,000 on the page in use, "
+                              "Rs 7,000 on another")
+    # another line of the same page, or the same line of another booking's page, is untouched
+    [item] = dg.assess([row()], {"doc-1:CASH_DISCOUNT": "..."})
+    assert item["status"] == dg.OVER
+    [item] = dg.assess([row()], {"doc-9:ADDITIONAL_DISCOUNT": "..."})
+    assert item["status"] == dg.OVER
+    # the invoice gives the figure in use: judged, and the reason says so
+    invoice = {"document": "Vehicle invoice", "documentType": "vehicle_invoice", "documentId": "inv-1",
+               "amount": "9000.00"}
+    [item] = dg.assess([row(invoice)], apart)
+    assert item["status"] == dg.OVER
+    assert item["reason"] == "the NDC's pages give different amounts, but the Vehicle invoice gives the same figure"
+    # within its entitlement nothing is in question
+    within = _d("ADDITIONAL_DISCOUNT", "9000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                sources=[ndc])
+    [item] = dg.assess([within], apart)
+    assert item["status"] == dg.WITHIN
+
+    class _Facts:
+        def __init__(self) -> None:
+            self.sheet = _view([row()], invoice=False, price=None, policy="ACCOUNT_STATEMENT")
+            self.ndc_in_doubt = apart
+
+    outcome = excess_discount(_Facts())
+    assert outcome.outcome == "SKIPPED" and "the NDC's pages give different amounts" in outcome.reason
+
+
+def test_the_pages_that_disagree_on_a_discount_are_read_from_the_copies() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from audit_core import uc03_account_statement as statement
+
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    rows = [{"particulars_raw": "Vehicle cost", "debit_amount": 891000},
+            {"particulars_raw": "Scheme Discount", "credit_amount": 13000}]
+
+    def doc(name: str, other: int, minutes: int) -> tuple[dict, list[dict]]:
+        return ({"documentId": name, "evidenceId": name, "linkedAtUtc": now + timedelta(minutes=minutes), "fields": {}},
+                [*rows, {"particulars_raw": "Other Discount (if any)", "credit_amount": other}])
+
+    _, copies = statement.combine_statements([doc("final", 9000, 30), doc("first", 7000, 0)])
+    assert statement.pages_disagreeing(copies) == {
+        "final:ADDITIONAL_DISCOUNT": "Rs 9,000 on the page in use, Rs 7,000 on another"}
+    # pages that agree, and a line only one page gives, are no disagreement
+    _, copies = statement.combine_statements([doc("final", 7000, 30), doc("first", 7000, 0)])
+    assert statement.pages_disagreeing(copies) == {}
+    _, copies = statement.combine_statements([doc("final", 7000, 30), ({**doc("first", 0, 0)[0]}, rows)])
+    assert statement.pages_disagreeing(copies) == {}
