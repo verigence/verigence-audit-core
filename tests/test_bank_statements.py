@@ -482,3 +482,48 @@ def test_a_statement_of_another_dealerships_account_is_refused() -> None:
     assert holder_of_another_dealer("ADITYA CAR AUTOMOTIVES PVT LTD", "a", dealers) is None
     assert holder_of_another_dealer("SOME OTHER TRADERS", "u", dealers) is None
     assert holder_of_another_dealer(None, "u", dealers) is None
+
+
+def _workbook(sheets: dict[str, list[list]]) -> bytes:
+    from openpyxl import Workbook
+    book = Workbook()
+    book.remove(book.active)
+    for title, rows in sheets.items():
+        sheet = book.create_sheet(title)
+        for row in rows:
+            sheet.append(row)
+    out = io.BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def test_a_workbook_of_accounts_reads_a_statement_a_sheet_from_the_day_receipts_start() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    header = ["DATE", "VALUE DATE", "DESCRIPTION", "REF NO./CHEQUE NO.", "DEBIT", "CREDIT", "BALANCE"]
+    rows = [header,
+            [date(2023, 4, 1), date(2023, 4, 1), "BY TRANSFER-UPI/CR/1/OLD", "", None, 100.0, 100.0],
+            # 3 Oct typed day-first, stored by Excel as 10 Mar; the 25th, not a date to Excel, stays text
+            [date(2026, 3, 10), date(2026, 3, 10), "BY TRANSFER-UPI/CR/2/RAMESH", "", None, 21000.0, 21100.0],
+            ["25-10-2026", "25-10-2026", "BY TRANSFER-NEFT/3/SUNITA", "", None, 50000.0, 71100.0],
+            # 11 Nov stored as 11 Nov is no exchange: day and month alike
+            [date(2026, 11, 11), date(2026, 11, 11), "BY TRANSFER-UPI/CR/4/ANIL", "", None, 5000.0, 76100.0],
+            ["28-11-2026", "28-11-2026", "BY TRANSFER-UPI/CR/5/RAVI", "", None, 1000.0, 77100.0]]
+    data = _workbook({"SBI-788": rows, "AXIS-707": [header, ["15-10-2026", "15-10-2026", "NEFT/X", "", None, 9.0, 9.0]],
+                      "Notes": [["no table here"]]})
+    statements = read_statements(data, "ALL BANK.xlsx", since=date(2026, 9, 1))
+    assert [(s.account_number, s.bank_name) for s in statements] == [("SBI-788", "State Bank of India"),
+                                                                    ("AXIS-707", "Axis Bank")]
+    first = statements[0]
+    assert [t.txn_date for t in first.transactions] == [date(2026, 10, 3), date(2026, 10, 25), date(2026, 11, 11),
+                                                        date(2026, 11, 28)]
+    assert (first.period_from, first.period_to) == (date(2026, 10, 3), date(2026, 11, 28))
+    assert any("exchanged put right" in n for n in first.notes)
+
+
+def test_exchanged_dates_are_put_right_only_between_their_neighbours() -> None:
+    from audit_core.bank_statement_parsers import repaired_dates
+    assert repaired_dates([date(2025, 12, 30), date(2026, 11, 1), date(2026, 1, 14)]) == [
+        date(2025, 12, 30), date(2026, 1, 11), date(2026, 1, 14)]
+    # a date that fits where it stands stays, exchanged or not
+    assert repaired_dates([date(2026, 10, 20), date(2026, 10, 5), date(2026, 10, 25)]) == [
+        date(2026, 10, 20), date(2026, 10, 5), date(2026, 10, 25)]

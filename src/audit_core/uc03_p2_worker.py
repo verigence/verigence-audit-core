@@ -5599,6 +5599,11 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # with "-commit".
         from audit_core.uc03_dms_report_rebuild import run_dms_report_rebuild
         return run_dms_report_rebuild, (engine, tag, reports)
+    if kind == "BANK_RECONCILE":
+        # A dealership's receipts checked against its statements after an upload, off the
+        # request (2026-12-01): see uc03_p2_bank_statements.queue_reconcile. Kept as it runs.
+        from audit_core.uc03_p2_bank_statements import run_bank_reconcile
+        return run_bank_reconcile, (engine, tag, reports)
     if kind == "BANK_REMATCH":
         # The dealerships' current bank statements reconciled again after a reconciliation
         # rule changed (2026-11-17): see uc03_bank_rematch. A dry run (rolled back) unless the

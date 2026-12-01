@@ -49,8 +49,9 @@ from audit_core import bank_reconciliation as br
 from audit_core.bank_statement_parsers import (
     CREDIT,
     ScannedPdf,
+    Statement,
     StatementUnreadable,
-    read_statement,
+    read_statements,
     without_page_footer,
 )
 from audit_core.dependencies import get_connection, get_human_principal
@@ -826,27 +827,68 @@ def upload_bank_statement(
         raise HTTPException(status_code=422, detail="The file is larger than 20 MB.")
     name = (file.filename or "statement")[:300]
     try:
-        statement = read_statement(data, name)
+        statements = read_statements(data, name, since=_reconcilable_from(connection, tenant_id, str(dealerId)))
     except ScannedPdf as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except StatementUnreadable as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not statement.transactions or statement.period_from is None or statement.period_to is None:
+    statements = [st for st in statements if st.transactions and st.period_from and st.period_to]
+    if not statements:
         raise HTTPException(status_code=422, detail="No dated transactions were found in this statement.")
-    if statement.period_to < statement.period_from:
-        statement.period_from, statement.period_to = statement.period_to, statement.period_from
-    owner = holder_of_another_dealer(
-        statement.account_holder, str(dealerId),
-        [dict(r) for r in connection.execute(
-            text("SELECT CAST(dealer_id AS text) AS dealer_id, dealer_name FROM auditcore.dealers WHERE tenant_id = :t"),
-            {"t": tenant_id}).mappings()])
-    if owner:
-        raise HTTPException(status_code=422, detail=(
-            f"This statement is the account of {statement.account_holder}, which is {owner}'s, not this "
-            f"dealership's. Choose {owner} to upload it."))
+    dealers = [dict(r) for r in connection.execute(
+        text("SELECT CAST(dealer_id AS text) AS dealer_id, dealer_name FROM auditcore.dealers WHERE tenant_id = :t"),
+        {"t": tenant_id}).mappings()]
     today = _today(connection, tenant_id)
-    if statement.period_from > today + timedelta(days=1):
-        raise HTTPException(status_code=422, detail="The statement's period is in the future.")
+    for statement in statements:
+        if statement.period_to < statement.period_from:
+            statement.period_from, statement.period_to = statement.period_to, statement.period_from
+        owner = holder_of_another_dealer(statement.account_holder, str(dealerId), dealers)
+        if owner:
+            raise HTTPException(status_code=422, detail=(
+                f"This statement is the account of {statement.account_holder}, which is {owner}'s, not this "
+                f"dealership's. Choose {owner} to upload it."))
+        if statement.period_from > today + timedelta(days=1):
+            raise HTTPException(status_code=422, detail="The statement's period is in the future.")
+    by = principal.subject
+    by_name = _name_of(connection, principal.subject)
+    stored = [_store_statement(connection, tenant_id, str(dealerId), str(outletId) if outletId else None, st, name,
+                               by, by_name) for st in statements]
+    queue_reconcile(connection, tenant_id, str(dealerId), f"statement-{stored[0]}")
+    logger.info("bank_statement_uploaded", tenant_id=tenant_id, statements=[str(x) for x in stored],
+                transactions=sum(len(st.transactions) for st in statements))
+    detail = _read_statement(connection, tenant_id, stored[0])
+    detail["checking"] = True
+    detail["alsoRead"] = [{"statementId": str(sid), "account": st.account_number, "bankName": st.bank_name,
+                           "from": st.period_from.isoformat(), "to": st.period_to.isoformat(),
+                           "credits": sum(1 for t in st.transactions if t.direction == CREDIT)}
+                          for sid, st in zip(stored[1:], statements[1:])]
+    return detail
+
+
+def _reconcilable_from(connection: Connection, tenant_id: str, dealer_id: str) -> date | None:
+    """The first day a credit can be any receipt's: ten days before the dealership's earliest
+    receipt on file, and not before three months ahead of its first Journey (a misread receipt
+    date of years ago does not open the window). Rows before it are not loaded (2026-12-01: a
+    workbook of twelve accounts from 2023 on)."""
+    row = connection.execute(
+        text("""
+            SELECT min(p.receipt_date) AS first_receipt, min(j.created_at_utc)::date AS first_journey
+            FROM auditcore.journeys j
+            LEFT JOIN auditcore.payments p ON p.tenant_id = j.tenant_id AND p.journey_id = j.journey_id
+              AND p.status_source = 'EVIDENCE' AND p.receipt_date IS NOT NULL
+            WHERE j.tenant_id = :t AND j.dealer_id = CAST(:d AS uuid)
+        """),
+        {"t": tenant_id, "d": dealer_id},
+    ).mappings().first()
+    if not row or row["first_journey"] is None:
+        return None
+    floor = row["first_journey"] - timedelta(days=90)
+    first = row["first_receipt"] - timedelta(days=10) if row["first_receipt"] else floor
+    return max(first, floor)
+
+
+def _store_statement(connection: Connection, tenant_id: str, dealer_id: str, outlet_id: str | None,
+                     statement: Statement, name: str, by: str, by_name: str | None) -> UUID:
     statement_id = uuid4()
     # The same account and period again replaces the earlier upload (kept, not deleted).
     connection.execute(
@@ -856,8 +898,8 @@ def upload_bank_statement(
               AND COALESCE(account_number, '') = COALESCE(:a, '') AND period_from = :f AND period_to = :l
               AND COALESCE(CAST(outlet_id AS text), '') = COALESCE(:o, '')
         """),
-        {"t": tenant_id, "d": str(dealerId), "a": statement.account_number, "f": statement.period_from,
-         "l": statement.period_to, "o": str(outletId) if outletId else None},
+        {"t": tenant_id, "d": dealer_id, "a": statement.account_number, "f": statement.period_from,
+         "l": statement.period_to, "o": outlet_id},
     )
     credits = [t for t in statement.transactions if t.direction == CREDIT]
     debits = [t for t in statement.transactions if t.direction != CREDIT]
@@ -870,14 +912,13 @@ def upload_bank_statement(
             VALUES (:t, :id, :d, :o, :bank, :acct, :holder, :ifsc, :f, :l, :ob, :cb, :cc, :ct, :dc, :dt, :pct, :pdt,
               :chk, :fn, :fmt, :by, :byn)
         """),
-        {"t": tenant_id, "id": str(statement_id), "d": str(dealerId), "o": str(outletId) if outletId else None,
+        {"t": tenant_id, "id": str(statement_id), "d": dealer_id, "o": outlet_id,
          "bank": statement.bank_name, "acct": statement.account_number,
          "holder": statement.account_holder and statement.account_holder[:300], "ifsc": statement.ifsc,
          "f": statement.period_from, "l": statement.period_to, "ob": statement.opening_balance,
          "cb": statement.closing_balance, "cc": len(credits), "ct": statement.credit_total, "dc": len(debits),
          "dt": statement.debit_total, "pct": statement.printed_credit_total, "pdt": statement.printed_debit_total,
-         "chk": statement.check(), "fn": name, "fmt": statement.file_format, "by": principal.subject,
-         "byn": _name_of(connection, principal.subject)},
+         "chk": statement.check(), "fn": name, "fmt": statement.file_format, "by": by, "byn": by_name},
     )
     connection.execute(
         text("""
@@ -890,10 +931,39 @@ def upload_bank_statement(
           "tid": t.bank_txn_id, "a": t.amount, "dir": t.direction, "bal": t.balance}
          for n, t in enumerate(statement.transactions, start=1)],
     )
-    reconcile_dealer(connection, tenant_id=tenant_id, dealer_id=str(dealerId))
-    logger.info("bank_statement_uploaded", tenant_id=tenant_id, statement_id=str(statement_id),
-                bank=statement.bank_name, transactions=len(statement.transactions), check=statement.check())
-    return _read_statement(connection, tenant_id, statement_id)
+    return statement_id
+
+
+RECONCILE_JOB = "BANK_RECONCILE"
+
+
+def queue_reconcile(connection: Connection, tenant_id: str, dealer_id: str, label: str) -> None:
+    """The dealership's receipts checked against its statements by the worker, not in the
+    upload (2026-12-01: an upload that also reconciled ran past the 100 seconds the web waits,
+    HTTP 524). One waiting job a dealership is enough."""
+    waiting = connection.execute(
+        text("SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind = :k AND status = 'PENDING' "
+             "AND tag LIKE :prefix AND :d = ANY(reports) LIMIT 1"),
+        {"k": RECONCILE_JOB, "prefix": f"{tenant_id}:%", "d": dealer_id}).first()
+    if waiting is None:
+        connection.execute(
+            text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+                 "VALUES (:k, :tag, :reports, 'bank-upload')"),
+            {"k": RECONCILE_JOB, "tag": f"{tenant_id}:{label}", "reports": [dealer_id]})
+
+
+def run_bank_reconcile(engine: Any, tag: str, reports: list[str]) -> dict[str, Any]:
+    """The worker's side of queue_reconcile: each dealership listed, reconciled and kept."""
+    from audit_core.db import set_tenant_context
+
+    tenant_id = tag.split(":", 1)[0]
+    done = []
+    for dealer_id in reports or []:
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            reconcile_dealer(connection, tenant_id=tenant_id, dealer_id=str(dealer_id))
+        done.append(str(dealer_id))
+    return {"dealers": done}
 
 
 @router.post("/gateway-settlements", status_code=201)
@@ -926,23 +996,27 @@ def upload_gateway_settlement(
     except GatewayReportUnreadable as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     report_id = uuid4()
-    new = 0
-    for p in payments:
-        row = connection.execute(
+    known = {r[0] for r in connection.execute(
+        text("SELECT gateway_ref FROM auditcore.p2_gateway_txns WHERE tenant_id = :t AND gateway = :g "
+             "AND gateway_ref = ANY(:refs)"),
+        {"t": tenant_id, "g": PHONEPE, "refs": [p.gateway_ref for p in payments]})}
+    fresh = list({p.gateway_ref: p for p in payments if p.gateway_ref not in known}.values())
+    if fresh:
+        connection.execute(
             text("""
                 INSERT INTO auditcore.p2_gateway_txns (tenant_id, gateway, gateway_ref, report_id, dealer_id,
                   payment_type, txn_at, txn_date, amount, fee, net_amount, customer_name, masked_vpa, txn_utr,
                   settlement_date, settlement_utr, store_name, instrument)
                 VALUES (:t, :g, :ref, :r, :d, :pt, :at, :dt, :a, :fee, :net, :cn, :vpa, :utr, :sd, :su, :store, :ins)
                 ON CONFLICT (tenant_id, gateway, gateway_ref) DO NOTHING
-                RETURNING gateway_ref
             """),
-            {"t": tenant_id, "g": PHONEPE, "ref": p.gateway_ref, "r": str(report_id), "d": str(dealerId),
-             "pt": p.payment_type, "at": p.txn_at, "dt": p.txn_date, "a": p.amount, "fee": p.fee,
-             "net": p.net_amount, "cn": p.customer_name, "vpa": p.masked_vpa, "utr": p.txn_utr,
-             "sd": p.settlement_date, "su": p.settlement_utr, "store": p.store_name, "ins": p.instrument},
-        ).first()
-        new += row is not None
+            [{"t": tenant_id, "g": PHONEPE, "ref": p.gateway_ref, "r": str(report_id), "d": str(dealerId),
+              "pt": p.payment_type, "at": p.txn_at, "dt": p.txn_date, "a": p.amount, "fee": p.fee,
+              "net": p.net_amount, "cn": p.customer_name, "vpa": p.masked_vpa, "utr": p.txn_utr,
+              "sd": p.settlement_date, "su": p.settlement_utr, "store": p.store_name, "ins": p.instrument}
+             for p in fresh],
+        )
+    new = len(fresh)
     stores = sorted({p.store_name for p in payments if p.store_name})
     connection.execute(
         text("""
@@ -955,7 +1029,7 @@ def upload_gateway_settlement(
          "tot": sum((p.amount for p in payments), Decimal(0)), "new": new, "st": "; ".join(stores)[:2000] or None,
          "fn": name, "by": principal.subject, "byn": _name_of(connection, principal.subject)},
     )
-    reconcile_dealer(connection, tenant_id=tenant_id, dealer_id=str(dealerId))
+    queue_reconcile(connection, tenant_id, str(dealerId), f"gateway-{report_id}")
     logger.info("gateway_settlement_uploaded", tenant_id=tenant_id, report_id=str(report_id), payments=len(payments),
                 new=new)
     return next(r for r in _gateway_reports(connection, tenant_id, [str(dealerId)]) if r["reportId"] == str(report_id))
