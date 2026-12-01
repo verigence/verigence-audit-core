@@ -21,7 +21,7 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
-      TAG: 2026-12-01b-december
+      TAG: 2026-12-01c-december
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -29,17 +29,41 @@ jobs:
       - name: Install
         run: |
           python -m pip install 'psycopg[binary]>=3.2,<4'
-          npm install --global @railway/cli@5.70.0
       - name: Reach the live database
+        # Railway's GraphQL API, not the CLI: the CLI's binary download from GitHub releases
+        # failed on 1 Dec 2026 ("jwt:expired"). Same token, same read of the service variables.
         shell: bash
         run: |
           set -euo pipefail
-          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
-          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
           url="$(python - <<'PY'
-          import json
+          import json, os, urllib.request
           from urllib.parse import urlparse
-          v = json.load(open('/tmp/vars.json'))
+          token = os.environ["RAILWAY_API_TOKEN"]
+          def gql(query, variables, header):
+              req = urllib.request.Request("https://backboard.railway.com/graphql/v2",
+                  data=json.dumps({"query": query, "variables": variables}).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "verigence-one-shot", **header})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  body = json.load(r)
+              if body.get("errors"):
+                  raise RuntimeError(body["errors"])
+              return body["data"]
+          project = os.environ["PLATFORM_PROJECT_ID"]
+          data = None
+          for header in ({"Authorization": f"Bearer {token}"}, {"Project-Access-Token": token}):
+              try:
+                  data = gql("query($id: String!) { project(id: $id) { environments { edges { node { id name } } } "
+                             "services { edges { node { id name } } } } }", {"id": project}, header)
+                  break
+              except Exception as exc:  # the other header kind
+                  last = exc
+          if data is None:
+              raise SystemExit(f"Railway API: {last}")
+          env = next(e["node"]["id"] for e in data["project"]["environments"]["edges"] if e["node"]["name"] == "dev")
+          svc = next(e["node"]["id"] for e in data["project"]["services"]["edges"]
+                     if e["node"]["name"] == os.environ["AUDIT_SERVICE"])
+          v = gql("query($p: String!, $e: String!, $s: String!) { variables(projectId: $p, environmentId: $e, serviceId: $s) }",
+                  {"p": project, "e": env, "s": svc}, header)["variables"]
           for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
               value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
               host = (urlparse(value).hostname or '').lower()
@@ -48,7 +72,6 @@ jobs:
                   break
           PY
           )"
-          rm -f /tmp/vars.json
           test -n "$url"
           echo "::add-mask::$url"
           echo "DB=$url" >> "$GITHUB_ENV"
