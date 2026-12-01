@@ -21,7 +21,7 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
-      TAG: 2026-12-01e-december-commit
+      TAG: 2026-12-01f-december-commit
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -108,7 +108,7 @@ jobs:
               names = dict(c.execute("SELECT tenant_id, project_name FROM auditcore.projects").fetchall())
               for r in results:
                   print("=" * 100)
-                  print("PROJECT", r.get("tenantId"), names.get(r.get("tenantId")), "|", r.get("status"), "|", r.get("error"))
+                  print("PROJECT", r.get("tenantId"), names.get(r.get("tenantId")), "|", r.get("status"), "|", r.get("error"), "| already:", r.get("alreadyLoadedBy"))
                   for chk in r.get("checks") or []:
                       print("  ", "OK  " if chk["ok"] else "FAIL", chk["check"],
                             "" if chk["ok"] else f"| expected {chk['expected']} | actual {json.dumps(chk['actual'], default=str)[:1500]}")
