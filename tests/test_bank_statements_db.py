@@ -11,6 +11,7 @@ import io
 import json
 import os
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
@@ -337,3 +338,21 @@ def test_a_phonepe_receipt_is_found_in_the_bank_through_its_settlement(dealer):
     assert credits == [f"{settlement.statement_id}:{settlement.row_no}"]
     assert (settlement.outcome, settlement.match_basis) == ("MATCHED", "GATEWAY_SETTLEMENT")
     assert upload_report()["newPayments"] == 0  # the same payments again: kept once
+
+
+def test_the_not_verified_report_lists_the_journeys_and_receipts_of_the_dates(dealer):
+    _upload(dealer)
+    with dealer.engine.begin() as c:
+        _as_runtime(c, dealer.tenant_id)
+        report = bs.not_verified(c, tenant_id=dealer.tenant_id,
+                                 dealers=[{"dealerId": str(dealer.dealer_id), "dealerName": "Test Dealer"}],
+                                 first=date(2026, 11, 1), last=date(2026, 11, 30))
+    summary = report["summary"][0]
+    assert summary["receipts"] == 4 and summary["outcomes"]["MATCHED"]["count"] == 3
+    assert [r["why"] for r in report["receipts"]] == ["Not found in bank"]
+    assert [j["notVerified"] for j in report["journeys"]] == [Decimal("77777.00")]
+    assert summary["journeys"] - summary["journeysVerified"] == 1
+    book = bs.build_not_verified_workbook(report)
+    from openpyxl import load_workbook
+    assert load_workbook(io.BytesIO(book)).sheetnames == [
+        "Summary", "Journeys not verified", "Receipts not verified", "Bank credits not identified"]
