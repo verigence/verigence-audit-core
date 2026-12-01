@@ -1882,6 +1882,7 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
             "WHERE m.oem_id = :o"), {"o": project["oem_id"]}).scalar_one())
 
     standing_plan, standing_items = _book_items(connection, tenant_id, DEC_FROM)
+    sku_reading_notes: dict[str, Any] = {}
     skus_before = sku_count()
     path = DATA_DIR / DEC_PRICE_FILE
     content = path.read_bytes()
@@ -1955,8 +1956,30 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
         november_printed += [("SCORPIO N", v) for m, v in november_printed if m.upper() == "SCORPIO-N"]
         named = _readings_named(connection, tenant_id=tenant_id, old_version=standing_plan["price_list_version_id"],
                                 new_version=version_id, printed=november_printed)
-        check(f"the SKU resolver names the same SKU on both books for every reading ({named['readings']})",
-              not named["changed"], [], named["changed"][:40])
+        # What the December book changes that a deal will read: a printed name of the
+        # November list, or a reading of a booking priced from 1 Dec, whose answer
+        # (identified SKU, or status) moves. A shortlist that stays a shortlist with other
+        # rows (the CNG variants, BE 6's carried rows) and readings of bookings priced
+        # before 1 Dec (they keep the November book) are listed, not failed (1 Dec 2026).
+        december_refs = set(connection.execute(text(
+            "SELECT j.journey_reference FROM auditcore.journeys j JOIN auditcore.bookings b "
+            "ON b.tenant_id = j.tenant_id AND b.journey_id = j.journey_id "
+            "WHERE j.tenant_id = :t AND coalesce(b.pricing_effective_on, b.booking_date) >= :d"),
+            {"t": tenant_id, "d": DEC_FROM}).scalars().all())
+
+        def read_by_december(entry: dict[str, Any]) -> bool:
+            label = str(entry["reading"])
+            return label.startswith("printed ") or label.split(" ", 1)[0] in december_refs
+
+        moved = [e for e in named["changed"] if e["before"] != e["after"]]
+        check(f"the SKU resolver names the same SKU for every printed name and every reading of a booking "
+              f"priced from {DEC_FROM} ({named['readings']} readings)",
+              not [e for e in moved if read_by_december(e)], [], [e for e in moved if read_by_december(e)][:40])
+        sku_reading_notes = {
+            "shortlistChanged": [e for e in named["changed"] if e["before"] == e["after"]][:60],
+            "movedBeforeDecember": [e for e in moved if not read_by_december(e)][:60],
+            "nowCarried": named["nowCarried"][:60],
+        }
 
     # 2) the dealer discount grid, on its own lines
     path = DATA_DIR / DEC_GRID_FILE
@@ -2109,6 +2132,7 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
     return {"checks": checks, "passed": all(c["ok"] for c in checks), "uploads": uploads,
             "gridVersionId": summary["gridVersionId"], "gridByModel": by_model,
             "consumerChanges": consumer_changes, "continuedSchemes": continued_summary,
+            "skuReadings": sku_reading_notes if standing_plan is not None else None,
             "modelsWithoutGridLine": [r["model"] for r in by_model if not r["line"]]}
 
 
