@@ -271,3 +271,22 @@ def test_a_cng_variant_is_named_only_by_the_cng_word() -> None:
     assert named("AX5 CNG") == ("IDENTIFIED", "AX5 PM CNG MT")
     assert named("REVX EDGE(O) PM MT") == ("IDENTIFIED", "REVX EDGE(O) PM MT")
     assert named("REVX EDGE (O) PETROL CNG MT") == ("IDENTIFIED", "REVX EDGE(O) PM CNG MT")
+
+
+def test_a_model_the_month_does_not_print_answers_from_its_carried_rows() -> None:
+    """December 2026: the dealer's EV workbook holds only the XUV 3XO EV tabs, so XEV 9E
+    is carried at November's figure. Its readings answer as they did in November -- a
+    shortlist stays a shortlist, a full name is named -- never "no model"."""
+    rows = [_row("XEV 9E", v, fuel="ELECTRIC", category="BEV") for v in (
+        "XEV 9e THREE B79 R19 NCH", "XEV 9e THREE B79 R19 CH", "XEV 9e TWO B59 R19 NCH")]
+    rows.append(_row("XUV3XO", "AX5 PM MT", fuel="PETROL", transmission="MT"))
+
+    def read(book, variant):
+        result = identify(rows=book, model_text="XEV 9E", variant_text=variant, aliases=ALIASES)
+        return result.status, (result.row or {}).get("variant_name"), len(result.candidates or [])
+
+    carried = [{**r, "carried": True} if r["model_name"] == "XEV 9E" else r for r in rows]
+    for variant in ("THREE B79 R19 NCH", "THREE B79", "B99"):
+        assert read(carried, variant) == read(rows, variant), variant
+    assert read(carried, "THREE B79 R19 NCH")[0] == "IDENTIFIED"
+    assert read(carried, "THREE B79")[0] == "AMBIGUOUS"
