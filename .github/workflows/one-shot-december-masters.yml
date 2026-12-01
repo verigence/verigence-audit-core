@@ -21,18 +21,14 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
-      TAG: 2026-12-01c-december
+      TAG: 2026-12-01d-december
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: dev
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install
         run: |
           python -m pip install 'psycopg[binary]>=3.2,<4'
-          python -m pip install --quiet -e .
       - name: Reach the live database
         # Railway's GraphQL API, not the CLI: the CLI's binary download from GitHub releases
         # failed on 1 Dec 2026 ("jwt:expired"). Same token, same read of the service variables.
@@ -79,52 +75,7 @@ jobs:
           test -n "$url"
           echo "::add-mask::$url"
           echo "DB=$url" >> "$GITHUB_ENV"
-      - name: Why the live Project errored (rolled back, nothing written)
-        env:
-          APP_ENV: ci
-        shell: bash
-        run: |
-          python - <<'PY'
-          import json, os, traceback
-          from sqlalchemy import create_engine, text
-          from audit_core import oem_master_reload as r
-          url = os.environ["DB"].replace("postgresql://", "postgresql+psycopg://", 1)
-          engine = create_engine(url)
-          with engine.connect() as c:
-              for row in c.execute(text("SELECT reload_tag, tenant_id, mode, status, finished_at_utc, "
-                                        "left(summary::text, 300) FROM auditcore.oem_master_reload_runs "
-                                        "WHERE reload_tag LIKE '2026-12-01%' ORDER BY 1, 2")).all():
-                  print("RUN", tuple(row))
-          tenant = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"
-          import time, logging
-          with engine.connect() as c:
-              print("TIMEOUTS", c.execute(text("SELECT current_setting('statement_timeout'), "
-                    "current_setting('idle_in_transaction_session_timeout')")).one())
-          t0 = time.time()
-          connection = engine.connect()
-          tx = connection.begin()
-          try:
-              out = r.load_december_tenant(connection, tenant_id=tenant, tag="diag-december", store=False)
-              print("PASSED", out["passed"])
-              for chk in out["checks"]:
-                  if not chk["ok"]:
-                      print("FAIL", chk["check"], json.dumps(chk["actual"], default=str)[:1500])
-              try:
-                  json.dumps(out, default=str)
-                  print("SERIALISES")
-              except Exception:
-                  traceback.print_exc()
-              bad = [k for k, v in out.items() if "\\u0000" in json.dumps(v, default=str)]
-              print("NUL IN", bad)
-          except Exception:
-              traceback.print_exc()
-          finally:
-              print("SECONDS", round(time.time() - t0))
-              tx.rollback()
-              connection.close()
-          PY
       - name: Enqueue MASTER_RELOAD and wait for it
-        if: ${{ false }}
         shell: bash
         run: |
           python - <<'PY'
