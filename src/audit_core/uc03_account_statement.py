@@ -1576,6 +1576,34 @@ def _another_vehicle(copy: Copy, primary: Copy) -> bool:
     return max(mine, theirs) / min(mine, theirs) >= _ANOTHER_VEHICLE_RATIO
 
 
+# ── which copy stands was looked at again and left as it is (product owner 2026-12-01) ──
+# "cant you identify which pages for each dealership give you maximum information and use that
+# only, instead of doing first cum first serve"; "it should have all line items clearly
+# mentioned"; then "apply rules uniformly across all journeys"; "you decide which page will be
+# best as you have the full data.. i want minimal errors, or ... read and compare, if you are
+# able to sync, it becomes stronger case".
+#
+# Tried on every live booking that day (Mahindra Orissa: 1,504 with an NDC form, 302 of them
+# with two or more forms -- the only ones a choice can touch), and the changed bookings looked
+# at on paper. None of these is built:
+#   * "the page whose rows give its printed totals stands": 25 bookings change. A page that
+#     adds up may say less -- SHI-YK-261027-011's page of one row ("Exshowroom Price", the same
+#     figure as its Total Cost) would have taken the deal's discount away; SHI-YO-261127-013's
+#     Account Statement adds up with its discount box left empty, the Offer Letter beside it
+#     gives Rs 27,000. And a page can add up as misread: UTK-SU-261020-006's Final Vehicle
+#     Accounts Statement was read Accessories 7,000, Other Discount 9,000 and both totals
+#     9,07,900, where the paper says 5,000, 7,000 and 9,05,900 -- every figure Rs 2,000 out,
+#     and the sums still agree.
+#   * "the page stating most lines stands": 38 change; pages whose own totals disprove their
+#     reading take the place of pages that add up.
+#   * "a proven page that gives every row the newest gives": 17 change; of the three whose
+#     discount amounts moved and were looked at, UTK-RM-261124-002 went from the right
+#     Rs 5,000 to a misread Rs 500 and UTK-SU-261020-006 from the right Rs 7,000 to 9,000.
+# The standing page's charges are proven on 1,086 bookings as it is and on at most 1,102 under
+# any of these; the share of NDC discounts the vehicle invoice agrees with does not move. On
+# 397 bookings no page on file proves its charges, whichever stands. Which page stands is not
+# where the errors are; the pages are compared instead (uc03_discount_given: a second document
+# confirms a reading, two pages that disagree put it in doubt).
 def combine_copies(copies: list[Copy]) -> Combined:
     """Each figure from the copy that gives it (see the section comment)."""
     out = Combined()
@@ -1816,6 +1844,32 @@ def _copies_text(differences: list[dict[str, Any]]) -> str:
 
     return "; ".join(f"{d['label']}: {rupees(d['taken'])} taken, another copy {rupees(d['other'])}"
                      for d in differences)
+
+
+def discounts_pages_disagree_on(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, str]:
+    """The discount lines two NDC forms on file give with different amounts (beyond the price
+    tolerance), as ``"<standing document id>:<discount key>"`` -> what each page gives. The
+    standing page's amount is the Deal's, as before; which of the two is right is a question
+    for the paper (uc03_discount_given: such a line is not judged as excess unless a second
+    document gives the same figure)."""
+    documents = load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id)
+    forms = [(d, rows) for d in documents for rows in [line_rows(d["fields"].get("line_items"))]
+             if statement_kind(rows) == KIND_FORM]
+    if len(forms) < 2:
+        return {}
+    return pages_disagreeing(combine_statements(forms)[1])
+
+
+def pages_disagreeing(copies: Combined) -> dict[str, str]:
+    from audit_core.uc03_statement_totals import _rupees
+
+    out: dict[str, str] = {}
+    for difference in copies.differences:
+        if difference["kind"] != "DISCOUNT" or difference["taken"] is None or difference["other"] is None:
+            continue
+        out.setdefault(f"{difference['takenFrom']}:{difference['key']}",
+                       f"{_rupees(difference['taken'])} on the page in use, {_rupees(difference['other'])} on another")
+    return out
 
 
 def chosen_copies(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, dict[tuple[str, str], str]]:
@@ -2111,7 +2165,10 @@ def _discount_detail_rows(fields: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     existing = line_rows(fields.get("line_items"))
 
-    taken = {(discount_named(_label(r.get("particulars_raw"))) or _label(r.get("particulars_raw")),
+    # A row already merged from the box (load_ledger_documents) is named as a box row, so
+    # merging the same fields a second time adds nothing.
+    taken = {(discount_named(_label(r.get("particulars_raw")), boxed=bool(r.get("discount_detail")))
+              or _label(r.get("particulars_raw")),
               _amount(r.get("credit_amount")) or _amount(r.get("debit_amount"))) for r in existing}
     out = []
     for detail in details:
