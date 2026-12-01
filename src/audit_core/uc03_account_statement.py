@@ -1530,10 +1530,10 @@ class Copy:
     # the dealer's DMS printout of the deal: its ex-showroom in paise and its
     # "Scheme Discount" / "Corporate" before GST (see _pre_gst)
     pre_gst: bool = False
-    # the lines of the Deal this page states (lines_stated), and whether its rows give its
-    # own printed totals (NDC forms)
+    # NDC forms: the lines of the Deal this page states (lines_stated), and how far its own
+    # printed totals prove its reading (page_proof): its charges and discounts, then all of it
     stated: frozenset[str] = frozenset()
-    adds_up: bool = False
+    proof: tuple[int, int] = (0, 0)
 
 
 @dataclass
@@ -1546,12 +1546,12 @@ class Combined:
     used: list[dict[str, Any]] = field(default_factory=list)
     differences: list[dict[str, Any]] = field(default_factory=list)
     # Of the standing NDC form: the lines it does not state (in STATED_LINES order) and
-    # whether its rows give its printed totals. None for cost sheets.
+    # whether its charges and discounts give its printed totals. None for cost sheets.
     not_stated: tuple[str, ...] | None = None
     adds_up: bool | None = None
 
 
-# ── which page stands: the one that proves itself (product owner 2026-12-01) ─────────
+# ── which page stands: a page that proves itself and states more (product owner 2026-12-01) ──
 # "cant you identify which pages for each dealership give you maximum information and use that
 # only, instead of doing first cum first serve"; "it should have all line items clearly
 # mentioned.. ex showroom, TCS, insurance (self or dealer), accessories, discounts of different
@@ -1563,20 +1563,25 @@ class Combined:
 # read as: on UTK-RM-261030-007 the Account Statement page filed again on 5 Nov took over from
 # the Vehicle Account Statement, with a Discount Details box the reader could not name.
 #
-# For every booking, old or new, among the NDC forms on file:
-#   1. a page whose rows give its own printed totals (uc03_statement_totals) stands before one
-#      whose rows do not -- the page proves its own reading;
-#   2. then the statement dated later (the later deal, as before);
-#   3. then the page stating more of the five lines below;
-#   4. then the one filed last (as before).
+# For every booking, old or new: the newest full NDC form stands as before, unless another full
+# NDC form on file takes its place (``_page_that_stands``). A page takes its place only when
+#   * its own printed totals prove its charges and discounts (``page_proof``), and
+#   * it states every one of the five lines below that the newest states, and
+#   * it is not a statement dated earlier than the newest (the later deal stands, as before), and
+#   * it is better: the newest is not proven as far, or states fewer of the lines.
 # The dealer's DMS printout still never stands while an NDC form is on file (2026-11-22), and
 # nothing else changes: the other copies are compared with the standing one as before.
 #
-# Live on 1 Dec 2026 (Mahindra Orissa, 1,504 bookings with an NDC form, 302 with two or more):
-# the standing page gave its own printed totals on 910 bookings before, 931 with this rule --
-# every booking that has such a page on file; the standing page changes on 25. No form of a
-# dealership is right more often than the page that adds up. On the other 573 no page on file
-# adds up: choosing cannot help there (see uc03_discount_given, a second document's figure).
+# Why not simply "the page that adds up" or "the page with most lines" (both tried on the live
+# bookings, 1 Dec 2026: 1,504 with an NDC form, 302 with two or more forms):
+#   * a page that adds up may say less: SHI-YK-261027-011's page of one row ("Exshowroom Price"
+#     and the same figure as Total Cost) adds up and would have taken the deal's discount away;
+#     SHI-YO-261127-013's proven page prints no discount, the Offer Letter beside it Rs 27,000;
+#   * a page with more lines may be read wrong: its rows not giving its own totals.
+# With this rule no booking loses its discounts; the standing page's charges are proven on 15
+# more bookings (1,086 to 1,101) and the standing page changes on 23. Choosing the page is a
+# small lever: on 397 bookings no page on file proves its charges, whichever stands (see
+# uc03_discount_given, a second document's figure).
 #
 # A line is stated when the page gives its amount, or prints its row with no amount -- a blank
 # insurance row is the customer's own insurance, said by the page -- and the insurance also by
@@ -1637,11 +1642,22 @@ def lines_stated(fields: dict[str, Any], read: StatementRead) -> frozenset[str]:
     return frozenset(stated)
 
 
-def _rows_give_printed_totals(fields: dict[str, Any]) -> bool:
-    from audit_core.uc03_statement_totals import ADDS_UP_TOLERANCE, reading_error
+# How far a page's own printed totals prove its reading.
+DISPROVEN, NOT_JUDGED, PROVEN = 0, 1, 2
 
-    error = reading_error(fields)
-    return error is not None and error <= ADDS_UP_TOLERANCE
+
+def page_proof(fields: dict[str, Any]) -> tuple[int, int]:
+    """(its charges and discounts, the whole page with the money received): PROVEN when the
+    rows give the totals the page prints, DISPROVEN when they do not, NOT_JUDGED when the page
+    prints no such total or is not a form the reader understands (uc03_statement_totals;
+    the charges apart from "Total Receipts", as ``charges_in_doubt`` reads them)."""
+    from audit_core.uc03_statement_totals import statement_differences
+
+    differences = statement_differences({k: v for k, v in fields.items() if v not in (None, "", "null")})
+    if differences is None:
+        return (NOT_JUDGED, NOT_JUDGED)
+    charges = [d for d in differences if d["total"] != "Total Receipts"]
+    return (DISPROVEN if charges else PROVEN, DISPROVEN if differences else PROVEN)
 
 
 def _copy_day(fields: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -1658,18 +1674,32 @@ def _copy_day(fields: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return max(days) if days else None
 
 
-def _newest_first(copies: list[Copy], *, proven_first: bool = False) -> list[Copy]:
-    """The copies in the order they stand. ``proven_first`` (NDC forms): a page whose rows
-    give its printed totals before one whose rows do not, and of two pages of one day the
-    one stating more lines (see the section comment)."""
-    def order(copy: Copy) -> tuple[bool, bool, bool, str, int, float]:
+def _newest_first(copies: list[Copy]) -> list[Copy]:
+    def order(copy: Copy) -> tuple[bool, bool, str, float]:
         linked = copy.document.get("linkedAtUtc")
         stamp = linked.timestamp() if hasattr(linked, "timestamp") else 0.0
-        return (copy.billed, proven_first and copy.adds_up, copy.day is not None,
-                copy.day.isoformat() if copy.day is not None else "",
-                len(copy.stated) if proven_first else 0, stamp)
+        return (copy.billed, copy.day is not None, copy.day.isoformat() if copy.day is not None else "", stamp)
 
     return sorted(copies, key=order, reverse=True)
+
+
+def _page_that_stands(newest: Copy, others: list[Copy]) -> Copy:
+    """The NDC form that stands: ``newest``, or the page of ``others`` (in their order) that
+    takes its place (see the section comment)."""
+    def takes_its_place(page: Copy) -> bool:
+        if page.proof[0] != PROVEN or not page.stated >= newest.stated:
+            return False
+        if page.day is not None and newest.day is not None and page.day < newest.day:
+            return False
+        # proven at least as far on the charges and on the whole page, and better on one count
+        as_far = all(mine >= its for mine, its in zip(page.proof, newest.proof, strict=True))
+        return as_far and (page.proof != newest.proof or page.stated > newest.stated)
+
+    better = [page for page in others if takes_its_place(page)]
+    if not better:
+        return newest
+    # the page proven furthest, then stating most; of pages alike, the first in their order
+    return max(better, key=lambda page: (page.proof, len(page.stated), -others.index(page)))
 
 
 _EX_SHOWROOM = ("COMMERCIAL", "ex_showroom_price")
@@ -1685,22 +1715,25 @@ def _another_vehicle(copy: Copy, primary: Copy) -> bool:
 
 
 def combine_copies(copies: list[Copy], *, proven_first: bool = False) -> Combined:
-    """Each figure from the copy that gives it (see the section comment). ``proven_first``:
-    among NDC forms the page that proves itself stands (_newest_first), not the newest."""
+    """Each figure from the copy that gives it (see the section comment). ``proven_first``
+    (NDC forms): a page that proves itself may stand in place of the newest
+    (_page_that_stands)."""
     out = Combined()
     if not copies:
         return out
-    ordered = _newest_first(copies, proven_first=proven_first)
+    ordered = _newest_first(copies)
     full = [c for c in ordered if c.full]
     # The NDC stands whenever one is on file: a full NDC, else an NDC page,
     # never the DMS printout while there is one (2026-11-22: the printout,
     # newest and full, stood as the NDC on 17 Aditya bookings).
     primary = next((c for c in full if not c.pre_gst),
                    next((c for c in ordered if not c.pre_gst), full[0] if full else ordered[0]))
+    if proven_first and primary.full and not primary.pre_gst:
+        primary = _page_that_stands(primary, [c for c in full if not c.pre_gst and c is not primary])
     out.primary = primary.document
     if proven_first:
         out.not_stated = tuple(line for line in STATED_LINES if line not in primary.stated)
-        out.adds_up = primary.adds_up
+        out.adds_up = primary.proof[0] == PROVEN
     # A copy pricing another vehicle (a customer ledger of two vehicles,
     # ADI-RD-261113-019: Rs 19,39,939 against the deal's 9,62,500) is no copy
     # of this deal: none of its figures is taken or compared.
@@ -1806,7 +1839,7 @@ def combine_statements(
              full="ex_showroom_price" in reads[id(document)].components,
              pre_gst=_pre_gst(rows, reads[id(document)]),
              stated=lines_stated({**document["fields"], "line_items": rows}, reads[id(document)]),
-             adds_up=_rows_give_printed_totals({**document["fields"], "line_items": rows}))
+             proof=page_proof({**document["fields"], "line_items": rows}))
         for document, rows in forms
     ]
     combined = combine_copies(copies, proven_first=True)

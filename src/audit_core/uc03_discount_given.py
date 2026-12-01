@@ -270,9 +270,12 @@ def disagreeing_figures(row: dict[str, Any], amount: Decimal) -> Decimal | None:
 # be able to arrive at excess discounts given.. that is bottom line"; "i want minimal errors".
 # Until then a discount above its entitlement, read from an NDC whose rows do not give its
 # printed totals, was never judged, whatever the booking's other documents said. Live on 1 Dec
-# 2026, of 445 bookings whose standing NDC page gives a discount and does not prove itself, the
-# vehicle invoice prints the same discount on 118: line for line on 70, as one total on 48.
-# A second NDC page of another form giving the same figure was 3 bookings: not built.
+# 2026, of 1,104 bookings whose NDC gives a discount: the standing page's charges and discounts
+# give its printed totals on 807, and 20 print no total to check; of the other 277 the vehicle
+# invoice prints the same discount on 68 (the same line on 66, as one total on 2); 201 are
+# confirmed by nothing -- 195 of them print no discount total, and their invoice prints no
+# discount or another one. A second NDC page of another form giving the same figure was 3
+# bookings, and a page's own discount total proving its discount rows 8: not built.
 #
 # The reading of a line is confirmed, and the line judged as on a page that adds up, when
 #   * another document gives the same figure for the line: an invoice (GST-inclusive, or as it

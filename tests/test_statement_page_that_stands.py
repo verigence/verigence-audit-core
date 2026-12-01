@@ -2,9 +2,9 @@
 which pages ... give you maximum information and use that only, instead of doing
 first cum first serve"; "it should have all line items clearly mentioned"; "apply
 rules uniformly across all journeys"; "you decide which page will be best ... i want
-minimal errors"): the page whose rows give its own printed totals, then the
-statement dated later, then the page stating more of the lines, then the one filed
-last. Pure: no database."""
+minimal errors"): the newest full page as before, unless another page proves itself
+by its own printed totals, states every line the newest states, is not dated earlier,
+and is better (the newest not proven as far, or stating fewer lines). Pure: no database."""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -38,7 +38,7 @@ def _doc(rows: list[dict], *, minutes: int = 0, **fields) -> tuple[dict, list[di
              "fields": dict(fields)}, rows)
 
 
-def test_the_page_that_gives_its_printed_totals_stands_over_a_newer_page_that_does_not() -> None:
+def test_a_proven_page_stating_as_much_stands_in_place_of_a_newer_page_that_is_not_proven() -> None:
     """UTK-RM-261030-007: the page filed again on 5 Nov took over from the one that added up."""
     full, thin = _doc(FULL, **FULL_TOTALS), _doc(THIN, minutes=30)
     read, copies = module.combine_statements([thin, full])
@@ -47,19 +47,43 @@ def test_the_page_that_gives_its_printed_totals_stands_over_a_newer_page_that_do
     assert copies.adds_up is True
     assert read.discounts == {"CASH_DISCOUNT": D(20000)}
     assert read.components["insurance_amount"] == D(40000)
+    # ... whose own totals its rows do not give
+    wrong = _doc(FULL, minutes=30, total_cost="1300000", total_receipts="1257000")
+    _, copies = module.combine_statements([wrong, full])
+    assert copies.primary is full[0]
 
 
-def test_a_page_that_adds_up_stands_over_one_stating_more_lines_that_does_not() -> None:
-    """Minimal errors first: a page proved by its own totals before a fuller page that is not."""
-    proven = _doc([r for r in FULL if r["particulars_raw"] != "Insurance amount"],
-                  total_cost="1217000", total_receipts="1257000")
-    fuller = _doc(FULL, minutes=30, total_cost="1300000", total_receipts="1257000")
-    _, copies = module.combine_statements([fuller, proven])
-    assert copies.primary is proven[0]
-    assert copies.adds_up is True and copies.not_stated == ("insurance",)
+def test_a_proven_page_that_says_less_does_not_take_the_place_of_the_newest() -> None:
+    """SHI-YK-261027-011: a page of one row, "Exshowroom Price" and the same figure as its
+    Total Cost, adds up -- and would have taken the deal's discount away. SHI-YO-261127-013:
+    the Account Statement page adds up with its discount box left empty, the Offer Letter
+    beside it gives Rs 27,000."""
+    one_row = _doc([{"particulars_raw": "Exshowroom Price", "debit_amount": 996500}], total_cost="996500")
+    newest = _doc([{"particulars_raw": "Ex Showroom", "debit_amount": 1011500},
+                   {"particulars_raw": "Insurance", "debit_amount": 30566},
+                   {"particulars_raw": "Scheme", "credit_amount": 18000, "discount_detail": True}], minutes=30)
+    read, copies = module.combine_statements([newest, one_row])
+    assert copies.primary is newest[0]
+    assert read.discounts == {"CASH_DISCOUNT": D(18000)}
+    no_discount = _doc([r for r in FULL if "credit_amount" not in r], gross_value="1257000")
+    with_discount = _doc(FULL, minutes=30, total_cost="1300000", total_receipts="1257000")
+    read, copies = module.combine_statements([with_discount, no_discount])
+    assert copies.primary is with_discount[0]
+    assert read.discounts == {"CASH_DISCOUNT": D(20000)}
 
 
-def test_of_two_pages_that_add_up_the_one_stating_more_lines_stands() -> None:
+def test_a_page_that_is_not_proven_never_takes_the_place_of_the_newest() -> None:
+    """More lines on a page whose reading nothing proves is no reason to change the page."""
+    more = _doc([*THIN, {"particulars_raw": "Insurance amount", "debit_amount": 40000}])
+    newest = _doc(THIN, minutes=30)
+    _, copies = module.combine_statements([newest, more])
+    assert copies.primary is newest[0]
+    assert copies.adds_up is False
+    # ex-showroom above Rs 9,99,999 with no TCS row, no insurance; the discount's type is not said
+    assert copies.not_stated == ("tcs", "insurance", "discounts")
+
+
+def test_of_two_proven_pages_the_one_stating_more_lines_stands() -> None:
     fewer = _doc([r for r in FULL if r["particulars_raw"] != "Insurance amount"], minutes=30,
                  total_cost="1217000", total_receipts="1257000")
     every = _doc(FULL, **FULL_TOTALS)
@@ -67,39 +91,36 @@ def test_of_two_pages_that_add_up_the_one_stating_more_lines_stands() -> None:
     assert copies.primary is every[0]
 
 
-def test_with_no_page_adding_up_the_one_stating_more_lines_stands() -> None:
-    more = _doc([*THIN, {"particulars_raw": "Insurance amount", "debit_amount": 40000}])
-    less = _doc(THIN, minutes=30)
-    _, copies = module.combine_statements([less, more])
-    assert copies.primary is more[0]
-    assert copies.adds_up is False
-    # ex-showroom above Rs 9,99,999 with no TCS row; the discount's type is not said
-    assert copies.not_stated == ("tcs", "discounts")
+def test_a_statement_dated_earlier_never_takes_the_place_of_the_later_one() -> None:
+    """The later deal stands, as before (2026-11-02), proven or not."""
+    earlier = _doc(FULL, minutes=30, invoice_date="2026-10-01", **FULL_TOTALS)
+    later = _doc(FULL, invoice_date="2026-10-20", total_cost="1300000", total_receipts="1257000")
+    _, copies = module.combine_statements([earlier, later])
+    assert copies.primary is later[0]
+    # a statement of the same day, or one with no date read, may
+    same_day = _doc(FULL, invoice_date="2026-10-20", **FULL_TOTALS)
+    _, copies = module.combine_statements([same_day, later])
+    assert copies.primary is same_day[0]
+    undated = _doc(FULL, **FULL_TOTALS)
+    _, copies = module.combine_statements([undated, later])
+    assert copies.primary is undated[0]
 
 
-def test_pages_alike_keep_the_newest_first() -> None:
+def test_a_page_whose_money_received_also_adds_up_stands_before_one_whose_charges_only_do() -> None:
+    charges_only = _doc(FULL, minutes=30, total_cost="1257000", total_receipts="1300000")
+    whole = _doc(FULL, **FULL_TOTALS)
+    assert module.page_proof({**charges_only[0]["fields"], "line_items": FULL}) == (module.PROVEN, module.DISPROVEN)
+    _, copies = module.combine_statements([charges_only, whole])
+    assert copies.primary is whole[0]
+
+
+def test_pages_alike_keep_the_newest() -> None:
     older, newer = _doc(THIN), _doc(THIN, minutes=30)
     _, copies = module.combine_statements([older, newer])
     assert copies.primary is newer[0]
     older, newer = _doc(FULL, **FULL_TOTALS), _doc(FULL, minutes=30, **FULL_TOTALS)
     _, copies = module.combine_statements([older, newer])
     assert copies.primary is newer[0]
-
-
-def test_of_two_pages_that_add_up_the_statement_dated_later_stands() -> None:
-    """The later deal, as before (2026-11-02), though the earlier page states more lines."""
-    earlier = _doc(FULL, minutes=30, invoice_date="2026-10-01", **FULL_TOTALS)
-    later = _doc([r for r in FULL if r["particulars_raw"] != "Insurance amount"], invoice_date="2026-10-20",
-                 total_cost="1217000", total_receipts="1257000")
-    _, copies = module.combine_statements([earlier, later])
-    assert copies.primary is later[0]
-
-
-def test_a_page_that_adds_up_stands_over_a_statement_dated_later_that_does_not() -> None:
-    proven = _doc(FULL, invoice_date="2026-10-01", **FULL_TOTALS)
-    unproven = _doc(FULL, minutes=30, invoice_date="2026-10-20", total_cost="1300000", total_receipts="1257000")
-    _, copies = module.combine_statements([unproven, proven])
-    assert copies.primary is proven[0]
 
 
 def test_one_page_stands_as_before() -> None:
