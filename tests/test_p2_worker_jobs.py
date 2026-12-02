@@ -95,3 +95,116 @@ def test_a_job_whose_worker_stopped_is_taken_again_or_closed():
             set_platform_super_admin_context(c)
             c.execute(text("DELETE FROM auditcore.p2_worker_jobs"))
         engine.dispose()
+
+
+# ── a one-off job started by its variable: once per label, on one worker (2 Dec 2026) ──
+
+def _rows(engine):
+    with engine.begin() as c:
+        set_platform_super_admin_context(c)
+        return [dict(r) for r in c.execute(text(
+            "SELECT job_kind, tag, status, requested_by, detail FROM auditcore.p2_worker_jobs "
+            "ORDER BY requested_at_utc, started_at_utc")).mappings().all()]
+
+
+def _clear(engine):
+    with engine.begin() as c:
+        set_platform_super_admin_context(c)
+        c.execute(text("DELETE FROM auditcore.p2_worker_jobs"))
+    engine.dispose()
+
+
+def test_a_job_started_by_its_variable_runs_once_per_label(monkeypatch):
+    # Found live: two dry runs left set on the worker (the account statement rebuild and the
+    # statement re-read) ran after every deploy on both workers, about 37 minutes each time.
+    engine = database_engine()
+    ran = []
+    monkeypatch.setattr(worker, "_one_shot_target",
+                        lambda kind, engine_, tag, reports: ((lambda *a: ran.append((kind, tag)) or {"journeys": 3}), ()))
+    try:
+        _jobs(engine)
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:statement-dry") == "DONE"
+        # the next start of the worker, and the other replica: not again
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:statement-dry") == "ALREADY_DONE"
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:statement-dry") == "ALREADY_DONE"
+        assert ran == [("ACCOUNT_STATEMENT", "t:statement-dry")]
+        # what it returned is kept on its row, like a job asked for from the Jobs page
+        assert _rows(engine) == [{"job_kind": "ACCOUNT_STATEMENT", "tag": "t:statement-dry", "status": "DONE",
+                                  "requested_by": "worker-variable", "detail": '{"journeys": 3}'}]
+        # a new label is a new run; another job under the same label is its own
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:statement-commit") == "DONE"
+        assert worker.run_one_shot_once(engine, "STATEMENT_REREAD", "t:statement-dry") == "DONE"
+        assert len(ran) == 3
+    finally:
+        _clear(engine)
+
+
+def test_while_one_worker_runs_it_the_other_leaves_it_alone_and_an_interrupted_run_starts_again(monkeypatch):
+    engine = database_engine()
+    ran = []
+    monkeypatch.setattr(worker, "_one_shot_target",
+                        lambda kind, engine_, tag, reports: ((lambda *a: ran.append(tag)), ()))
+    try:
+        _jobs(engine)
+        assert worker.claim_one_shot(engine, "ACCOUNT_STATEMENT", "t:x")[0] == "CLAIMED"  # the first worker
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:x") == "RUNNING_ELSEWHERE"
+        assert ran == []
+        # the first worker is replaced by a deploy part-way: its heartbeat stops, the row is closed
+        # as interrupted, and the next start runs the job (as it did before)
+        with engine.begin() as c:
+            set_platform_super_admin_context(c)
+            c.execute(text("UPDATE auditcore.p2_worker_jobs SET started_at_utc=now()-interval '20 minutes', "
+                           "heartbeat_at_utc=now()-interval '10 minutes'"))
+        assert worker.reclaim_stalled_jobs(engine) == {"resumed": 0, "closed": 1}
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:x") == "DONE"
+        assert ran == ["t:x"]
+        assert [r["status"] for r in _rows(engine)] == ["FAILED", "DONE"]
+        # even before the reclaim ran: a stopped heartbeat is not "running"
+        with engine.begin() as c:
+            set_platform_super_admin_context(c)
+            c.execute(text("DELETE FROM auditcore.p2_worker_jobs"))
+            c.execute(text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, status, started_at_utc, heartbeat_at_utc) "
+                           "VALUES ('ACCOUNT_STATEMENT', 't:y', 'RUNNING', now()-interval '20 minutes', "
+                           "now()-interval '10 minutes')"))
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:y") == "DONE"
+    finally:
+        _clear(engine)
+
+
+def test_a_run_that_fails_is_not_done_and_is_tried_at_the_next_start(monkeypatch):
+    engine = database_engine()
+    calls = []
+
+    def target(*_a):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("storage unreachable")
+
+    monkeypatch.setattr(worker, "_one_shot_target", lambda kind, engine_, tag, reports: (target, ()))
+    try:
+        _jobs(engine)
+        assert worker.run_one_shot_once(engine, "PAGE_RESEND", "t:resend-commit") == "FAILED"
+        assert worker.run_one_shot_once(engine, "PAGE_RESEND", "t:resend-commit") == "DONE"
+        assert worker.run_one_shot_once(engine, "PAGE_RESEND", "t:resend-commit") == "ALREADY_DONE"
+        assert len(calls) == 2
+        assert [r["status"] for r in _rows(engine)] == ["FAILED", "DONE"]
+    finally:
+        _clear(engine)
+
+
+def test_the_master_reload_and_the_sku_run_keep_their_own_record(monkeypatch):
+    # They record a label per Project themselves and are meant to be started again under the
+    # same label (a Project a commit run rolled back is loaded at the next start).
+    engine = database_engine()
+    ran = []
+    monkeypatch.setattr(worker, "_one_shot_target",
+                        lambda kind, engine_, tag, reports: ((lambda *a: ran.append(kind)), ()))
+    try:
+        _jobs(engine)
+        for _ in range(2):
+            assert worker.run_one_shot_once(engine, "MASTER_RELOAD", "t:december-commit") == "RAN"
+            assert worker.run_one_shot_once(engine, "SKU_RUN", "t:unresolved-1") == "RAN"
+        assert ran == ["MASTER_RELOAD", "SKU_RUN"] * 2
+        assert _rows(engine) == []
+    finally:
+        _clear(engine)

@@ -5726,7 +5726,8 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
 
 
 # The variables that start a one-off job when the worker starts (kept: a job
-# can still be started this way, but that restarts the worker).
+# can still be started this way, but that restarts the worker). Each runs to its
+# end once per label, on one worker: run_one_shot_once.
 _ONE_SHOT_VARIABLES = {
     "MASTER_RELOAD": "AUDIT_CORE_MASTER_RELOAD_TAG",
     "PAGE_RESEND": "AUDIT_CORE_PAGE_RESEND_TAG",
@@ -5905,6 +5906,104 @@ def claim_worker_jobs(engine: Engine) -> list[dict[str, Any]]:
         """), {"w": _WORKER_ID}).mappings().all()]
 
 
+# A one-off job started by its variable runs to its end once per label (2 Dec 2026, hosting
+# cost). The worker used to start every job whose variable was set each time it started, on
+# every replica, and nothing ever unsets a variable (the deploy copies them, it never removes
+# one). Found live: AUDIT_CORE_ACCOUNT_STATEMENT_TAG and AUDIT_CORE_STATEMENT_REREAD_TAG, both
+# dry runs left set, ran after every deploy on both workers -- every booking's Deal sync run
+# and rolled back, about 37 minutes each time, 32 complete double passes in a week, and 1,710
+# log lines in two seconds (Railway dropped the excess).
+#
+# Now such a job is a row of p2_worker_jobs like one asked for from the Jobs page: a label
+# that has finished (DONE) is not run again -- a new run takes a new label -- and while one
+# worker runs it (a row RUNNING with a live heartbeat) the other leaves it alone. A run cut
+# short by a deploy is closed as interrupted by reclaim_stalled_jobs and starts again at the
+# next start, as before. What the job returned is kept on its row.
+# MASTER_RELOAD and SKU_RUN keep their own once-per-label record (a Project a commit run
+# rolled back is loaded again under the same label) and are started as before.
+_ONE_SHOT_OWN_RECORD = frozenset({"MASTER_RELOAD", "SKU_RUN"})
+_ONE_SHOT_REQUESTED_BY = "worker-variable"
+_ONE_SHOT_TAG_MAX = 160  # p2_worker_jobs.tag
+
+
+def claim_one_shot(engine: Engine, kind: str, tag: str) -> tuple[str, str | None]:
+    """("CLAIMED", job_id) when this worker is to run the job now; ("ALREADY_DONE", None) when
+    the label has finished before; ("RUNNING_ELSEWHERE", None) while another worker runs it."""
+    with engine.begin() as connection:
+        set_platform_super_admin_context(connection)
+        # One worker at a time decides (both replicas start within the same second).
+        connection.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                           {"key": f"p2-one-shot:{kind}:{tag}"})
+        state = connection.execute(
+            text(
+                """
+                SELECT bool_or(status = 'DONE') AS done,
+                       bool_or(status = 'RUNNING' AND COALESCE(heartbeat_at_utc, started_at_utc)
+                                 > now() - make_interval(secs => :stale)) AS running
+                FROM auditcore.p2_worker_jobs WHERE job_kind = :kind AND tag = :tag
+                """
+            ),
+            {"kind": kind, "tag": tag, "stale": _JOB_STALE_SECONDS},
+        ).mappings().one()
+        if state["done"]:
+            return "ALREADY_DONE", None
+        if state["running"]:
+            return "RUNNING_ELSEWHERE", None
+        job_id = connection.execute(
+            text(
+                """
+                INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, status, requested_by, started_at_utc,
+                                                     worker_id, heartbeat_at_utc, attempts)
+                VALUES (:kind, :tag, 'RUNNING', :by, now(), :worker, now(), 1)
+                RETURNING job_id
+                """
+            ),
+            {"kind": kind, "tag": tag, "by": _ONE_SHOT_REQUESTED_BY, "worker": _WORKER_ID},
+        ).scalar_one()
+    return "CLAIMED", str(job_id)
+
+
+def run_one_shot_once(engine: Engine, kind: str, tag: str) -> str:
+    """Run the one-off job a variable asks for, unless its label has already finished or
+    another worker is running it. Returns what was done."""
+    if kind in _ONE_SHOT_OWN_RECORD or len(tag) > _ONE_SHOT_TAG_MAX:
+        target, args = _one_shot_target(kind, engine, tag, [])
+        target(*args)
+        return "RAN"
+    try:
+        outcome, job_id = claim_one_shot(engine, kind, tag)
+    except Exception:  # not knowing is not a reason to run a whole Project's job again
+        logger.warning("p2_one_shot_claim_failed", kind=kind, tag=tag, exc_info=True)
+        return "NOT_CLAIMED"
+    if job_id is None:
+        logger.info("p2_one_shot_already_done" if outcome == "ALREADY_DONE" else "p2_one_shot_running_elsewhere",
+                    kind=kind, tag=tag)
+        return outcome
+    status, detail = "DONE", None
+    done = threading.Event()
+    threading.Thread(target=_beat, args=(engine, job_id, done), name="job-heartbeat", daemon=True).start()
+    logger.info("p2_one_shot_started", job_id=job_id, kind=kind, tag=tag)
+    try:
+        target, args = _one_shot_target(kind, engine, tag, [])
+        result = target(*args)
+        if result is not None:
+            detail = json.dumps(result, default=str)[:_JOB_DETAIL_MAX]
+    except Exception as exc:  # recorded on the row; not DONE, so the next start tries again
+        status, detail = "FAILED", f"{type(exc).__name__}: {exc}"[:1000]
+        logger.warning("p2_one_shot_failed", job_id=job_id, kind=kind, tag=tag, exc_info=True)
+    finally:
+        done.set()
+    with engine.begin() as connection:
+        set_platform_super_admin_context(connection)
+        connection.execute(
+            text("UPDATE auditcore.p2_worker_jobs SET status = :s, finished_at_utc = now(), detail = :d "
+                 "WHERE job_id = CAST(:id AS uuid) AND status = 'RUNNING'"),
+            {"s": status, "d": detail, "id": job_id},
+        )
+    logger.info("p2_one_shot_finished", job_id=job_id, kind=kind, tag=tag, status=status)
+    return status
+
+
 def _watch_worker_jobs(engine: Engine) -> None:
     """One-off jobs requested as rows of p2_worker_jobs (2026-10-27), so a job
     never needs a restart of the worker."""
@@ -6043,8 +6142,10 @@ def main() -> None:
     for kind, variable in _ONE_SHOT_VARIABLES.items():
         tag = os.environ.get(variable, "").strip()
         if tag:
-            target, args = _one_shot_target(kind, engine, tag, [])
-            threading.Thread(target=target, args=args, name=kind.lower().replace("_", "-"), daemon=True).start()
+            # Once per label, on one worker (run_one_shot_once): a variable left set does not
+            # run its job again after every deploy.
+            threading.Thread(target=run_one_shot_once, args=(engine, kind, tag),
+                             name=kind.lower().replace("_", "-"), daemon=True).start()
     threading.Thread(target=_watch_worker_jobs, args=(engine,), name="worker-jobs", daemon=True).start()
     threading.Thread(target=_refresh_names_every, args=(engine,), name="people-names", daemon=True).start()
     threading.Thread(target=_build_journey_exports, args=(engine,), name="journey-exports", daemon=True).start()
