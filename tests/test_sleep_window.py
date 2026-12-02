@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 from conftest import delete_tenant_data
-from p2_support import create_p2_journey, database_engine
+from p2_support import add_page, create_p2_journey, database_engine
 from sqlalchemy import text
 
 from audit_core import platform_health, sleep_window
@@ -259,6 +259,33 @@ def test_the_look_says_when_there_is_next_something_to_do(journey):
     assert worker._known_tenants == [journey.tenant_id]
     _enqueue(journey, retry_in_seconds=600)
     assert 590 < worker._night_work_due_in(journey.engine) <= 600
+    _enqueue(journey)
+    assert worker._night_work_due_in(journey.engine) == 0
+
+
+def _last_moved(journey, queue_id, *, minutes_ago: float) -> None:
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        connection.execute(
+            text("UPDATE auditcore.p2_document_queue SET updated_at_utc=now() - make_interval(mins => :m) "
+                 "WHERE tenant_id=:t AND queue_id=:q"),
+            {"m": minutes_ago, "t": journey.tenant_id, "q": queue_id})
+
+
+def test_a_page_being_read_keeps_the_worker_up_and_a_stuck_one_does_not(journey):
+    # 2 Dec 2026: eleven pages carried to a booking on 27 Nov never settled (their copy was
+    # never deleted); "a page still being read" kept the workers and the database up every
+    # night from then on. A page that has not moved for two hours is stuck, not being read.
+    _no_one_off_jobs(journey.engine)
+    _batch, queue_id, _document = add_page(journey, status="SYNCING_TO_AUDIT_CORE")
+    assert worker._night_work_due_in(journey.engine) == 0
+    _last_moved(journey, queue_id, minutes_ago=119)
+    assert worker._night_work_due_in(journey.engine) == 0
+    _last_moved(journey, queue_id, minutes_ago=121)
+    assert worker._night_work_due_in(journey.engine) is None
+    # its work, when due, still gets the worker up; waiting for its hourly look it does not
+    _enqueue(journey, retry_in_seconds=3600)
+    assert 3590 < worker._night_work_due_in(journey.engine) <= 3600
     _enqueue(journey)
     assert worker._night_work_due_in(journey.engine) == 0
 

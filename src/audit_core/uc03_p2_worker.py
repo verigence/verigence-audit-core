@@ -2472,6 +2472,32 @@ def _reconcile_delay(oldest_submitted: datetime | None, now: datetime) -> int:
     return 300
 
 
+# A page that is still not settled this long after it was submitted is not being read: it is
+# stuck (product owner 2026-10-21: "No file should take more than 30 mins"; Drive pages get
+# 60). Found live 2 Dec 2026 (hosting cost): eleven pages carried to a booking on 27 Nov, whose
+# copy was then never deleted, sat in SYNCING_TO_AUDIT_CORE for five days. Their reconcile came
+# back every five minutes for ever, and "a page still being read" kept both workers and the
+# database up through every night's sleep. A stuck page is still looked at, once an hour (it
+# settles by itself the moment what it waits for is done), and it no longer holds the night open.
+_PAGE_STUCK_SECONDS = float(os.environ.get("P2_PAGE_STUCK_MINUTES", "120")) * 60
+_STUCK_RECONCILE_SECONDS = 3600
+
+
+def reconcile_wait_seconds(*, oldest_submitted: datetime | None, newest_submitted: datetime | None,
+                           other_waiting: bool, now: datetime) -> int:
+    """When to look at a Journey's waiting pages again. As before (_reconcile_delay, by the
+    oldest waiting page) while any of them was submitted within _PAGE_STUCK_SECONDS, or while
+    the Journey waits on something else (a fragment to retire, a file to group); once an hour
+    when every page still waiting is stuck."""
+    if (
+        not other_waiting
+        and newest_submitted is not None
+        and (now - newest_submitted).total_seconds() >= _PAGE_STUCK_SECONDS
+    ):
+        return _STUCK_RECONCILE_SECONDS
+    return _reconcile_delay(oldest_submitted, now)
+
+
 # Pages that have not yet been classified by DI; grouping waits for them.
 _PAGE_UNCLASSIFIED_STATES = (
     "QUEUED", "PREPARING_PAGE", "DI_UPLOAD_PREPARING", "DI_UPLOADING",
@@ -2588,7 +2614,9 @@ def _journey_reconcile(engine: Engine, work: WorkItem) -> None:
 
     now = datetime.now(UTC)
     still_waiting = False
+    other_waiting = False  # a fragment to retire or a file to group: never "stuck pages only"
     oldest_waiting: datetime | None = None
+    newest_waiting: datetime | None = None
     facts_changed = False
     unclassified_settled = False
     with engine.begin() as connection:
@@ -2624,13 +2652,16 @@ def _journey_reconcile(engine: Engine, work: WorkItem) -> None:
                 submitted = page["di_submitted_at_utc"] or page["created_at_utc"]
                 if oldest_waiting is None or submitted < oldest_waiting:
                     oldest_waiting = submitted
+                if newest_waiting is None or submitted > newest_waiting:
+                    newest_waiting = submitted
         if fragments:
             facts_changed = _retire_fragments(connection, work=work, fragments=list(fragments)) or facts_changed
-            still_waiting = still_waiting or any(f["retired_at_utc"] is None for f in fragments)
+            if any(f["retired_at_utc"] is None for f in fragments):
+                still_waiting = other_waiting = True
         for batch_id in grouping_due:
             if _start_grouping_when_classified(connection, work=work, batch_id=UUID(str(batch_id))):
                 continue
-            still_waiting = True
+            still_waiting = other_waiting = True
         if facts_changed:
             note_facts_changed(
                 connection,
@@ -2653,9 +2684,15 @@ def _journey_reconcile(engine: Engine, work: WorkItem) -> None:
         sync_processing_failure_tasks(connection, tenant_id=work.tenant_id, journey_id=work.journey_id)
 
     if still_waiting:
+        delay = reconcile_wait_seconds(oldest_submitted=oldest_waiting, newest_submitted=newest_waiting,
+                                       other_waiting=other_waiting, now=now)
+        if delay == _STUCK_RECONCILE_SECONDS:
+            logger.warning("p2_reconcile_pages_stuck", tenant_id=work.tenant_id, journey_id=str(work.journey_id),
+                           newest_submitted=newest_waiting.isoformat() if newest_waiting else None,
+                           next_look_in_seconds=delay)
         raise RescheduleWork(
             "Waiting for Document Intelligence to finish processing.",
-            delay_seconds=_reconcile_delay(oldest_waiting, now),
+            delay_seconds=delay,
         )
 
 
@@ -4934,7 +4971,9 @@ def release_inflight_leases(engine: Engine, items: list[WorkItem] | None = None)
 #
 #   * it sleeps only after a look found nothing to do -- no work waiting or
 #     running and no page still being read (a Drive run that started at 9 pm
-#     and is not through at 12:30 is finished first);
+#     and is not through at 12:30 is finished first). A page that has not
+#     moved for _PAGE_STUCK_SECONDS is stuck, not being read, and does not
+#     keep the worker up (2 Dec 2026);
 #   * the night's own runs -- nightly review, day-end sweep, data archive --
 #     are due by the clock, checked without the database; when one is due the
 #     worker is up, runs it and what it queued, and sleeps again;
@@ -4982,8 +5021,12 @@ def _night_work_due_in(engine: Engine) -> float | None:
                 text(
                     """
                     SELECT
+                      -- still being read: it moved within _PAGE_STUCK_SECONDS. A page untouched
+                      -- for longer is stuck, and a stuck page does not hold the night open
+                      -- (2 Dec 2026); its work, if any is due, still does (due_in below).
                       EXISTS (SELECT 1 FROM auditcore.p2_document_queue
-                              WHERE tenant_id=:tenant_id AND queue_status = ANY(:reading)) AS reading,
+                              WHERE tenant_id=:tenant_id AND queue_status = ANY(:reading)
+                                AND updated_at_utc > now() - make_interval(secs => :stuck_seconds)) AS reading,
                       (SELECT min(CASE WHEN work_status IN ('CLAIMED','PROCESSING') THEN 0
                                        ELSE GREATEST(0, EXTRACT(EPOCH FROM
                                               COALESCE(next_attempt_at_utc, now()) - now())) END)
@@ -4992,7 +5035,8 @@ def _night_work_due_in(engine: Engine) -> float | None:
                          AND work_status IN ('PENDING','RETRY_WAIT','CLAIMED','PROCESSING')) AS due_in
                     """
                 ),
-                {"tenant_id": tenant_id, "reading": list(_PAGE_ACTIVE_STATES)},
+                {"tenant_id": tenant_id, "reading": list(_PAGE_ACTIVE_STATES),
+                 "stuck_seconds": _PAGE_STUCK_SECONDS},
             ).mappings().one()
         if row["reading"]:
             return 0.0
