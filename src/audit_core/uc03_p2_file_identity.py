@@ -342,6 +342,9 @@ _IDENTITY_FIELDS = (
     "insured_name", "authorized_person_name", "authorizer_name", "chassis_number", "vin_number",
 )
 IDENTITY_FIELDS = _IDENTITY_FIELDS
+# What tells two sales of one customer apart (2026-12-02): the booking (OTF) number on the
+# booking form / docket, with the chassis above. Loaded with the identity fields.
+_SALE_FIELDS = ("booking_reference_number",)
 _INVOICES = frozenset({
     "customer_invoice_dms", "tax_invoice_tally", "accessory_invoice_dms", "accessory_invoice_tally", "credit_note",
     "debit_note", "ew_invoice", "rsa_invoice", "invoice_generic",
@@ -608,6 +611,7 @@ def classify(files: list[FileFacts]) -> JourneyDecision:
     if not voters:
         for unit in units:
             decide(unit, "BELONGS", "NO_IDENTITY", "No PAN, Aadhaar or customer name was read in this file.")
+        _take_other_bookings_out(files, decisions)
         return JourneyDecision(None, None, None, decisions, _checks(files, parties, entities, decisions))
 
     def tally(root: int) -> tuple[int, int, int]:
@@ -764,8 +768,139 @@ def classify(files: list[FileFacts]) -> JourneyDecision:
                                     f"{reason} Decided once every page of the file is read.")
         decide(unit, status, code, reason)
 
+    _take_other_bookings_out(files, decisions)
     return JourneyDecision(customer_name, customer_pan, customer_kind, decisions,
                            _checks(files, parties, entities, decisions))
+
+
+# --------------------------------------------------- the customer's other booking
+
+OTHER_BOOKING = "OTHER_BOOKING"
+_BOOKING_DOCUMENTS = frozenset({"booking_form", "booking_docket"})
+# The papers that name the car being sold, for telling two sales apart: the vehicle documents
+# and the papers written against the invoice. Never the ledger (it can list several cars) or
+# the registration certificate (the exchanged car's).
+_SALE_VEHICLE_DOCUMENTS = _VEHICLE_DOCUMENTS | {"accessory_invoice_dms", "accessory_invoice_tally", "form_21"}
+_SERIAL_LENGTH = 6
+
+
+@dataclass
+class _SaleFacts:
+    """What one file says about which sale it is of."""
+    # booking number as compared -> as printed
+    otfs: dict[str, str] = field(default_factory=dict)
+    # chassis serial (last six characters) -> the documents it is read on
+    serials: dict[str, set[str]] = field(default_factory=dict)
+
+
+def _otf_key(value: str) -> tuple[str, str] | None:
+    """A booking number as compared between two files: its longest run of digits when that
+    has five or more ("B-13000222" and "13000222" are one number), else the whole number
+    without its label words. An enquiry number or a placeholder is no booking number."""
+    from audit_core.uc03_p2_same_file import _otf_core, normalize_booking_reference
+
+    code = normalize_booking_reference(value)
+    if not code:
+        return None
+    core = _otf_core(code)
+    digits = max((run for run in core.split("-") if run.isdigit()), key=len, default="")
+    if not digits:
+        return None
+    return (digits if len(digits) >= 5 else core), " ".join(str(value).split())
+
+
+def _sale_facts(file: FileFacts) -> _SaleFacts:
+    out = _SaleFacts()
+    for doc in file.documents:
+        if doc.doc_type in _BOOKING_DOCUMENTS:
+            for value in _strings(doc.fields.get("booking_reference_number", [])):
+                found = _otf_key(value)
+                if found:
+                    out.otfs.setdefault(*found)
+        if doc.doc_type in _SALE_VEHICLE_DOCUMENTS:
+            for value in _strings(doc.fields.get("chassis_number", []) + doc.fields.get("vin_number", [])):
+                key = _vehicle_key(value)
+                if key:
+                    out.serials.setdefault(key[-_SERIAL_LENGTH:], set()).add(doc.document_id)
+    return out
+
+
+def other_bookings(files: list[FileFacts]) -> dict[str, dict[str, str]]:
+    """The files that are another sale of the same customer, uploaded into this booking
+    (pure). ``{batch_id: {"otf", "chassis", "homeOtf", "homeChassis"}}``.
+
+    One customer can have several bookings; then the booking (OTF) number differs (product
+    owner 2026-11-14), and so does the car. Files are joined into sales by what they share:
+    the same booking number, or the same chassis serial on any paper. A sale is *complete*
+    when its files give both a booking number and a chassis read on two documents at least
+    (one misread paper is not a second car: 100-odd bookings hold a chassis read two ways).
+    Two complete sales in one booking are two bookings: the one with the earliest file is
+    this booking's, every file of another leaves it. A file that shares a number or a
+    chassis with the booking's own sale, or that gives only one of the two, stays.
+
+    Found live 2026-12-02 (ADI-BO-261202-015): one customer's two delivery files, each with
+    its own booking number and its own car, were read on one journey; the second file's
+    docket, PAN and GST certificate replaced the first's, the receipts of both sales counted
+    as one, and the customer's earlier booking of the second car was deleted as a duplicate
+    of the mixed journey."""
+    ordered = sorted(files, key=lambda f: (f.uploaded_at, f.batch_id))
+    facts = {f.batch_id: _sale_facts(f) for f in ordered}
+    parent = {f.batch_id: f.batch_id for f in ordered}
+
+    def find(batch_id: str) -> str:
+        while parent[batch_id] != batch_id:
+            parent[batch_id] = parent[parent[batch_id]]
+            batch_id = parent[batch_id]
+        return batch_id
+
+    seen: dict[tuple[str, str], str] = {}
+    for f in ordered:
+        mine = facts[f.batch_id]
+        for key in [("otf", k) for k in mine.otfs] + [("serial", k) for k in mine.serials]:
+            if key in seen:
+                parent[find(f.batch_id)] = find(seen[key])
+            else:
+                seen[key] = f.batch_id
+    sales: dict[str, list[FileFacts]] = {}
+    for f in ordered:
+        sales.setdefault(find(f.batch_id), []).append(f)
+
+    def described(members: list[FileFacts]) -> tuple[str, str] | None:
+        """(booking number as printed, confirmed chassis serial) of a complete sale."""
+        otfs: dict[str, str] = {}
+        serials: dict[str, set[str]] = {}
+        for f in members:
+            otfs.update({k: v for k, v in facts[f.batch_id].otfs.items() if k not in otfs})
+            for serial, documents in facts[f.batch_id].serials.items():
+                serials.setdefault(serial, set()).update(documents)
+        confirmed = sorted((s for s, documents in serials.items() if len(documents) >= 2),
+                           key=lambda s: -len(serials[s]))
+        if not otfs or not confirmed:
+            return None
+        return next(iter(otfs.values())), confirmed[0]
+
+    complete = [(members, found) for members in sales.values() if (found := described(members))]
+    # Decided once every page is read: a page still being read may be what joins two files.
+    if len(complete) < 2 or any(f.busy for f in ordered):
+        return {}
+    (_, (home_otf, home_chassis)), *others = complete  # ``sales`` is in upload order
+    return {f.batch_id: {"otf": otf, "chassis": chassis, "homeOtf": home_otf, "homeChassis": home_chassis}
+            for members, (otf, chassis) in others for f in members}
+
+
+def _take_other_bookings_out(files: list[FileFacts], decisions: dict[str, FileDecision]) -> None:
+    """A file of the customer's other booking leaves this one, like another customer's file
+    (FOREIGN, reason OTHER_BOOKING); apply_file_identity then sends it to a booking of its
+    own. Only among the files kept so far: a file already another customer's stays so."""
+    kept = [f for f in files if decisions.get(f.batch_id) and decisions[f.batch_id].status == "BELONGS"]
+    for batch_id, sale in other_bookings(kept).items():
+        was = decisions[batch_id]
+        decisions[batch_id] = FileDecision(
+            batch_id, "FOREIGN", OTHER_BOOKING,
+            (f"The customer's other booking (booking number {sale['otf']}, chassis ...{sale['chassis'][-5:]}), "
+             f"not this one (booking number {sale['homeOtf']}, chassis ...{sale['homeChassis'][-5:]}): "
+             "two sales were uploaded into one booking."),
+            was.person_name, was.masked_pan)
 
 
 def _checks(files: list[FileFacts], parties: list[Party], entities: _Entities,
@@ -855,7 +990,7 @@ def load_files(connection: Connection, *, tenant_id: str, journey_id: UUID) -> t
               AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
             """
         ),
-        {"t": tenant_id, "j": journey_id, "fields": list(_IDENTITY_FIELDS)},
+        {"t": tenant_id, "j": journey_id, "fields": [*_IDENTITY_FIELDS, *_SALE_FIELDS]},
     ).mappings().all()
     documents: dict[tuple[str, str], DocumentFacts] = {}
     for r in facts:
@@ -1468,7 +1603,65 @@ def apply_file_identity(connection: Connection, *, tenant_id: str, journey_id: U
                         event_type="FILE_IDENTITY_APPLIED" if enforce else "FILE_IDENTITY_SWITCHED_OFF",
                         subject_type="JOURNEY", subject_id=str(journey_id),
                         details={"customer": decision.customer_name, "foreignFiles": target, **counts})
+    if enforce:
+        summary["other_booking_moves"] = plan_other_booking_moves(
+            connection, tenant_id=tenant_id, journey_id=journey_id, decision=decision)
     return summary
+
+
+_OTHER_BOOKING_PLANNER = "p2-worker:other-booking"
+
+
+def plan_other_booking_moves(connection: Connection, *, tenant_id: str, journey_id: UUID,
+                             decision: JourneyDecision) -> int:
+    """A file of the customer's other booking, once taken out of this one, goes to a booking of
+    its own by itself (uc03_file_move, NEW_BOOKING): its move is planned here and the FILE_MOVE
+    job asked for, for this booking only. Another customer's file is still planned by the
+    operator after review; this one is the same customer's, read on the wrong booking, and
+    nothing is asked of the PC (product owner 2026-12-02). Planned once per file (the file's
+    row is unique), so a recompute plans nothing twice; the job is idempotent. The number of
+    moves planned now."""
+    batches = [b for b, d in decision.files.items() if d.status == "FOREIGN" and d.reason_code == OTHER_BOOKING]
+    if not batches:
+        return 0
+    planned = connection.execute(
+        text(
+            """
+            INSERT INTO auditcore.p2_file_moves (tenant_id, source_journey_id, source_batch_id, action,
+                                                 person_name, planned_by)
+            SELECT b.tenant_id, b.journey_id, b.batch_id, 'NEW_BOOKING', CAST(:name AS varchar), :by
+            FROM auditcore.p2_upload_batches b
+            WHERE b.tenant_id=:t AND b.journey_id=:j AND b.batch_id = ANY(CAST(:batches AS uuid[]))
+              AND b.identity_enforced_at_utc IS NOT NULL
+            ON CONFLICT (tenant_id, source_batch_id) DO NOTHING
+            RETURNING move_id
+            """
+        ),
+        {"t": tenant_id, "j": journey_id, "batches": batches, "by": _OTHER_BOOKING_PLANNER,
+         "name": decision.customer_name[:300] if decision.customer_name else None},
+    ).scalars().all()
+    if not planned:
+        return 0
+    reference = connection.execute(
+        text("SELECT journey_reference FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+        {"t": tenant_id, "j": journey_id},
+    ).scalar_one_or_none()
+    if reference:
+        connection.execute(
+            text(
+                """
+                INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by)
+                SELECT 'FILE_MOVE', CAST(:tag AS varchar), CAST(:reports AS text[]), CAST(:by AS varchar)
+                WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs
+                                  WHERE job_kind='FILE_MOVE' AND tag = CAST(:tag AS varchar) AND status='PENDING')
+                """
+            ),
+            {"tag": f"{tenant_id}:other-booking-{reference}-commit", "reports": [reference],
+             "by": _OTHER_BOOKING_PLANNER},
+        )
+    logger.info("p2_other_booking_move_planned", tenant_id=tenant_id, journey_id=str(journey_id),
+                journey_reference=reference, files=len(planned))
+    return len(planned)
 
 
 def _shown_identity(row: dict[str, Any]) -> dict[str, Any]:
