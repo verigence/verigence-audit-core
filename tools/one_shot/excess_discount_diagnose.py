@@ -21,6 +21,11 @@ def main() -> None:
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
         set_tenant_context(c, T)
+        counts = c.execute(text("""
+            SELECT x->>'status' AS status, count(*) AS rows, count(DISTINCT r.journey_id) AS bookings
+            FROM auditcore.p2_journey_runtime r, jsonb_array_elements(r.discount_variance) x
+            WHERE r.tenant_id=:t AND jsonb_typeof(r.discount_variance)='array' GROUP BY 1 ORDER BY 2 DESC"""), {"t": T}).all()
+        print("STORED LIST BY STATUS", [(a, b, d) for a, b, d in counts])
         for ref in REFS:
             row = c.execute(text("""
                 SELECT j.journey_id, r.discount_variance FROM auditcore.journeys j
