@@ -29,7 +29,7 @@ jobs:
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
       KIND: DISCOUNT_VARIANCE_RECOMPUTE
-      LABEL: ndc-not-confirmed-2026-12-02c-commit
+      LABEL: ndc-not-confirmed-2026-12-02d-commit
       REPORTS: ''
     steps:
       - uses: actions/setup-python@v5
