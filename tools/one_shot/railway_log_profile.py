@@ -4,7 +4,7 @@ Reads Railway log files fetched as JSON lines (deploy logs, HTTP logs, network f
 prints counts only: which log events flood after a deploy, which API paths send the most
 bytes, which destinations take the egress. Ids in paths are masked; no message text is printed.
 
-    python tools/one_shot/railway_log_profile.py deploy|http|flow <label> <file.jsonl>
+    python tools/one_shot/railway_log_profile.py deploy|http|flow|reason <label> <file.jsonl>
 """
 from __future__ import annotations
 
@@ -148,5 +148,34 @@ def flow(label: str, path: str) -> None:
             print(f"{size / 1e6:9.2f} MB {100 * size / total:5.1f}%  {count:7d} records  {key[1]} {key[2]}")
 
 
+
+_VALUE = re.compile(r"=\s*\([^)]*\)")
+_QUOTED = re.compile(r"'[^']*'")
+_WATCH_JOURNEY = "ea8e46b0-648f-4fad-b4d4-d7480429591c"  # the 27 Nov duplicate copy never deleted
+
+
+def reason(label: str, path: str) -> None:
+    """Why an error event happened: the error text with every value masked (ids, numbers,
+    quoted text, key values), so only the database's own wording and object names remain."""
+    data = [flat(row) for row in rows(path)]
+    print(f"\n=== {label}: {len(data)} lines ===")
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in data:
+        text = str(row.get("error") or row.get("detail") or "")
+        text = _VALUE.sub("=(<value>)", text)
+        text = _QUOTED.sub("'<text>'", text)
+        text = _ID.sub("<id>", text)
+        text = re.sub(r"\d+", "#", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        groups[f"{name(row)} | {text[:420]}"].append(row)
+    for key, items in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        journeys = {str(r.get("journey_id")) for r in items if r.get("journey_id")}
+        tenants = {str(r.get("tenant_id")) for r in items if r.get("tenant_id")}
+        stamps = sorted(str(r.get("timestamp") or "") for r in items)
+        print(f"{len(items):>5}  journeys={len(journeys)} projects={len(tenants)} "
+              f"watched_copy={'yes' if _WATCH_JOURNEY in journeys else 'no'} "
+              f"first={stamps[0][:19]} last={stamps[-1][:19]}")
+        print(f"       {key}")
+
 if __name__ == "__main__":
-    {"deploy": deploy, "http": http, "flow": flow}[sys.argv[1]](sys.argv[2], sys.argv[3])
+    {"deploy": deploy, "http": http, "flow": flow, "reason": reason}[sys.argv[1]](sys.argv[2], sys.argv[3])
