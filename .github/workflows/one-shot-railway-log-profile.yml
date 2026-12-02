@@ -1,0 +1,68 @@
+name: One-shot Railway log profile (read-only)
+
+# Read-only: counts of what the services log after a deploy, which API paths send the most
+# bytes and where each service's egress goes (hosting cost, product owner 2 Dec 2026).
+# Counts only; ids are masked and no log message text is printed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/diagnose-db-cost-0212]
+    paths:
+      - '.github/workflows/one-shot-railway-log-profile.yml'
+      - 'tools/one_shot/railway_log_profile.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-railway-log-profile
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      WORKER: verigence-p2-worker
+      API: verigence-audit-core
+      DI_WORKER: di-worker-v2
+      WORKER_DEPLOYMENT: 68c00e93-0de1-4cfc-96ff-031841bc5bdd
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the Railway CLI
+        run: |
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Fetch
+        shell: bash
+        run: |
+          set -uo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$API" --json >/dev/null
+          get() { out="$1"; shift; railway logs "$@" --json > "/tmp/$out.jsonl" 2> "/tmp/$out.err" || true; echo "$out: $(wc -l < /tmp/$out.jsonl) lines; $(head -c 300 /tmp/$out.err)"; }
+          # the worker after the 04:09 UTC deploy of 2 Dec: the minutes around the log flood
+          get worker_after_deploy "$WORKER_DEPLOYMENT" --service "$WORKER" --since 2026-12-02T04:09:00Z --until 2026-12-02T04:13:59Z --lines 20000
+          get worker_flood "$WORKER_DEPLOYMENT" --service "$WORKER" --since 2026-12-02T04:14:00Z --until 2026-12-02T04:14:59Z --lines 50000
+          get worker_then "$WORKER_DEPLOYMENT" --service "$WORKER" --since 2026-12-02T04:15:00Z --until 2026-12-02T04:25:00Z --lines 50000
+          get worker_quiet_hour --service "$WORKER" --since 20m --until 10m --lines 50000
+          # the API: what it sent, by path
+          get api_http --service "$API" --http --since 24h --lines 200000
+          # where the egress goes, two minutes each
+          get worker_flow --service "$WORKER" --network --since 12m --until 10m --lines 200000
+          get api_flow --service "$API" --network --since 12m --until 10m --lines 200000
+          get di_flow --service "$DI_WORKER" --network --since 12m --until 10m --lines 200000
+      - name: Profile
+        if: ${{ !cancelled() }}
+        run: |
+          python tools/one_shot/railway_log_profile.py deploy "worker, 5 minutes after the deploy started" /tmp/worker_after_deploy.jsonl
+          python tools/one_shot/railway_log_profile.py deploy "worker, the minute of the log flood" /tmp/worker_flood.jsonl
+          python tools/one_shot/railway_log_profile.py deploy "worker, the ten minutes after" /tmp/worker_then.jsonl
+          python tools/one_shot/railway_log_profile.py deploy "worker, ten ordinary minutes now" /tmp/worker_quiet_hour.jsonl
+          python tools/one_shot/railway_log_profile.py http "API requests, last 24 hours" /tmp/api_http.jsonl
+          python tools/one_shot/railway_log_profile.py flow "worker traffic, 2 minutes" /tmp/worker_flow.jsonl
+          python tools/one_shot/railway_log_profile.py flow "API traffic, 2 minutes" /tmp/api_flow.jsonl
+          python tools/one_shot/railway_log_profile.py flow "DI worker traffic, 2 minutes" /tmp/di_flow.jsonl

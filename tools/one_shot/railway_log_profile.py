@@ -1,0 +1,152 @@
+"""Read-only: what the services log and where their traffic goes (hosting cost, 2 Dec 2026).
+
+Reads Railway log files fetched as JSON lines (deploy logs, HTTP logs, network flow logs) and
+prints counts only: which log events flood after a deploy, which API paths send the most
+bytes, which destinations take the egress. Ids in paths are masked; no message text is printed.
+
+    python tools/one_shot/railway_log_profile.py deploy|http|flow <label> <file.jsonl>
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+
+_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_REF = re.compile(r"/[A-Za-z0-9_.%-]*\d[A-Za-z0-9_.%-]*")
+
+
+def rows(path: str) -> list[dict]:
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+def flat(row: dict) -> dict:
+    """Railway nests a JSON log line's own fields under attributes; one level, keys only matter."""
+    merged = dict(row)
+    for key in ("attributes", "fields"):
+        inner = row.get(key)
+        if isinstance(inner, dict):
+            merged.update(inner)
+        elif isinstance(inner, list):
+            for item in inner:
+                if isinstance(item, dict) and "key" in item:
+                    merged[str(item["key"])] = item.get("value")
+    message = row.get("message")
+    if isinstance(message, str) and message.startswith("{"):
+        try:
+            merged.update(json.loads(message))
+        except ValueError:
+            pass
+    return merged
+
+
+def name(row: dict) -> str:
+    for key in ("event", "msg"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            return _ID.sub("<id>", value)[:70]
+    message = str(row.get("message") or "")
+    return ("text: " + re.sub(r"\d+", "#", _ID.sub("<id>", message))[:60]) if message else "(empty)"
+
+
+def deploy(label: str, path: str) -> None:
+    data = [flat(r) for r in rows(path)]
+    print(f"\n===== {label}: {len(data)} log lines")
+    if not data:
+        return
+    keys = Counter(k for r in data[:2000] for k in r)
+    print("fields seen:", ", ".join(f"{k}({n})" for k, n in keys.most_common(40)))
+    stamps = [str(r.get("timestamp") or "")[:19] for r in data]
+    print("from", min(stamps), "to", max(stamps))
+    per_second = Counter(stamps)
+    print("busiest seconds:", per_second.most_common(8))
+    per_minute = Counter(s[:16] for s in stamps)
+    print("lines per minute:", sorted(per_minute.items()))
+    events = Counter((str(r.get("level") or r.get("severity") or ""), name(r)) for r in data)
+    print("-- events, most lines first")
+    for (level, event), count in events.most_common(45):
+        print(f"{count:8d}  {level:8s} {event}")
+    busy = {s for s, _ in per_second.most_common(40)}
+    peak = Counter(name(r) for r, s in zip(data, stamps) if s in busy)
+    print("-- in the 40 busiest seconds")
+    for event, count in peak.most_common(15):
+        print(f"{count:8d}  {event}")
+    loggers = Counter(str(r.get("logger") or r.get("logger_name") or "") for r in data)
+    print("-- by logger:", loggers.most_common(12))
+    top = events.most_common(6)
+    for (level, event), _ in top:
+        sample = next(r for r in data if name(r) == event)
+        print(f"-- fields of '{event}':", sorted(k for k in sample if k not in ("message",)))
+
+
+def http(label: str, path: str) -> None:
+    data = [flat(r) for r in rows(path)]
+    print(f"\n===== {label}: {len(data)} requests")
+    if not data:
+        return
+    print("fields seen:", sorted(Counter(k for r in data[:500] for k in r)))
+    stamps = [str(r.get("timestamp") or "")[:19] for r in data]
+    print("from", min(stamps), "to", max(stamps))
+    by: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for r in data:
+        route = _REF.sub("/#", _ID.sub("<id>", str(r.get("path") or "").split("?")[0]))
+        key = f"{r.get('method')} {route}"
+        tx = int(float(r.get("txBytes") or 0))
+        rx = int(float(r.get("rxBytes") or 0))
+        by[key][0] += 1
+        by[key][1] += tx
+        by[key][2] = max(by[key][2], tx)
+        by[key][3] += rx
+    total = sum(v[1] for v in by.values()) or 1
+    print(f"total sent {total / 1e6:.1f} MB in {len(data)} requests")
+    print("-- most bytes sent")
+    for key, (count, tx, biggest, _rx) in sorted(by.items(), key=lambda kv: -kv[1][1])[:30]:
+        print(f"{tx / 1e6:9.1f} MB {100 * tx / total:5.1f}%  {count:7d} calls  avg {tx / count / 1e3:8.1f} KB  max {biggest / 1e3:9.1f} KB  {key}")
+    print("-- most calls")
+    for key, (count, tx, _b, _rx) in sorted(by.items(), key=lambda kv: -kv[1][0])[:25]:
+        print(f"{count:7d} calls  {tx / 1e6:9.1f} MB  {key}")
+    agents = Counter(str(r.get("clientUa") or "")[:40] for r in data)
+    print("-- callers:", agents.most_common(8))
+
+
+def flow(label: str, path: str) -> None:
+    data = [flat(r) for r in rows(path)]
+    print(f"\n===== {label}: {len(data)} flow records")
+    if not data:
+        return
+    print("fields seen:", sorted(Counter(k for r in data[:500] for k in r)))
+    stamps = [str(r.get("timestamp") or "")[:19] for r in data]
+    print("from", min(stamps), "to", max(stamps))
+    by: dict[tuple, list[int]] = defaultdict(lambda: [0, 0])
+    for r in data:
+        direction = str(r.get("direction") or "")
+        if direction == "egress":
+            peer = f"{r.get('dstIp') or r.get('dst') or r.get('dst_ip')}:{r.get('dstPort') or r.get('dst_port') or r.get('port')}"
+        else:
+            peer = f"{r.get('srcIp') or r.get('src') or r.get('src_ip')}:{r.get('srcPort') or r.get('src_port') or r.get('port')}"
+        if re.match(r"100\.64\.", peer):
+            peer = "railway-edge (users)"
+        size = int(float(r.get("bytes") or r.get("byteCount") or r.get("txBytes") or 0))
+        key = (direction, str(r.get("peer_kind") or r.get("peerKind") or r.get("peer") or ""), peer)
+        by[key][0] += size
+        by[key][1] += 1
+    for direction in ("egress", "ingress"):
+        total = sum(v[0] for k, v in by.items() if k[0] == direction) or 1
+        print(f"-- {direction}: {total / 1e6:.1f} MB")
+        for key, (size, count) in sorted((kv for kv in by.items() if kv[0][0] == direction), key=lambda kv: -kv[1][0])[:14]:
+            print(f"{size / 1e6:9.2f} MB {100 * size / total:5.1f}%  {count:7d} records  {key[1]} {key[2]}")
+
+
+if __name__ == "__main__":
+    {"deploy": deploy, "http": http, "flow": flow}[sys.argv[1]](sys.argv[2], sys.argv[3])
