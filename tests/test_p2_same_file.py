@@ -1683,6 +1683,45 @@ def test_one_receipt_or_one_vin_is_one_booking_whatever_the_otf_was_read_as():
                               _identity(booking_refs=frozenset({"2"}), vin="MA1RA2TTKT6J34768"))
 
 
+def test_a_shared_receipt_number_does_not_join_two_sales_that_the_papers_tell_apart():
+    """Found 2026-12-02 in the deletions made so far. Product owner 2026-11-20: "the same receipt
+    on two bookings of different vehicles is still reported and the TL decides"."""
+    from audit_core.uc03_p2_same_file import (
+        booking_identified,
+        same_sale_fields,
+        two_sales_on_paper,
+    )
+
+    outlet, dealer = uuid4(), uuid4()
+    shared = {"receipt_numbers": frozenset({"AMCB322572627"}), "outlet_id": outlet, "dealer_id": dealer}
+    # ADI-RD-261124-008: another customer (no PAN in common, an Aadhaar found in both files),
+    # another model and another booking number.
+    booking = _identity(pan=None, aadhaar="123412341234", name="Asha Kumari Das", model_name="BOLERO",
+                        booking_refs=frozenset({"B-13000300"}), **shared)
+    mixed = _identity(pan=None, aadhaar="123412341234", name="Bimal Chandra Rout", model_name="BOLERO NEO",
+                      booking_refs=frozenset({"B-13000168"}), **shared)
+    assert same_sale_fields(booking, mixed) is not None  # found and reported, as before
+    assert two_sales_on_paper(booking, mixed) and not booking_identified(booking, mixed)
+    # UTK-JI-261026-008: one customer, two models under two booking numbers.
+    scorpio = _identity(model_name="SCORPIO N", booking_refs=frozenset({"B-13348112"}), **shared)
+    xuv = _identity(model_name="XUV 700", booking_refs=frozenset({"B-13312341"}), **shared)
+    assert two_sales_on_paper(xuv, scorpio) and not booking_identified(xuv, scorpio)
+    # ...unless the same VIN is on both: one car is one sale.
+    vin = "MA1RA2TTKT6J34768"
+    assert booking_identified(_identity(model_name="XUV 700", booking_refs=frozenset({"B-13312341"}), vin=vin, **shared),
+                              _identity(model_name="SCORPIO N", booking_refs=frozenset({"B-13348112"}), vin=vin,
+                                        **shared))
+    # What still joins on the receipt: one booking number misread on a copy, whatever the model
+    # reads as; another model under the same number; a firm and its proprietor (one PAN).
+    misread = _identity(model_name="XUV 3XO", booking_refs=frozenset({"13-1332333"}), **shared)
+    assert booking_identified(misread, _identity(model_name="SCORPIO N", booking_refs=frozenset({"13-13323332"}),
+                                                 **shared))
+    assert booking_identified(_identity(model_name="XUV 3XO", booking_refs=frozenset({"B-13312341"}), **shared),
+                              _identity(model_name="SCORPIO N", booking_refs=frozenset({"B-13312341"}), **shared))
+    firm = _identity(name="Asha Travels", booking_refs=frozenset({"B-13312341"}), **shared)
+    assert booking_identified(firm, _identity(name="Asha Kumari Das", booking_refs=frozenset({"B-13348112"}), **shared))
+
+
 def test_the_same_booking_merged_is_not_told():
     """Product owner 2026-11-17: the same booking's new pages are added, not reported."""
     from audit_core.uc03_p2_tenant_alerts import is_silent_merge

@@ -1092,6 +1092,45 @@ def pages_in_flight(connection: Connection, *, tenant_id: str, journey_id: UUID)
     ).scalar_one())
 
 
+def _booking_numbers_differ(new: FileIdentity, existing: FileIdentity) -> bool:
+    """A booking number read on both files and no two of them the same number: not equal, not
+    one inside the other, and more than two characters apart ("13-1332333" and "13-13323332"
+    are one number misread; "B-13312341" and "B-13348112" are two bookings)."""
+    from audit_core.uc03_p2_file_identity import _edits
+
+    def digits(code: str) -> str:
+        return max((run for run in _otf_core(code).split("-") if run.isdigit()), key=len, default="")
+
+    left = {d for code in new.booking_refs if (d := digits(code))}
+    right = {d for code in existing.booking_refs if (d := digits(code))}
+    if not left or not right or booking_reference_shared(new, existing):
+        return False
+    return not any(a == b or (min(len(a), len(b)) >= 5 and (a in b or b in a)) or _edits(a, b, 2) <= 2
+                   for a in left for b in right)
+
+
+def two_sales_on_paper(new: FileIdentity, existing: FileIdentity) -> bool:
+    """The two files' own papers say they are two sales, whatever receipt number they share
+    (product owner 2026-11-20: "the same receipt on two bookings of different vehicles is still
+    reported and the TL decides"; 2026-11-14: one customer can have several bookings, deleted
+    only on the same OTF). Either:
+
+    - two customers: a name on both that is not one person's, and no PAN in common (a firm and
+      its proprietor share the PAN and are one customer); or
+    - two vehicles: a model on both of two different families, and two different booking numbers.
+
+    Found 2026-12-02 in the deletions made so far: ADI-RD-261124-008 (another customer's
+    booking, another model and another booking number, deleted on a shared receipt number and
+    an Aadhaar found in both files) and UTK-JI-261026-008 (the customer's booking of another
+    model under another booking number, 25 documents)."""
+    names = bool(new.name and existing.name) and not same_name(new.name, existing.name)
+    if names and not _all_pans(new) & _all_pans(existing):
+        return True
+    models = (bool((new.model_id or new.model_key) and (existing.model_id or existing.model_key))
+              and not same_model(new, existing))
+    return models and _booking_numbers_differ(new, existing)
+
+
 def booking_identified(new: FileIdentity, existing: FileIdentity) -> bool:
     """The copy is known to be the same booking: the OTF in common, or -- whatever the OTF was
     read as -- the same dealer receipt number with the same customer, or the same VIN.
@@ -1102,8 +1141,16 @@ def booking_identified(new: FileIdentity, existing: FileIdentity) -> bool:
     booking form, scanned twice, read INV-3693 on one copy and 3714 on the other, so the copy
     was kept for the Team Lead although both carry dealer receipt AMCB336272627. A customer's
     second booking has its own receipt and its own vehicle: one receipt number, or one VIN,
-    is one booking, so a misread OTF no longer keeps the copy."""
-    if booking_reference_shared(new, existing) or same_sale_fields(new, existing) is not None:
+    is one booking, so a misread OTF no longer keeps the copy.
+
+    2026-12-02: never on a receipt number alone when the two files' own papers say they are two
+    sales (``two_sales_on_paper``) -- only the same booking number or the same VIN joins those;
+    otherwise the Team Lead decides."""
+    if booking_reference_shared(new, existing):
+        return True
+    if two_sales_on_paper(new, existing):
+        return bool(new.vin and new.vin == existing.vin and not two_people(new, existing))
+    if same_sale_fields(new, existing) is not None:
         return True
     # A file with no customer on it, joined by its receipt or chassis (2026-11-20).
     if part_of_sale_fields(new, existing) is not None:
