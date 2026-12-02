@@ -1560,6 +1560,7 @@ _TRIM_ONLY_VARIANT = re.compile(r"^V[0-9](?: LNT)?$")
 # December 2026's Veero wording (1 Dec 2026), read by the same rule: "V4/V6 &
 # LNT" is every V4 and V6, LNT or not ("V4 LNT" stays the LNT ones only), and
 # "1.5 & 1.6 V2 & LNT" every V2 of the 1.5 and 1.6 engines, any body, LNT or not.
+_BARE_N_TRIM = re.compile(r"^N[0-9]+$")
 _AND_LNT = re.compile(r"\s*&\s*LNT\s*$", re.IGNORECASE)
 _SIZES_AND_TRIM = re.compile(r"^\s*(\d\.\d(?:\s*&\s*\d\.\d)*)\s+(V[0-9])\s*$", re.IGNORECASE)
 
@@ -1573,6 +1574,12 @@ def _named_by_product_owner_rule(raw: str, variants: list[tuple[str, UUID]]) -> 
     if _TRIM_ONLY_VARIANT.match(key):
         wanted = set(key.split())
         return [variant_id for name, variant_id in variants if wanted <= set(variant_key(name).split())]
+    # Product owner, 2 Dec 2026: the bulletin's Bolero Neo "N10" ("N4/N8/N10/N11
+    # Refresh") is both Refresh N10 trims, the list's "N10 BS6.2 - R" and "N10 OPT".
+    if _BARE_N_TRIM.match(key):
+        found = [variant_id for name, variant_id in variants if variant_loose_key(name).split()[:1] == [key]]
+        if found:
+            return found
     sized = _SIZES_AND_TRIM.match(raw)
     if sized:
         sizes = tuple(re.split(r"\s*&\s*", sized.group(1)))
