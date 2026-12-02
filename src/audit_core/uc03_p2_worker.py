@@ -5894,16 +5894,43 @@ def _run_job(engine: Engine, job: dict[str, Any]) -> None:
 
 
 def claim_worker_jobs(engine: Engine) -> list[dict[str, Any]]:
-    """Take every pending one-off job (one worker gets each)."""
+    """Take pending one-off jobs (one worker gets each), never a second copy of a job that
+    is running.
+
+    One kind and label is one piece of work, and it runs once at a time (2 Dec 2026, found
+    live). A bulk upload's settle is asked for again by every booking of the drop whose checks
+    finish; a request made while the settle ran was a new pending row, and the other worker
+    (or this one, on another thread) took it and settled the same drop side by side: 93
+    overlapping pairs on two workers in a week, across 32 drops. Both copies carried the same
+    pages and deleted the same read booking; one won and the other failed at the last step,
+    after it had called Document Intelligence and the file store again -- on 2 Dec, 90 failed
+    deletion attempts against 37 that completed. Now the waiting request stays waiting until
+    the running copy has finished (or its heartbeat has stopped: reclaim_stalled_jobs), and of
+    several waiting for one label the oldest goes first."""
     with engine.begin() as connection:
         set_platform_super_admin_context(connection)
+        # One worker at a time decides, so two cannot each take a copy in the same moment.
+        connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('p2-worker-jobs-claim'))"))
         return [dict(r) for r in connection.execute(text("""
             UPDATE auditcore.p2_worker_jobs SET status = 'RUNNING', started_at_utc = now(), worker_id = :w,
                    heartbeat_at_utc = now(), attempts = attempts + 1
-            WHERE job_id IN (SELECT job_id FROM auditcore.p2_worker_jobs WHERE status = 'PENDING'
-                             ORDER BY requested_at_utc FOR UPDATE SKIP LOCKED LIMIT 5)
+            WHERE job_id IN (
+                SELECT p.job_id FROM auditcore.p2_worker_jobs p
+                WHERE p.status = 'PENDING'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auditcore.p2_worker_jobs r
+                      WHERE r.status = 'RUNNING' AND r.job_kind = p.job_kind
+                        AND r.tag IS NOT DISTINCT FROM p.tag
+                        AND COALESCE(r.heartbeat_at_utc, r.started_at_utc)
+                              > now() - make_interval(secs => :stale))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auditcore.p2_worker_jobs e
+                      WHERE e.status = 'PENDING' AND e.job_kind = p.job_kind
+                        AND e.tag IS NOT DISTINCT FROM p.tag
+                        AND (e.requested_at_utc, e.job_id) < (p.requested_at_utc, p.job_id))
+                ORDER BY p.requested_at_utc FOR UPDATE OF p SKIP LOCKED LIMIT 5)
             RETURNING job_id, job_kind, tag, reports
-        """), {"w": _WORKER_ID}).mappings().all()]
+        """), {"w": _WORKER_ID, "stale": _JOB_STALE_SECONDS}).mappings().all()]
 
 
 # A one-off job started by its variable runs to its end once per label (2 Dec 2026, hosting

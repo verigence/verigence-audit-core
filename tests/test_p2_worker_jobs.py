@@ -97,6 +97,93 @@ def test_a_job_whose_worker_stopped_is_taken_again_or_closed():
         engine.dispose()
 
 
+# ── one kind and label runs once at a time (2 Dec 2026) ──
+
+
+def _mark(engine, sql, **params):
+    with engine.begin() as c:
+        set_platform_super_admin_context(c)
+        c.execute(text(sql), params)
+
+
+def _add(engine, kind, tag, *, minutes_ago=0):
+    _mark(engine, "INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, requested_at_utc) "
+                  "VALUES (:k, :t, now() - make_interval(mins => :m))", k=kind, t=tag, m=minutes_ago)
+
+
+def _by_status(engine, tag):
+    with engine.begin() as c:
+        set_platform_super_admin_context(c)
+        return sorted(c.execute(text("SELECT status FROM auditcore.p2_worker_jobs WHERE tag = :t"),
+                                {"t": tag}).scalars().all())
+
+
+def test_a_settle_asked_for_while_one_runs_waits_until_that_one_has_finished():
+    """Found live 2 Dec 2026: a drop's settle was asked for again while it ran, the other
+    worker took the new request and both settled the same drop side by side -- each carried
+    the same pages and deleted the same read booking, and one of them failed at the last step."""
+    engine = database_engine()
+    try:
+        _jobs(engine, ("BULK_SETTLE", "t:drop-1"))
+        first = worker.claim_worker_jobs(engine)
+        assert [(j["job_kind"], j["tag"]) for j in first] == [("BULK_SETTLE", "t:drop-1")]
+        # A booking of the drop finishes its checks and asks for the settle again; another
+        # drop's settle and another kind of job with the same label are asked for too.
+        _add(engine, "BULK_SETTLE", "t:drop-1")
+        _add(engine, "BULK_SETTLE", "t:drop-2")
+        _add(engine, "BULK_UPLOAD", "t:drop-1")
+        second = worker.claim_worker_jobs(engine)
+        assert sorted((j["job_kind"], j["tag"]) for j in second) == [
+            ("BULK_SETTLE", "t:drop-2"), ("BULK_UPLOAD", "t:drop-1")]
+        assert _by_status(engine, "t:drop-1").count("PENDING") == 1
+        assert worker.claim_worker_jobs(engine) == []  # still running: still waiting
+        # The running settle finishes: the waiting one is taken at the next look.
+        _mark(engine, "UPDATE auditcore.p2_worker_jobs SET status='DONE', finished_at_utc=now() "
+                      "WHERE job_id = CAST(:id AS uuid)", id=str(first[0]["job_id"]))
+        third = worker.claim_worker_jobs(engine)
+        assert [(j["job_kind"], j["tag"]) for j in third] == [("BULK_SETTLE", "t:drop-1")]
+    finally:
+        _mark(engine, "DELETE FROM auditcore.p2_worker_jobs")
+        engine.dispose()
+
+
+def test_of_several_waiting_for_one_label_one_is_taken_and_the_oldest_first():
+    engine = database_engine()
+    try:
+        _mark(engine, "DELETE FROM auditcore.p2_worker_jobs")
+        _add(engine, "RULES_RERUN", "t:label", minutes_ago=5)
+        _add(engine, "RULES_RERUN", "t:label", minutes_ago=1)
+        _add(engine, "RULES_RERUN", "t:other")
+        with engine.begin() as c:
+            set_platform_super_admin_context(c)
+            oldest = str(c.execute(text("SELECT job_id FROM auditcore.p2_worker_jobs WHERE tag='t:label' "
+                                        "ORDER BY requested_at_utc LIMIT 1")).scalar_one())
+        claimed = worker.claim_worker_jobs(engine)
+        assert sorted(j["tag"] for j in claimed) == ["t:label", "t:other"]
+        assert oldest in {str(j["job_id"]) for j in claimed}
+        assert _by_status(engine, "t:label") == ["PENDING", "RUNNING"]
+    finally:
+        _mark(engine, "DELETE FROM auditcore.p2_worker_jobs")
+        engine.dispose()
+
+
+def test_a_copy_whose_worker_stopped_does_not_hold_the_waiting_one_back():
+    """A run whose heartbeat has stopped (a restart) is not running: the waiting request is
+    not kept waiting behind it."""
+    engine = database_engine()
+    try:
+        _jobs(engine, ("BULK_SETTLE", "t:drop-9"))
+        assert len(worker.claim_worker_jobs(engine)) == 1
+        _mark(engine, "UPDATE auditcore.p2_worker_jobs SET worker_id='gone:1', "
+                      "started_at_utc=now()-interval '20 minutes', heartbeat_at_utc=now()-interval '10 minutes'")
+        _add(engine, "BULK_SETTLE", "t:drop-9")
+        claimed = worker.claim_worker_jobs(engine)
+        assert [(j["job_kind"], j["tag"]) for j in claimed] == [("BULK_SETTLE", "t:drop-9")]
+    finally:
+        _mark(engine, "DELETE FROM auditcore.p2_worker_jobs")
+        engine.dispose()
+
+
 # ── a one-off job started by its variable: once per label, on one worker (2 Dec 2026) ──
 
 def _rows(engine):
