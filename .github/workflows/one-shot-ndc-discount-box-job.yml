@@ -28,9 +28,9 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      KIND: DISCOUNT_VARIANCE_RECOMPUTE
-      LABEL: ndc-compare-2026-12-01b-commit
-      REPORTS: ''
+      KIND: PAGE_IMAGES
+      LABEL: ndc-line-proof-papers-1
+      REPORTS: 'ADI-BM-261126-015:2'
     steps:
       - uses: actions/setup-python@v5
         with:
