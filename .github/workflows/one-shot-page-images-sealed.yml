@@ -1,0 +1,124 @@
+name: One-shot page images, sealed (DEV, read only)
+
+# The stored page of named NDC copies, by the PAGE_IMAGES worker job (read only). The picture
+# carries a customer's name, so it is never printed: it is sealed to the public key below and
+# only the sealed text reaches this log. Booking references only in the clear.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/ndc-page-images-sealed]
+    paths:
+      - '.github/workflows/one-shot-page-images-sealed.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
+      LABEL: papers-2026-12-02
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install 'psycopg[binary]>=3.2,<4'
+          npm install --global @railway/cli@5.70.0
+      - name: Reach the live database
+        shell: bash
+        run: |
+          set -euo pipefail
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          url="$(python - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  print(value)
+                  break
+          PY
+          )"
+          rm -f /tmp/vars.json
+          test -n "$url"
+          echo "::add-mask::$url"
+          echo "DB=$url" >> "$GITHUB_ENV"
+      - name: Ask for the pages and seal them
+        shell: bash
+        env:
+          COPIES: UTK-PP-261023-008:2c36da5f,UTK-SB-261118-003:c0251bbd,UTK-SU-261101-001:43b1af04,ADI-SJ-261102-002:bcaba0b1,UTK-SA-261103-044:dc89c602,ADI-SJ-261120-001:6f96b2da
+          REPORT_PUBLIC_KEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0vjmY1VrUoPjZ5VHdaAN
+            KIWjL2KTK9C7DPjk9JQhTEvHTtYCbU8MIyZvHndrU2k98xpLgc7EYhWz2kTJtABZ
+            X2svrrS6mXhBaQG3iXP4Wm58gyWCzKPS4iXZNWyDYwgsmXJ3noV3m7E7I+lylOOZ
+            3TiXs3WM0PTCgq1986JuSUcYBlYt7Xq+3mlwkL7O0dmq05pTxBrAYcWmgaO+NFo+
+            gWGg3xuHrW3Y6BgxF6GDAfPf8wC6SzOnUruTqa2/ivu+lgsXbiNJ92gvABaJbNM1
+            m10+Gf7GwgU0KJiWWS27PoJHqgQexHS6yJ/Fo8zcfqIUxLEPY5fCQ0jYVnmHuNAN
+            7JELlG0YqLgOK+XL5IsfqFR8zSo3Eb+JXXfzBP4Tn3T+3owsv7wtn7sa3F4J/+SU
+            BcNc6lhR8bDxM/8kcQymGjirWahNnoXjWWrGTz6+GpKgkGZTzLUFy//gxFzvykHl
+            Hq/q+ZvhP+5bzFyMUsGyAUjqHJhJHftXQNRAPo7n1rUhAgMBAAE=
+            -----END PUBLIC KEY-----
+        run: |
+          python -m pip install --quiet cryptography
+          python - <<'PY'
+          import base64, json, os, time, zlib, psycopg
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          tenant = os.environ["TENANT"]
+          label = os.environ["LABEL"]
+          out = {}
+          with psycopg.connect(os.environ["DB"], autocommit=True) as c:
+              c.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+              for n, item in enumerate(os.environ["COPIES"].split(",")):
+                  ref, doc = item.strip().split(":")
+                  row = c.execute(
+                      "SELECT q.page_numbers FROM auditcore.journeys j JOIN auditcore.p2_document_queue q "
+                      "ON q.tenant_id=j.tenant_id AND q.journey_id=j.journey_id "
+                      "WHERE j.tenant_id=%s AND j.journey_reference=%s AND q.di_document_id::text LIKE %s "
+                      "ORDER BY q.updated_at_utc DESC LIMIT 1", (tenant, ref, doc + "%")).fetchone()
+                  if not row or not row[0]:
+                      print("NO PAGE", ref, doc)
+                      continue
+                  page = row[0][0]
+                  tag = f"{tenant}:{label}-{n}"
+                  done = c.execute("SELECT job_id FROM auditcore.p2_worker_jobs WHERE job_kind='PAGE_IMAGES' AND tag=%s", (tag,)).fetchone()
+                  job_id = done[0] if done else c.execute(
+                      "INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+                      "VALUES ('PAGE_IMAGES', %s, %s, 'claude-github-actions') RETURNING job_id", (tag, [f"{ref}:{page}"])).fetchone()[0]
+                  for _ in range(90):
+                      status, detail = c.execute("SELECT status, detail FROM auditcore.p2_worker_jobs WHERE job_id=%s", (job_id,)).fetchone()
+                      if status in ("DONE", "FAILED"):
+                          break
+                      time.sleep(5)
+                  result = {}
+                  try:
+                      result = json.loads(detail or "{}")
+                  except ValueError:
+                      pass
+                  pages = result.get("pages") or []
+                  print("PAGE", ref, doc, "page", page, status, "pictures", len(pages), "missing", [m.get("why") for m in result.get("missing") or []])
+                  for picture in pages:
+                      out[f"{ref}-{doc}-p{page}"] = picture["jpegBase64"]
+          payload = zlib.compress(json.dumps(out).encode(), 6)
+          key, nonce = AESGCM.generate_key(256), os.urandom(12)
+          sealed = nonce + AESGCM(key).encrypt(nonce, payload, None)
+          wrapped = serialization.load_pem_public_key(os.environ["REPORT_PUBLIC_KEY"].encode()).encrypt(
+              key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+          print("SEALKEY", base64.b64encode(wrapped).decode())
+          body = base64.b64encode(sealed).decode()
+          for n, start in enumerate(range(0, len(body), 3000)):
+              print(f"SEAL {n:05d} {body[start:start + 3000]}")
+          print("SEALEND", len(body))
+          PY
