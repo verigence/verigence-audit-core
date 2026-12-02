@@ -363,6 +363,7 @@ def test_the_copies_whose_charges_do_not_add_up_are_in_doubt(monkeypatch):
     ]
     monkeypatch.setattr(st, "copies_not_adding_up", lambda *a, **k: (2, copies))
     monkeypatch.setattr(st, "pages_disagree_on_discounts", lambda *a, **k: {})
+    monkeypatch.setattr(st, "discount_proofs", lambda *a, **k: {})
     doubt = st.charges_in_doubt(None, tenant_id="t", journey_id=None)
     assert list(doubt) == ["a"] and "Net Value printed Rs 12,10,000" in doubt["a"]
     # with them, the discount lines two NDC pages give with different amounts (2026-12-01)
@@ -458,13 +459,43 @@ def test_of_two_discounts_each_is_proven_by_its_own_total() -> None:
     assert st.discounts_proven(misread) == {"ADDITIONAL_DISCOUNT"}
 
 
-def test_charges_in_doubt_names_the_lines_a_total_proves(monkeypatch) -> None:
+def test_the_pages_own_discount_total_proves_the_rows_that_make_it_up() -> None:
+    """UTK-RM-261030-007's Account Statement: Scheme Rs 18,000 and Other Rs 7,000 in the Discount
+    Details box, "Less: Discount" Rs 25,000. The page prints the discount twice."""
     from audit_core import uc03_statement_totals as st
 
-    copies = [{"documentId": "a", "document": "NDC", "pageNumber": 3, "discountsProven": ["CASH_DISCOUNT"],
-               "differences": [{"total": "Net Value", "printed": D(2668137), "rows": D(2668218),
-                                "difference": D(-81)}]}]
-    monkeypatch.setattr(st, "copies_not_adding_up", lambda *a, **k: (1, copies))
+    rows = [{"particulars_raw": "Ex Showroom", "debit_amount": 1011500},
+            {"particulars_raw": "Scheme", "credit_amount": 18000, "discount_detail": True},
+            {"particulars_raw": "Other", "credit_amount": 7000, "discount_detail": True}]
+    assert st.discounts_proven({"line_items": rows, "discount_value": "25000"}) == {"CASH_DISCOUNT", "ADDITIONAL_DISCOUNT"}
+    assert st.discounts_proven({"line_items": rows, "discount_details_total": "18000"}) == {"CASH_DISCOUNT"}
+    assert st.discounts_proven({"line_items": rows, "discount_value": "52000"}) == set()
+    assert st.discounts_proven({"line_items": rows}) == set()
+
+
+def test_every_ndc_copy_says_which_discount_lines_its_totals_prove(monkeypatch) -> None:
+    """Product owner 2026-12-02: "put excess discount which is not confirmed with a added tag not
+    confirmed.. but pls show". A page whose charges add up, with no printed total that has the
+    discount in it (Utkal's Total Cost), proves nothing about the discount: said, per copy."""
+    from audit_core import uc03_statement_totals as st
+
+    charges = [{"particulars_raw": "Vehicle cost", "debit_amount": 932000},
+               {"particulars_raw": "Registration", "debit_amount": 77200},
+               {"particulars_raw": "MR No. 1", "credit_amount": 1004200},
+               {"particulars_raw": "Other Discount (if any)", "credit_amount": 5000}]
+    documents = [
+        {"documentId": "cost-only", "fields": {"line_items": charges, "total_cost": "1009200"}},
+        {"documentId": "with-receipt", "fields": {"line_items": charges, "total_cost": "1009200",
+                                                   "total_receipts": "1009200"}},
+        {"documentId": "no-discount", "fields": {"line_items": charges[:3], "total_cost": "1009200"}},
+    ]
+    monkeypatch.setattr(st, "load_ledger_documents", lambda *a, **k: documents)
+    monkeypatch.setattr(st, "_pages", lambda *a, **k: {"cost-only": 23})
+    proofs = st.discount_proofs(None, tenant_id="t", journey_id=None)
+    assert proofs == {
+        "cost-only:unproven": "NDC (page 23): no total the page prints adds up with this discount in it",
+        "with-receipt:proven": "ADDITIONAL_DISCOUNT",
+    }
+    monkeypatch.setattr(st, "copies_not_adding_up", lambda *a, **k: (3, []))
     monkeypatch.setattr(st, "pages_disagree_on_discounts", lambda *a, **k: {})
-    doubt = st.charges_in_doubt(None, tenant_id="t", journey_id=None)
-    assert set(doubt) == {"a", "a:proven"} and doubt["a:proven"] == "CASH_DISCOUNT"
+    assert st.charges_in_doubt(None, tenant_id="t", journey_id=None) == proofs

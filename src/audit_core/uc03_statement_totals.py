@@ -67,9 +67,10 @@ TASK_TYPE = "STATEMENT_ROWS_DO_NOT_ADD_UP"
 # A total and its rows agree within this (product owner: document differences
 # are tolerated within Rs 10).
 ADDS_UP_TOLERANCE = Decimal(10)
-# charges_in_doubt: "<document id>" + this -> the discount keys of a copy in doubt that a
-# printed total of the page proves all the same.
+# charges_in_doubt: "<document id>" + these -> the discount keys of an NDC copy that a printed
+# total of the page proves, and why its other discount lines are not confirmed by the page.
 PROVEN_SUFFIX = ":proven"
+UNPROVEN_SUFFIX = ":unproven"
 # More discount rows than this and the ways they may be split are not tried.
 _MAX_SPLIT = 8
 # More rows the reader took into no line than this, on one side, and they are
@@ -78,6 +79,8 @@ _MAX_UNNAMED = 3
 _CHARGES_TOTALS = {"total_cost": "Total Cost", "gross_value": "Gross Value"}
 _NET_TOTALS = {"net_value": "Net Value"}
 _RECEIPT_TOTALS = {"total_receipts": "Total Receipts"}
+# The discount total a page prints: "Less: Discount", and the "Total" of its Discount Details box.
+_DISCOUNT_TOTALS = ("discount_value", "discount_details_total")
 _COST_SHEET_TOTAL = ("total_on_road_price", "On-road total")
 # A cost sheet's own total and sub-total rows, never a charge.
 _COST_SHEET_SUMMARY = ("TOTAL", "GRAND TOTAL", "ON ROAD", "ONROAD", "NET AMOUNT", "SUB TOTAL", "SUBTOTAL")
@@ -293,6 +296,14 @@ def statement_differences(fields: dict[str, Any]) -> list[dict[str, Any]] | None
 # line is in each. A total that adds up without any discount (Utkal's Total Cost) proves none.
 # Live on 1 Dec 2026, of the 202 bookings whose discount nothing confirmed: every discount
 # line proven on 61, some on 45, none on 96.
+#
+# The same test read the other way (the same day: "put excess discount which is not confirmed
+# with a added tag not confirmed.. but pls show"): on 126 bookings the page's charges add up
+# and no printed total has the discount in it, so nothing on the page says the amount was read
+# right (Utkal 78, Aditya 30, Shivnath 18), and on 66 more that holds for some of the lines.
+# Such a line above its entitlement was counted as excess as read. It is now shown with the
+# others as excess not confirmed (uc03_discount_given.READING_IN_DOUBT), unless a second
+# document gives the same figure.
 def discounts_proven(fields: dict[str, Any]) -> set[str]:
     """The discount keys of one NDC copy that a printed total of the page proves."""
     lines = line_rows(fields.get("line_items"))
@@ -323,6 +334,11 @@ def discounts_proven(fields: dict[str, Any]) -> set[str]:
     for key in _RECEIPT_TOTALS:
         if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
             printed.append((abs(amount), with_the_money))
+    # ... and the discount total the page prints ("Less: Discount", the Discount Details box's
+    # "Total"): the rows that make it up.
+    for key in _DISCOUNT_TOTALS:
+        if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
+            printed.append((abs(amount), lambda share: [share]))
     proven: set[str] = set()
     keys = sorted(discounts)
     for amount, ways in printed:
@@ -409,9 +425,7 @@ def copies_not_adding_up(connection: Connection, *, tenant_id: str, journey_id: 
             judged += 1
             if differences:
                 out.append({"documentId": str(doc["documentId"]), "documentType": document_type, "document": name,
-                            "pageNumber": pages.get(str(doc["documentId"])), "differences": differences,
-                            "discountsProven": sorted(discounts_proven(doc["fields"]))
-                            if document_type == ACCOUNT_STATEMENT_TYPE else []})
+                            "pageNumber": pages.get(str(doc["documentId"])), "differences": differences})
     return judged, sorted(out, key=lambda d: (d["pageNumber"] is None, d["pageNumber"] or 0, d["documentId"]))
 
 
@@ -422,22 +436,44 @@ def charges_in_doubt(connection: Connection, *, tenant_id: str, journey_id: UUID
     reading is corrected: the product owner's first sum, "all these values should add
     up as one sum" (2026-11-17). A PC's closure of the reading task does not change it:
     a closure is not a reading. With them, the discount lines two NDC forms give with
-    different amounts (2026-12-01), and for a copy in doubt the discount lines a printed
-    total of the page proves (2026-12-02, PROVEN_SUFFIX)."""
+    different amounts (2026-12-01), and of every NDC copy the discount lines a printed
+    total of the page proves and why the others are not confirmed (2026-12-02,
+    discount_proofs)."""
     _, copies = copies_not_adding_up(connection, tenant_id=tenant_id, journey_id=journey_id)
     out: dict[str, str] = {}
     for copy in copies:
         charges = [d for d in copy["differences"] if d["total"] != "Total Receipts"]
         if charges:
             out[copy["documentId"]] = describe([{**copy, "differences": charges}])
-            # ... but for the discount lines a printed total of the page proves (2026-12-02,
-            # discounts_proven): "<document id>:proven" -> their keys.
-            if copy.get("discountsProven"):
-                out[f"{copy['documentId']}{PROVEN_SUFFIX}"] = ",".join(copy["discountsProven"])
+    out.update(discount_proofs(connection, tenant_id=tenant_id, journey_id=journey_id))
     # A discount line two NDC forms on file give with different amounts is in doubt too
     # (product owner 2026-12-01, "read and compare"): "<document id>:<discount key>" -> the
     # two amounts. Read by uc03_discount_given only; no document has such an id.
     out.update(pages_disagree_on_discounts(connection, tenant_id=tenant_id, journey_id=journey_id))
+    return out
+
+
+def discount_proofs(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, str]:
+    """Of every NDC copy of the Journey that gives a discount: ``"<document id>:proven"`` -> the
+    discount keys a printed total of the page proves (discounts_proven), and
+    ``"<document id>:unproven"`` -> why the others are not confirmed by the page (product owner
+    2026-12-02). Read by uc03_discount_given only; no document has such an id."""
+    pages = _pages(connection, tenant_id=tenant_id, journey_id=journey_id)
+    out: dict[str, str] = {}
+    for doc in load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id,
+                                     document_type=ACCOUNT_STATEMENT_TYPE):
+        fields = doc["fields"]
+        given = set(read_statement(line_rows(fields.get("line_items"))).discounts)
+        if not given:
+            continue
+        proven = discounts_proven(fields)
+        document = str(doc["documentId"])
+        if proven:
+            out[f"{document}{PROVEN_SUFFIX}"] = ",".join(sorted(proven))
+        if given - proven:
+            page = pages.get(document)
+            out[f"{document}{UNPROVEN_SUFFIX}"] = (
+                f"NDC{f' (page {page})' if page else ''}: no total the page prints adds up with this discount in it")
     return out
 
 

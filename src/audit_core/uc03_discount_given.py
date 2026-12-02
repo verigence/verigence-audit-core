@@ -368,32 +368,36 @@ def pages_apart(row: dict[str, Any], in_doubt: dict[str, str] | None) -> str | N
 
 
 def doubtful_reading(row: dict[str, Any], amount: Decimal, in_doubt: dict[str, str] | None) -> str | None:
-    """Why the given ``amount`` cannot be trusted yet: every NDC / cost-sheet copy that
-    gives it does not add up (``in_doubt``: document id -> why) and none of its printed
-    totals proves this line. None when one copy giving it adds up or proves the line, or
-    none is in doubt. (A second document may still confirm it: ``confirmed_by`` /
-    ``total_confirmed_by``.)"""
+    """Why the given ``amount`` is not confirmed by the page it is read from, in words: no
+    NDC / cost-sheet copy that gives it proves it -- the copy does not add up (``in_doubt``:
+    document id -> why), or no total it prints has this line in it. None when one copy giving
+    it proves the line, or none is in question. (A second document may still confirm it:
+    ``confirmed_by`` / ``total_confirmed_by``.)"""
     if not in_doubt:
         return None
     # A statement's discount total this line makes up with others ("total") gives it too.
     giving = [s for s in row.get("sources") or []
               if _norm_type(s.get("documentType")) in _STATEMENT_NORM
               and _dec(s.get("amount")) is not None and (abs(_dec(s.get("amount")) - amount) <= 1 or s.get("total"))]
-    if not giving or any(not _in_doubt(row, s, in_doubt) for s in giving):
+    whys = [_not_confirmed(row, s, in_doubt) for s in giving]
+    if not giving or any(why is None for why in whys):
         return None
-    return in_doubt[str(giving[0].get("documentId"))]
+    return whys[0]
 
 
-def _in_doubt(row: dict[str, Any], source: dict[str, Any], in_doubt: dict[str, str]) -> bool:
-    """The copy does not add up, and no printed total of it proves this line all the same
-    (uc03_statement_totals.discounts_proven, product owner 2026-12-02: a form takes a discount
-    off its charges or counts it with the money received, and that total proves it)."""
-    from audit_core.uc03_statement_totals import PROVEN_SUFFIX
+def _not_confirmed(row: dict[str, Any], source: dict[str, Any], in_doubt: dict[str, str]) -> str | None:
+    """Why the copy does not confirm this line, None when it does: a printed total of the page
+    proves the line (uc03_statement_totals.discounts_proven, product owner 2026-12-02: a form
+    takes a discount off its charges or counts it with the money received, and that total
+    proves it), or the copy is not in question at all."""
+    from audit_core.uc03_statement_totals import PROVEN_SUFFIX, UNPROVEN_SUFFIX
 
     document = str(source.get("documentId"))
-    if document not in in_doubt:
-        return False
-    return str(row.get("key")) not in in_doubt.get(f"{document}{PROVEN_SUFFIX}", "").split(",")
+    if str(row.get("key")) in in_doubt.get(f"{document}{PROVEN_SUFFIX}", "").split(","):
+        return None
+    if document in in_doubt:
+        return f"the NDC does not add up: {in_doubt[document]}"
+    return in_doubt.get(f"{document}{UNPROVEN_SUFFIX}")
 
 
 # The consumer scheme's benefits given in kind: the accessories kit and the free
@@ -504,10 +508,12 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
     screens said three things about one line).
 
     * ENTITLEMENT_UNKNOWN: no master to compare with (``unknown_reason``);
-    * READING_IN_DOUBT: above the entitlement, but read from an NDC / cost sheet
-      that does not add up, or given a different amount by another NDC page
-      (``in_doubt``, uc03_statement_totals.charges_in_doubt):
-      listed apart with why, never counted as excess (2026-11-17) -- unless a second
+    * READING_IN_DOUBT -- excess not confirmed: above the entitlement, but read from an
+      NDC / cost sheet that does not add up, from an NDC no printed total of which has
+      the line in it (2026-12-02), or given a different amount by another NDC page
+      (``in_doubt``, uc03_statement_totals.charges_in_doubt): shown with the excess
+      lines under a "Not confirmed" tag with why, never counted as confirmed excess
+      (2026-11-17; shown with them 2026-12-02) -- unless a second
       document gives the same figure, or the same total (``confirmedBy``, 2026-12-01):
       the line is then judged like any other;
     * the consumer offer: cash above the scheme's cash offer is excess (product
@@ -549,7 +555,6 @@ def assess(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = No
         entitled_amount = entitled(row)
         extra = amount - entitled_amount
         doubt = doubtful_reading(row, amount, in_doubt) if extra > LINE_TOLERANCE else None
-        doubt = f"the NDC does not add up: {doubt}" if doubt is not None else None
         if doubt is None and extra > LINE_TOLERANCE:
             apart = pages_apart(row, in_doubt)
             doubt = f"the NDC's pages give different amounts: {apart}" if apart is not None else None
@@ -616,7 +621,9 @@ def _confirmation_said(item: dict[str, Any]) -> dict[str, Any]:
     is what every screen shows beside the line."""
     if not item.get("confirmedBy"):
         return item
-    said = f"{str(item.get('doubt') or 'the NDC does not add up').split(':')[0]}, but {item['confirmedBy']}"
+    doubt = str(item.get("doubt") or "the NDC does not add up")
+    short = doubt.split(":")[0] if doubt.startswith("the NDC") else "no total of the NDC proves it"
+    said = f"{short}, but {item['confirmedBy']}"
     return {**item, "reason": f"{item['reason']}; {said}" if item.get("reason") else said}
 
 

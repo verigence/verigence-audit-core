@@ -416,7 +416,8 @@ def conclude_benefit(row: dict[str, Any], *, unknown_results: frozenset[str]) ->
         out.update(conclusion=CANNOT, rule="AS-04",
                    reason=f"Above the grid tier it was judged at; {reason}." if reason else "Above its grid tier.")
     elif status == "READING_IN_DOUBT":
-        out.update(conclusion=CANNOT, rule="AS-04", reason=f"Not judged yet: {reason}." if reason else "Not judged yet.")
+        out.update(conclusion=CANNOT, rule="AS-04",
+                   reason=f"Above its entitlement, not confirmed: {reason}." if reason else "Above its entitlement, not confirmed.")
     else:
         out.update(conclusion=CANNOT, rule="AS-04",
                    reason="Not judged yet" + (f": {reason}." if reason else "."))

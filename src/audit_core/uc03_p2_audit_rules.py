@@ -672,8 +672,9 @@ def excess_discount(facts: _Facts) -> RuleOutcome:
         # its discounts are judged once the reading is corrected (task: NDC rows do not add up).
         why = str(doubt[0]["reason"])
         if not why.startswith("the NDC does not add up: "):
-            # two NDC pages give the line different amounts (2026-12-01)
-            return RuleOutcome(code, "SKIPPED", f"Not judged yet: {doubt_note} -- {why}.")
+            # two NDC pages give the line different amounts (2026-12-01), or no total of its
+            # page has the line in it (2026-12-02): excess, not confirmed
+            return RuleOutcome(code, "SKIPPED", f"Excess not confirmed: {doubt_note} -- {why}.")
         return RuleOutcome(code, "SKIPPED", f"Not judged yet: {doubt_note} read from an NDC that does not add up "
                                             f"({why.removeprefix('the NDC does not add up: ')}).")
     if not over and extra_total <= _TOLERANCE:
