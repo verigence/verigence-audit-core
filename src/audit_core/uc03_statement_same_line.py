@@ -19,7 +19,9 @@ does; a copy that already adds up, prints no total, or adds up more than one way
 it is, and the line stays with a person. Nothing is worked out from the totals: only the
 amounts read off the page are used.
 
-Live, read only, 2 Dec 2026 (Mahindra Orissa, 2,661 NDC copies): see the pull request.
+Live, read only, 2 Dec 2026 (Mahindra Orissa, 1,855 NDC forms): 30 have a line read twice; 13 are
+settled (12 with every row counting -- two insurance rows, two accessory rows, two discount
+rows -- and 1 with one reading standing), and all 13 then add up. The other 17 stay with a person.
 """
 from __future__ import annotations
 
