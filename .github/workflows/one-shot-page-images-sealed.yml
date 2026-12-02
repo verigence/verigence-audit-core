@@ -22,7 +22,7 @@ jobs:
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      LABEL: papers-2026-12-02
+      LABEL: papers-2026-12-02b
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -56,7 +56,7 @@ jobs:
       - name: Ask for the pages and seal them
         shell: bash
         env:
-          COPIES: UTK-PP-261023-008:2c36da5f,UTK-SB-261118-003:c0251bbd,UTK-SU-261101-001:43b1af04,ADI-SJ-261102-002:bcaba0b1,UTK-SA-261103-044:dc89c602,ADI-SJ-261120-001:6f96b2da
+          COPIES: UTK-SA-261105-003:dc3ee20c,ADI-SJ-261114-010:a4e5ce1a,ADI-SJ-261126-003:d1a0b30a,ADI-RD-261113-028:76bbf767,UTK-SA-261103-044:dc89c602
           REPORT_PUBLIC_KEY: |
             -----BEGIN PUBLIC KEY-----
             MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0vjmY1VrUoPjZ5VHdaAN
