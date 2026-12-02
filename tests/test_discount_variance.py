@@ -233,9 +233,15 @@ def _statement_deal_with_excess(journey):
     # only as a document on file gives it (2026-11-03).
     from test_uc03_account_statement import _ledger, _sync
 
-    _ledger(journey, [{"particulars_raw": "Ex-Showroom", "debit_amount": 1000000},
-                      {"particulars_raw": "Cash Discount", "credit_amount": 30000},
-                      {"particulars_raw": "Corporate Discount", "credit_amount": 13000}])
+    document_id, _ = _ledger(journey, [{"particulars_raw": "Ex-Showroom", "debit_amount": 1000000},
+                                       {"particulars_raw": "Cash Discount", "credit_amount": 30000},
+                                       {"particulars_raw": "Corporate Discount", "credit_amount": 13000}])
+    # Its Net Value has both discounts in it: the page proves them (2026-12-02; without a total
+    # that does, a discount above its entitlement is excess not confirmed).
+    from p2_support import add_extracted_field
+
+    add_extracted_field(journey, di_document_id=document_id, field_key="net_value", value="957000",
+                        document_type="customer_ledger")
     _sync(journey)
     _sql(journey, "INSERT INTO auditcore.commercial_line_source_values (tenant_id, journey_id, line_kind, "
                   "component_key, source_document_type, amount, source_document_id) "
@@ -804,3 +810,56 @@ def test_the_pages_that_disagree_on_a_discount_are_read_from_the_copies() -> Non
     assert statement.pages_disagreeing(copies) == {}
     _, copies = statement.combine_statements([doc("final", 7000, 30), ({**doc("first", 0, 0)[0]}, rows)])
     assert statement.pages_disagreeing(copies) == {}
+
+
+def test_a_line_a_printed_total_of_the_page_proves_is_judged_though_the_page_does_not_add_up():
+    """Product owner 2026-12-02: the cash discount counted with the money received is proven by the
+    Total Receipt, whatever a misread charge does to the Net Value. Another line of the page is not."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 3): Net Value printed Rs 26,68,137, its rows add up to Rs 26,68,218",
+             "doc-1:proven": "ADDITIONAL_DISCOUNT"}
+
+    def row(key: str) -> dict:
+        return _d(key, "5000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[{"document": "NDC (Account Statement)", "documentType": "account_statement",
+                            "amount": "9000.00", "documentId": "doc-1"}])
+
+    [item] = dg.assess([row("ADDITIONAL_DISCOUNT")], doubt)
+    assert item["status"] == dg.OVER and item["variance"] == Decimal(4000)
+    [item] = dg.assess([row("CASH_DISCOUNT")], doubt)
+    assert item["status"] == dg.READING_IN_DOUBT
+    [item] = dg.assess([row("ADDITIONAL_DISCOUNT")], {"doc-1": doubt["doc-1"]})
+    assert item["status"] == dg.READING_IN_DOUBT
+
+
+def test_an_excess_line_no_total_of_its_page_proves_is_excess_not_confirmed():
+    """Product owner 2026-12-02: "put excess discount which is not confirmed with a added tag not
+    confirmed.. but pls show". The page's charges add up; no total it prints has the discount in
+    it. The line is shown as excess not confirmed with why -- unless a second document gives the
+    same figure, or the line is within its entitlement."""
+    from audit_core import uc03_discount_given as dg
+
+    why = "NDC (page 23): no total the page prints adds up with this discount in it"
+    proofs = {"doc-1:unproven": why}
+    ndc = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "9000.00",
+           "documentId": "doc-1"}
+
+    def row(given: str = "5000", *others: dict) -> dict:
+        return _d("ADDITIONAL_DISCOUNT", given, "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[ndc, *others])
+
+    [item] = dg.assess([row()], proofs)
+    assert item["status"] == dg.READING_IN_DOUBT and item["variance"] == Decimal(4000) and item["reason"] == why
+    # a total of the page proves this line: judged
+    [item] = dg.assess([row()], {**proofs, "doc-1:proven": "ADDITIONAL_DISCOUNT"})
+    assert item["status"] == dg.OVER
+    # the invoice gives the same figure: judged, and it says so
+    invoice = {"document": "Vehicle invoice", "documentType": "vehicle_invoice", "documentId": "inv-1",
+               "amount": "9000.00"}
+    [item] = dg.assess([row("5000", invoice)], proofs)
+    assert item["status"] == dg.OVER
+    assert item["reason"] == "no total of the NDC proves it, but the Vehicle invoice gives the same figure"
+    # within its entitlement nothing is in question
+    [item] = dg.assess([row("9000")], proofs)
+    assert item["status"] == dg.WITHIN

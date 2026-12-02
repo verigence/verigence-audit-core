@@ -165,7 +165,7 @@ VERDICT_LABELS = {
     OVER: "Over entitlement", KIT_AS_CASH: "Kit given as cash",
     UNLESS_INHOUSE: "Over unless in-house insurance / EW",
     FIGURES_DISAGREE: "Statement and Tally disagree",
-    READING_IN_DOUBT: "NDC reading in doubt",
+    READING_IN_DOUBT: "Excess, not confirmed",
     UNKNOWN: "Entitlement unknown", UNDER: "Under entitlement",
 }
 _DISCOUNT_RULES = ("EXCESS_DISCOUNT", "KIT_GIVEN_AS_CASH")
