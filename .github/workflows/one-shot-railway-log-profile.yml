@@ -46,15 +46,10 @@ jobs:
           # at most 5000 lines a call: fetch in slices and append
           get() { out="$1"; shift; railway logs "$@" --json --lines 5000 >> "/tmp/$out.jsonl" 2>> "/tmp/$out.err" || true; }
           said() { for f in "$@"; do echo "$f: $(wc -l < /tmp/$f.jsonl 2>/dev/null || echo 0) lines; $(sort -u /tmp/$f.err 2>/dev/null | head -c 300)"; done; }
-          # why a duplicate copy's delete fails (the reason is masked before it is printed)
-          get delete_failed --service "$WORKER" --filter "@event:p2_journey_delete_db_failed" --since 2026-12-02T08:29:00Z
-          get worker_errors --service "$WORKER" --filter "@level:error" --since 2026-12-02T08:29:00Z
-          # the API's answers by path for the last hour (before response compression goes live)
-          get api_http --service "$API" --http --since 1h
-          said delete_failed worker_errors api_http
+          # the API's answers by path after response compression went live (2 Dec 12:29 UTC)
+          get api_http --service "$API" --http --since 2026-12-02T12:31:00Z
+          said api_http
       - name: Profile
         if: ${{ !cancelled() }}
         run: |
-          python tools/one_shot/railway_log_profile.py reason "duplicate copy delete failures since 14:00 IST" /tmp/delete_failed.jsonl
-          python tools/one_shot/railway_log_profile.py reason "all worker error lines since 14:00 IST" /tmp/worker_errors.jsonl
-          python tools/one_shot/railway_log_profile.py http "API requests, last hour" /tmp/api_http.jsonl
+          python tools/one_shot/railway_log_profile.py http "API requests since compression went live" /tmp/api_http.jsonl
