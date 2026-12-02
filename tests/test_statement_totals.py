@@ -409,3 +409,62 @@ def test_a_net_value_the_charges_do_not_give_is_shown_by_the_total_receipts_or_n
     assert _after("1150000", total_receipts="1111111") is None  # fits no way of adding them
     assert _after("1150000", [row for row in _NDC if "Discount" not in row["particulars_raw"]],
                   total_receipts="1107000") is None  # no discount rows: nothing to place
+
+
+def test_a_discount_is_proven_by_the_printed_total_it_sits_in() -> None:
+    """Product owner 2026-12-02. ADI-BM-261126-015's shape: one charge misread by Rs 81 (RSA 2,102
+    for 2,021), so the charges miss the Net Value; the money received and the cash discount give
+    the Total Receipt to the rupee. The cash discount is proven, the page still does not add up."""
+    rows = [{"particulars_raw": "EX-SHOW ROOM PRICE OF VEHICLE", "debit_amount": 2428999},
+            {"particulars_raw": "TCS ON INVOICE", "debit_amount": 24290},
+            {"particulars_raw": "INSURANCE COST (NIL DEP)", "debit_amount": 110985},
+            {"particulars_raw": "REGISTRATION COST", "debit_amount": 31157},
+            {"particulars_raw": "RSA", "debit_amount": 2102},
+            {"particulars_raw": "ACCESSORIES", "debit_amount": 70685},
+            {"particulars_raw": "BOOKING AMOUNT", "credit_amount": 21000},
+            {"particulars_raw": "FINANCER AMOUNT", "credit_amount": 2300000},
+            {"particulars_raw": "DEPOSITED INTO BANK", "credit_amount": 344137},
+            {"particulars_raw": "**CASH DISCOUNT", "credit_amount": 3000}]
+    from audit_core import uc03_statement_totals as st
+
+    fields = {"line_items": rows, "net_value": "2668137", "total_receipts": "2668137"}
+    assert [d["total"] for d in st.statement_differences(fields)] == ["Net Value"]
+    assert st.discounts_proven(fields) == {"ADDITIONAL_DISCOUNT"}
+    # the money received misread too: nothing proves the discount
+    assert st.discounts_proven({**fields, "total_receipts": "2670137"}) == set()
+    # a total that adds up without any discount proves none (Utkal's Total Cost)
+    charges_only = {"line_items": rows, "total_cost": "2668218"}
+    assert st.statement_differences(charges_only) == []
+    assert st.discounts_proven(charges_only) == set()
+
+
+def test_of_two_discounts_each_is_proven_by_its_own_total() -> None:
+    """Aditya's form: the consumer offer is taken off the charges (Net Value), the cash discount
+    counted with the money received (Total Receipt). A misread charge leaves the first unproven."""
+    rows = [{"particulars_raw": "EX-SHOW ROOM PRICE OF VEHICLE", "debit_amount": 1044500},
+            {"particulars_raw": "LESS: CONSUMER OFFER (IF APPLICABLE)", "credit_amount": 13000},
+            {"particulars_raw": "REGISTRATION COST", "debit_amount": 20891},
+            {"particulars_raw": "BOOKING AMOUNT", "credit_amount": 5000},
+            {"particulars_raw": "FINANCER AMOUNT", "credit_amount": 1042391},
+            {"particulars_raw": "**CASH DISCOUNT", "credit_amount": 5000}]
+    from audit_core import uc03_statement_totals as st
+
+    fields = {"line_items": rows, "net_value": "1052391", "total_receipts": "1052391"}
+    assert st.statement_differences(fields) == []
+    assert st.discounts_proven(fields) == {"CASH_DISCOUNT", "ADDITIONAL_DISCOUNT"}
+    misread = {**fields, "line_items": [{**r, "debit_amount": 20981} if r["particulars_raw"] == "REGISTRATION COST" else r
+                                        for r in rows]}
+    assert [d["total"] for d in st.statement_differences(misread)] == ["Net Value"]
+    assert st.discounts_proven(misread) == {"ADDITIONAL_DISCOUNT"}
+
+
+def test_charges_in_doubt_names_the_lines_a_total_proves(monkeypatch) -> None:
+    from audit_core import uc03_statement_totals as st
+
+    copies = [{"documentId": "a", "document": "NDC", "pageNumber": 3, "discountsProven": ["CASH_DISCOUNT"],
+               "differences": [{"total": "Net Value", "printed": D(2668137), "rows": D(2668218),
+                                "difference": D(-81)}]}]
+    monkeypatch.setattr(st, "copies_not_adding_up", lambda *a, **k: (1, copies))
+    monkeypatch.setattr(st, "pages_disagree_on_discounts", lambda *a, **k: {})
+    doubt = st.charges_in_doubt(None, tenant_id="t", journey_id=None)
+    assert set(doubt) == {"a", "a:proven"} and doubt["a:proven"] == "CASH_DISCOUNT"

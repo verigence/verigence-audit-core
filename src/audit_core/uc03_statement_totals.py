@@ -67,6 +67,9 @@ TASK_TYPE = "STATEMENT_ROWS_DO_NOT_ADD_UP"
 # A total and its rows agree within this (product owner: document differences
 # are tolerated within Rs 10).
 ADDS_UP_TOLERANCE = Decimal(10)
+# charges_in_doubt: "<document id>" + this -> the discount keys of a copy in doubt that a
+# printed total of the page proves all the same.
+PROVEN_SUFFIX = ":proven"
 # More discount rows than this and the ways they may be split are not tried.
 _MAX_SPLIT = 8
 # More rows the reader took into no line than this, on one side, and they are
@@ -274,6 +277,63 @@ def statement_differences(fields: dict[str, Any]) -> list[dict[str, Any]] | None
     return [d for label, amount, ways in printed if (d := _difference(label, amount, ways)) is not None]
 
 
+# ── a discount is proven by the printed total it sits in (product owner 2026-12-02) ──
+# "202 bookings pls re-read if it helps", of the bookings whose discount nothing confirmed.
+# Read again they had been, the day before: of 375 NDC copies that did not add up, 34 came
+# right and 73 came back worse and were put back (uc03_statement_reread). What did help was
+# on the page already. A form takes a discount off in one place only: off the charges, to
+# give its Net Value (Aditya's "LESS: CONSUMER OFFER"), or among the money received, to give
+# its Total Receipt (Aditya's "**CASH DISCOUNT", Utkal's "Scheme Discount" / "Other Discount").
+# Until then one charge misread put every discount of the page in doubt: ADI-BM-261126-015's
+# RSA was read Rs 2,102 for 2,021, so its charges missed the Net Value by Rs 81 -- while its
+# money received and its cash discount of Rs 3,000 give its Total Receipt to the rupee.
+#
+# A discount line is proven when a total the page prints adds up only with that line in it:
+# of every way the rows give the total (the same ways ``statement_differences`` tries), the
+# line is in each. A total that adds up without any discount (Utkal's Total Cost) proves none.
+# Live on 1 Dec 2026, of the 202 bookings whose discount nothing confirmed: every discount
+# line proven on 61, some on 45, none on 96.
+def discounts_proven(fields: dict[str, Any]) -> set[str]:
+    """The discount keys of one NDC copy that a printed total of the page proves."""
+    lines = line_rows(fields.get("line_items"))
+    if not lines:
+        return set()
+    read = read_statement(lines)
+    discounts = dict(list(read.discounts.items())[:_MAX_SPLIT])
+    if not discounts or not understood(read):
+        return set()
+    charges = sum(read.components.values(), Decimal(0))
+    old = read.old_vehicle_value or Decimal(0)
+    more_charges = _splits(_unnamed(read, "DR"))
+    more_credits = _splits(_unnamed(read, "CR"))
+
+    def off_the_charges(share: Decimal) -> list[Decimal]:
+        return [charges + more - share - credit - o
+                for more in more_charges for credit in more_credits for o in {Decimal(0), old}]
+
+    def with_the_money(share: Decimal) -> list[Decimal]:
+        return [read.receipts + share + credit + o for credit in more_credits for o in {Decimal(0), old, -old}]
+
+    printed: list[tuple[Decimal, Any]] = []
+    for key in (*_CHARGES_TOTALS, *_NET_TOTALS):
+        if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
+            printed.append((abs(amount), off_the_charges))
+    if _amount(fields.get("net_value")) in (None, Decimal(0)) and read.printed_total:
+        printed.append((read.printed_total, off_the_charges))
+    for key in _RECEIPT_TOTALS:
+        if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
+            printed.append((abs(amount), with_the_money))
+    proven: set[str] = set()
+    keys = sorted(discounts)
+    for amount, ways in printed:
+        fitting = [set(some) for size in range(len(keys) + 1) for some in itertools.combinations(keys, size)
+                   if any(abs(amount - way) <= ADDS_UP_TOLERANCE
+                          for way in ways(sum((discounts[k] for k in some), Decimal(0))))]
+        if fitting:
+            proven |= set.intersection(*fitting)
+    return proven
+
+
 def reading_error(fields: dict[str, Any]) -> Decimal | None:
     """How far one NDC copy's rows are from its printed totals, all added (0 when
     it adds up), from its fields as stored; None when it is not judged."""
@@ -349,7 +409,9 @@ def copies_not_adding_up(connection: Connection, *, tenant_id: str, journey_id: 
             judged += 1
             if differences:
                 out.append({"documentId": str(doc["documentId"]), "documentType": document_type, "document": name,
-                            "pageNumber": pages.get(str(doc["documentId"])), "differences": differences})
+                            "pageNumber": pages.get(str(doc["documentId"])), "differences": differences,
+                            "discountsProven": sorted(discounts_proven(doc["fields"]))
+                            if document_type == ACCOUNT_STATEMENT_TYPE else []})
     return judged, sorted(out, key=lambda d: (d["pageNumber"] is None, d["pageNumber"] or 0, d["documentId"]))
 
 
@@ -360,13 +422,18 @@ def charges_in_doubt(connection: Connection, *, tenant_id: str, journey_id: UUID
     reading is corrected: the product owner's first sum, "all these values should add
     up as one sum" (2026-11-17). A PC's closure of the reading task does not change it:
     a closure is not a reading. With them, the discount lines two NDC forms give with
-    different amounts (2026-12-01)."""
+    different amounts (2026-12-01), and for a copy in doubt the discount lines a printed
+    total of the page proves (2026-12-02, PROVEN_SUFFIX)."""
     _, copies = copies_not_adding_up(connection, tenant_id=tenant_id, journey_id=journey_id)
     out: dict[str, str] = {}
     for copy in copies:
         charges = [d for d in copy["differences"] if d["total"] != "Total Receipts"]
         if charges:
             out[copy["documentId"]] = describe([{**copy, "differences": charges}])
+            # ... but for the discount lines a printed total of the page proves (2026-12-02,
+            # discounts_proven): "<document id>:proven" -> their keys.
+            if copy.get("discountsProven"):
+                out[f"{copy['documentId']}{PROVEN_SUFFIX}"] = ",".join(copy["discountsProven"])
     # A discount line two NDC forms on file give with different amounts is in doubt too
     # (product owner 2026-12-01, "read and compare"): "<document id>:<discount key>" -> the
     # two amounts. Read by uc03_discount_given only; no document has such an id.

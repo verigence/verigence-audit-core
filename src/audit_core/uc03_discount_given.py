@@ -369,18 +369,31 @@ def pages_apart(row: dict[str, Any], in_doubt: dict[str, str] | None) -> str | N
 
 def doubtful_reading(row: dict[str, Any], amount: Decimal, in_doubt: dict[str, str] | None) -> str | None:
     """Why the given ``amount`` cannot be trusted yet: every NDC / cost-sheet copy that
-    gives it does not add up (``in_doubt``: document id -> why). None when one copy
-    giving it adds up, or none is in doubt. (A second document may still confirm it:
-    ``confirmed_by`` / ``total_confirmed_by``.)"""
+    gives it does not add up (``in_doubt``: document id -> why) and none of its printed
+    totals proves this line. None when one copy giving it adds up or proves the line, or
+    none is in doubt. (A second document may still confirm it: ``confirmed_by`` /
+    ``total_confirmed_by``.)"""
     if not in_doubt:
         return None
     # A statement's discount total this line makes up with others ("total") gives it too.
     giving = [s for s in row.get("sources") or []
               if _norm_type(s.get("documentType")) in _STATEMENT_NORM
               and _dec(s.get("amount")) is not None and (abs(_dec(s.get("amount")) - amount) <= 1 or s.get("total"))]
-    if not giving or any(str(s.get("documentId")) not in in_doubt for s in giving):
+    if not giving or any(not _in_doubt(row, s, in_doubt) for s in giving):
         return None
     return in_doubt[str(giving[0].get("documentId"))]
+
+
+def _in_doubt(row: dict[str, Any], source: dict[str, Any], in_doubt: dict[str, str]) -> bool:
+    """The copy does not add up, and no printed total of it proves this line all the same
+    (uc03_statement_totals.discounts_proven, product owner 2026-12-02: a form takes a discount
+    off its charges or counts it with the money received, and that total proves it)."""
+    from audit_core.uc03_statement_totals import PROVEN_SUFFIX
+
+    document = str(source.get("documentId"))
+    if document not in in_doubt:
+        return False
+    return str(row.get("key")) not in in_doubt.get(f"{document}{PROVEN_SUFFIX}", "").split(",")
 
 
 # The consumer scheme's benefits given in kind: the accessories kit and the free

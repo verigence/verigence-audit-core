@@ -804,3 +804,24 @@ def test_the_pages_that_disagree_on_a_discount_are_read_from_the_copies() -> Non
     assert statement.pages_disagreeing(copies) == {}
     _, copies = statement.combine_statements([doc("final", 7000, 30), ({**doc("first", 0, 0)[0]}, rows)])
     assert statement.pages_disagreeing(copies) == {}
+
+
+def test_a_line_a_printed_total_of_the_page_proves_is_judged_though_the_page_does_not_add_up():
+    """Product owner 2026-12-02: the cash discount counted with the money received is proven by the
+    Total Receipt, whatever a misread charge does to the Net Value. Another line of the page is not."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 3): Net Value printed Rs 26,68,137, its rows add up to Rs 26,68,218",
+             "doc-1:proven": "ADDITIONAL_DISCOUNT"}
+
+    def row(key: str) -> dict:
+        return _d(key, "5000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[{"document": "NDC (Account Statement)", "documentType": "account_statement",
+                            "amount": "9000.00", "documentId": "doc-1"}])
+
+    [item] = dg.assess([row("ADDITIONAL_DISCOUNT")], doubt)
+    assert item["status"] == dg.OVER and item["variance"] == Decimal(4000)
+    [item] = dg.assess([row("CASH_DISCOUNT")], doubt)
+    assert item["status"] == dg.READING_IN_DOUBT
+    [item] = dg.assess([row("ADDITIONAL_DISCOUNT")], {"doc-1": doubt["doc-1"]})
+    assert item["status"] == dg.READING_IN_DOUBT

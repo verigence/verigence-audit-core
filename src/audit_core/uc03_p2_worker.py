@@ -5622,6 +5622,10 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # ``reports``: see uc03_loan_receipt_resolve. A dry run returns the report.
         from audit_core.uc03_loan_receipt_resolve import run_loan_receipt_resolve
         return run_loan_receipt_resolve, (engine, tag, _active_tenants(engine), reports)
+    if kind == "STATEMENT_REREAD" and reports:
+        # Only the bookings named (2026-12-02); with none, every Project's as before (below).
+        from audit_core.uc03_statement_reread import run_statement_reread
+        return run_statement_reread, (engine, tag, _active_tenants(engine), reports)
     per_tenant = {
         "PAGE_RESEND": ("audit_core.uc03_p2_page_resend", "run_page_resend"),
         "INVOICE_RESCAN": ("audit_core.uc03_invoice_rescan", "run_invoice_rescan"),

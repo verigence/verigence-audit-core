@@ -49,6 +49,9 @@ ignore a trailing '/-'). The same safeguards hold.
 A tag containing "-copy-" does not ask DI again: it only copies the pages DI
 has already read (after a worker restart cut a run short).
 
+With booking references given (the job's ``reports``), only their statements are read
+again; the others that would have been picked are counted SKIP_NOT_NAMED (2026-12-02).
+
 Started from outside with AUDIT_CORE_STATEMENT_REREAD_TAG on the worker. A DRY
 RUN (one ``statement_reread_item`` log line per statement, nothing asked)
 unless the tag ends with "-commit". On commit each picked statement is asked
@@ -455,8 +458,12 @@ def _reread(engine: Engine, tenant_id: str, items: list[dict[str, Any]], tag: st
     return counts
 
 
-def run_statement_reread(engine: Engine, tag: str, tenant_ids: list[str]) -> dict[str, Any]:
+def run_statement_reread(engine: Engine, tag: str, tenant_ids: list[str],
+                         reports: list[str] | None = None) -> dict[str, Any]:
     commit = tag.endswith("-commit")
+    # Only the bookings named, when any are (2026-12-02: the bookings whose discount nothing
+    # confirms, read again without paying for every other page that does not add up).
+    only = {str(reference).strip() for reference in reports or [] if str(reference).strip()}
     misread = "-misread-" in tag
     no_rows = "-norows-" in tag
     adds_up = "-addsup-" in tag
@@ -475,6 +482,10 @@ def run_statement_reread(engine: Engine, tag: str, tenant_ids: list[str]) -> dic
         except Exception:
             logger.warning("statement_reread_failed", tag=tag, tenant_id=tenant_id, exc_info=True)
             continue
+        if only:
+            items = [{**item, "decision": "SKIP_NOT_NAMED"}
+                     if item["decision"] == "REREAD" and str(item["journeyReference"]) not in only else item
+                     for item in items]
         totals: dict[str, int] = {}
         for item in items:
             totals[item["decision"]] = totals.get(item["decision"], 0) + 1
