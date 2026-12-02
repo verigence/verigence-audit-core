@@ -51,6 +51,18 @@ STATEMENTS = """
 """
 
 
+TABLE_READS = """
+    SELECT schemaname || '.' || relname AS t, seq_scan, seq_tup_read, COALESCE(idx_scan, 0) AS idx_scan, n_live_tup
+    FROM pg_stat_user_tables
+"""
+BLOCKS = """
+    SELECT s.queryid::text || COALESCE(r.rolname, '') AS k, r.rolname AS role, s.calls,
+           s.shared_blks_hit + s.shared_blks_read AS blks, round(s.total_exec_time::numeric) AS ms,
+           left(s.query, 420) AS query
+    FROM public.pg_stat_statements s LEFT JOIN pg_roles r ON r.oid = s.userid
+"""
+
+
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
     with psycopg.connect(url, autocommit=True, row_factory=dict_row,
@@ -66,10 +78,27 @@ def main() -> None:
             SELECT datname, numbackends, xact_commit, tup_returned, tup_fetched, stats_reset
             FROM pg_stat_database WHERE datname = current_database()"""))
 
+        tables_before = {r["t"]: r for r in q(conn, TABLE_READS) if "t" in r}
+        blocks_before = {r["k"]: r for r in q(conn, BLOCKS) if "k" in r}
         before = {r["queryid"] + str(r.get("role")): r for r in q(conn, STATEMENTS) if "queryid" in r}
         db_before = q(conn, "SELECT xact_commit, tup_returned FROM pg_stat_database WHERE datname=current_database()")
         time.sleep(int(os.environ.get('SAMPLE_SECONDS', '60')))
         after = [r for r in q(conn, STATEMENTS)]
+        tables_delta = []
+        for r in q(conn, TABLE_READS):
+            b = tables_before.get(r.get("t"))
+            if b and (r["seq_scan"] - b["seq_scan"] or r["idx_scan"] - b["idx_scan"]):
+                tables_delta.append({"table": r["t"], "seq_scans": r["seq_scan"] - b["seq_scan"],
+                                     "rows_read_by_seq_scan": r["seq_tup_read"] - b["seq_tup_read"],
+                                     "idx_scans": r["idx_scan"] - b["idx_scan"], "live_rows": r["n_live_tup"]})
+        show("sample: tables read by sequential scan", sorted(tables_delta, key=lambda d: -d["rows_read_by_seq_scan"])[:20])
+        blocks_delta = []
+        for r in q(conn, BLOCKS):
+            b = blocks_before.get(r.get("k"), {"calls": 0, "blks": 0, "ms": 0})
+            if r["calls"] - b["calls"] > 0:
+                blocks_delta.append({"blocks": r["blks"] - b["blks"], "calls": r["calls"] - b["calls"],
+                                     "ms": r["ms"] - b["ms"], "role": r["role"], "query": r["query"]})
+        show("sample: statements touching most blocks", sorted(blocks_delta, key=lambda d: -d["blocks"])[:20])
         db_after = q(conn, "SELECT xact_commit, tup_returned FROM pg_stat_database WHERE datname=current_database()")
         if after and "error" in after[0]:
             show("pg_stat_statements", after)
