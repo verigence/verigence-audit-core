@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 45
     env:
       # The code under test: the pull request's branch.
-      CODE_REF: dev
+      CODE_REF: claude/ndc-reader-same-rows
       REFS: UTK-PP-261023-008,UTK-SB-261118-003,UTK-SU-261101-001
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db

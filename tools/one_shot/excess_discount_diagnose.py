@@ -1,32 +1,49 @@
-"""One-shot, READ ONLY (2 Dec 2026): how the value in use came to differ from the reading on
-NDC copies -- the change trail of three bookings' copies, and across every copy how many
-fields are in use with a value other than the reading without being marked as a correction,
-or marked as one by the system rather than a person. Row labels and amounts only; no names."""
+"""One-shot, READ ONLY (2 Dec 2026): what the reader change on branch claude/ndc-reader-same-rows
+would do on live, before it is merged -- (a) copies with a line read twice that the form's
+totals settle; (b) copies whose discount is printed as one row; (c) how the adding-up of every
+copy moves; (d) the dry run of the value-in-use judgment. Row labels and amounts only."""
 from __future__ import annotations
 
-import json
 import os
+import re
 from collections import Counter, defaultdict
 
+from audit_core.uc03_statement_reading_in_use import copies_not_on_the_reading
 from sqlalchemy import create_engine, text
 
+import audit_core.uc03_account_statement as reader
 from audit_core.db import set_tenant_context
+from audit_core.uc03_account_statement import (
+    _discount_detail_rows,
+    _label,
+    _side_amount,
+    line_rows,
+    read_statement,
+)
+from audit_core.uc03_statement_misreads import repair_comma_misreads
+from audit_core.uc03_statement_totals import statement_differences
 
 T = os.environ["TENANT_ID"]
-REFS = [r.strip() for r in os.environ["REFS"].split(",") if r.strip()]
-MONEY = ("line_items", "discount_details", "discount_details_total", "discount_value", "total_cost", "gross_value",
-         "net_value", "total_receipts", "balance_amount")
+NEVER = re.compile(r"(?!)")
 
 
-def norm(v):
-    if v is None:
-        return None
-    if isinstance(v, str):
-        try:
-            v = json.loads(v)
-        except ValueError:
-            return v.strip()
-    return json.dumps(v, sort_keys=True, default=str)
+def before(fields):
+    """The copy as it was read before the change: no line settled, no one-row discount."""
+    kept = reader.ONE_FIGURE_DISCOUNT
+    reader.ONE_FIGURE_DISCOUNT = NEVER
+    try:
+        f = {k: v for k, v in fields.items() if v not in (None, "", "null")}
+        details = _discount_detail_rows(f)
+        if details:
+            f["line_items"] = [*line_rows(f.get("line_items")), *details]
+        f, _ = repair_comma_misreads(f)
+        return statement_differences(f), read_statement(line_rows(f.get("line_items")))
+    finally:
+        reader.ONE_FIGURE_DISCOUNT = kept
+
+
+def state(differences):
+    return "not judged" if differences is None else "adds up" if not differences else "does not add up"
 
 
 def main() -> None:
@@ -35,57 +52,68 @@ def main() -> None:
         c.execute(text("SET TRANSACTION READ ONLY"))
         set_tenant_context(c, T)
         rows = c.execute(text("""
-            SELECT j.journey_reference AS ref, f.di_document_id::text AS doc, f.field_key, f.extracted_value, f.effective_value,
-                   f.modified_value, f.is_modified, f.modified_by_actor_id::text AS actor,
-                   f.modified_at_utc AT TIME ZONE 'Asia/Kolkata' AS modified_ist,
-                   f.updated_at_utc AT TIME ZONE 'Asia/Kolkata' AS updated_ist, f.created_at_utc AT TIME ZONE 'Asia/Kolkata' AS created_ist
+            SELECT j.journey_reference, f.di_document_id, f.field_key, f.effective_value
             FROM auditcore.journey_document_extracted_fields f
             JOIN auditcore.journeys j ON j.tenant_id=f.tenant_id AND j.journey_id=f.journey_id
-            WHERE f.tenant_id=:t AND f.source_document_type_key='customer_ledger' AND f.field_key = ANY(:k)
+            WHERE f.tenant_id=:t AND f.source_document_type_key='customer_ledger'
               AND EXISTS (SELECT 1 FROM auditcore.evidence e WHERE e.tenant_id=f.tenant_id AND e.journey_id=f.journey_id
-                          AND e.di_document_id=f.di_document_id AND e.association_status='ACTIVE')"""), {"t": T, "k": list(MONEY)}).mappings().all()
-        stats, by_field, actors = Counter(), Counter(), Counter()
-        docs = defaultdict(set)
-        for r in rows:
-            differs = norm(r["extracted_value"]) != norm(r["effective_value"])
-            marked = bool(r["is_modified"]) or r["modified_value"] is not None
-            system = str(r["actor"] or "").upper().startswith("SYSTEM")
-            if differs and not marked:
-                stats["in use differs from the reading, not marked as a correction"] += 1
-                by_field[("unmarked", r["field_key"])] += 1
-                docs["unmarked"].add(r["doc"])
-            if marked and system:
-                stats["marked as a correction by the system"] += 1
-                by_field[("system", r["field_key"])] += 1
-                actors[r["actor"]] += 1
-                docs["system"].add(r["doc"])
-            if marked and not system:
-                stats["marked as a correction by a person"] += 1
-            if marked and not differs:
-                stats["marked as a correction but equal to the reading"] += 1
-        print("FIELDS", len(rows), dict(stats))
-        print("BY FIELD", sorted(by_field.items(), key=lambda kv: -kv[1]))
-        print("SYSTEM ACTORS", actors.most_common(10), "| copies: unmarked", len(docs["unmarked"]), "system", len(docs["system"]))
-        wanted = [r for r in rows if r["ref"] in REFS]
-        ids = sorted({r["doc"] for r in wanted})
-        log = c.execute(text("""
-            SELECT di_document_id::text AS doc, field_key, change_reason, actor_id, actor_role_code,
-                   changed_at_utc AT TIME ZONE 'Asia/Kolkata' AS at_ist, left(previous_value::text, 160) AS prev, left(new_value::text, 160) AS new
-            FROM auditcore.journey_field_change_log
-            WHERE tenant_id=:t AND di_document_id::text = ANY(:d) AND field_key = ANY(:k) ORDER BY changed_at_utc"""),
-            {"t": T, "d": ids, "k": list(MONEY)}).mappings().all()
-        for r in sorted(wanted, key=lambda x: (x["ref"], x["doc"], x["field_key"])):
-            if norm(r["extracted_value"]) == norm(r["effective_value"]) and not r["is_modified"]:
-                continue
-            print("==", r["ref"], r["doc"][:8], r["field_key"], "| is_modified", r["is_modified"], "| modified_value set", r["modified_value"] is not None,
-                  "| actor", ("SYSTEM" if str(r["actor"] or "").upper().startswith("SYSTEM") else ("PERSON" if r["actor"] else None)),
-                  "| modified", str(r["modified_ist"])[:16], "| updated", str(r["updated_ist"])[:16], "| created", str(r["created_ist"])[:16])
-            print("     read:", str(r["extracted_value"])[:420])
-            print("     used:", str(r["effective_value"])[:420])
-        for e in log:
-            actor = str(e["actor_id"])
-            print("LOG", e["doc"][:8], e["field_key"], e["change_reason"], "SYSTEM:" + actor.split(":", 1)[-1] if actor.upper().startswith("SYSTEM") else "PERSON",
-                  e["actor_role_code"], str(e["at_ist"])[:16], "|", e["prev"], "->", e["new"])
+                          AND e.di_document_id=f.di_document_id AND e.association_status='ACTIVE')
+            ORDER BY f.field_key, f.source_fact_version"""), {"t": T}).mappings().all()
+        items = copies_not_on_the_reading(c, T)
+    docs: dict[str, dict] = defaultdict(lambda: {"ref": None, "fields": {}})
+    for r in rows:
+        docs[str(r["di_document_id"])]["ref"] = r["journey_reference"]
+        docs[str(r["di_document_id"])]["fields"][r["field_key"]] = r["effective_value"]
+    moved, counts = Counter(), Counter()
+    for doc_id, d in docs.items():
+        try:
+            old_differences, old_read = before(d["fields"])
+            fields, settled, _ = reader.as_the_deal_reads(d["fields"])
+            new_differences = statement_differences(fields)
+            new_read = read_statement(line_rows(fields.get("line_items")))
+        except Exception as exc:  # noqa: BLE001
+            counts["error " + type(exc).__name__] += 1
+            continue
+        if old_read.kind != reader.KIND_FORM:
+            continue
+        counts["NDC forms"] += 1
+        if old_read.conflicts:
+            counts["forms with a line read twice"] += 1
+        if settled:
+            counts["  settled by the form's totals"] += 1
+            print("SETTLED", d["ref"], doc_id[:8], [(s["key"], [str(a) for a in s["amounts"]], s["way"], str(s["amount"])) for s in settled])
+        one = [(_label(r.get("particulars_raw")), str(s[1])) for r in line_rows(fields.get("line_items"))
+               if reader.ONE_FIGURE_DISCOUNT.fullmatch(_label(r.get("particulars_raw")) or "") and (s := _side_amount(r))]
+        if one:
+            counts["forms with a discount printed as one row"] += 1
+            named = bool(new_read.discounts)
+            counts["  of them naming other discounts too (the row stays a summary)"] += named
+            total_old = None
+            kept = reader.ONE_FIGURE_DISCOUNT
+            reader.ONE_FIGURE_DISCOUNT = NEVER
+            try:
+                total_old = reader._unnamed_discount_total(fields)
+            finally:
+                reader.ONE_FIGURE_DISCOUNT = kept
+            total_new = reader._unnamed_discount_total(fields)
+            if not named and total_old != total_new:
+                counts["  of them now giving the NDC's discount where none was counted"] += 1
+                print("ONE ROW", d["ref"], doc_id[:8], one, "| discount of no printed type:", str(total_old), "->", str(total_new),
+                      "|", state(old_differences), "->", state(new_differences))
+        a, b = state(old_differences), state(new_differences)
+        if a != b:
+            moved[f"{a} -> {b}"] += 1
+            if len([1 for k in moved if k]) and moved[f"{a} -> {b}"] <= 12:
+                print("ADDING UP", d["ref"], doc_id[:8], a, "->", b)
+        if new_read.discounts != old_read.discounts:
+            counts["forms whose discounts read differently"] += 1
+    print("COUNTS", dict(counts))
+    print("ADDING UP MOVED", dict(moved))
+    decisions = Counter(i["decision"] for i in items)
+    print("VALUE IN USE NOT THE READING, NOT A PERSON'S:", len(items), dict(decisions))
+    for i in sorted(items, key=lambda x: (x["decision"], x["journeyReference"])):
+        print("  ", i["decision"], i["journeyReference"], str(i["diDocumentId"])[:8], i["stage"], "fields", i["fields"],
+              "| person's fields untouched", i["correctedByAPerson"], "| gap in use", str(i["gapInUse"]), "-> with the reading", str(i["gapWithTheReading"]))
 
 
 if __name__ == "__main__":
