@@ -115,9 +115,21 @@ def main() -> None:
                 print(f"\n===== 60 second sample: transactions={db_after[0]['xact_commit'] - db_before[0]['xact_commit']} "
                       f"rows_read={db_after[0]['tup_returned'] - db_before[0]['tup_returned']} "
                       f"statements={sum(d['calls_per_min'] for d in delta)} distinct={len(delta)}")
-            show("last 60 s: most calls", sorted(delta, key=lambda d: -d["calls_per_min"])[:30])
+            show("last 60 s: most calls", sorted(delta, key=lambda d: -d["calls_per_min"])[:45])
             show("last 60 s: most rows returned", sorted(delta, key=lambda d: -d["rows_per_min"])[:15])
             show("last 60 s: most time", sorted(delta, key=lambda d: -d["ms_per_min"])[:15])
+            show("since reset: totals by role", q(conn, """
+                SELECT r.rolname AS role, sum(s.calls)::bigint AS calls, sum(s.rows)::bigint AS rows,
+                       round(sum(s.total_exec_time)::numeric / 1000) AS seconds, count(*) AS distinct_statements
+                FROM public.pg_stat_statements s LEFT JOIN pg_roles r ON r.oid = s.userid
+                GROUP BY 1 ORDER BY calls DESC"""))
+            show("statistics since", q(conn, "SELECT stats_reset, dealloc FROM public.pg_stat_statements_info"))
+            app = [r for r in after if r.get("role") != "cloud_admin"]
+            total_calls = sum(r["calls"] for r in app) or 1
+            show("since reset: most calls (application and tools)", [
+                {"calls": r["calls"], "share_pct": round(100 * r["calls"] / total_calls, 1), "rows": r["rows"],
+                 "seconds": round(r["total_ms"] / 1000), "role": r["role"], "query": r["query"]}
+                for r in sorted(app, key=lambda d: -d["calls"])[:45]])
             show("since reset: most rows returned",
                  sorted(after, key=lambda d: -d["rows"])[:15])
             show("since reset: most time", sorted(after, key=lambda d: -d["total_ms"])[:15])
