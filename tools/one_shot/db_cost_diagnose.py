@@ -162,6 +162,44 @@ def main() -> None:
                 FROM auditcore.p2_work_queue
                 WHERE tenant_id=%(tenant_id)s AND work_status IN ('PENDING','RETRY_WAIT')
                 GROUP BY 1, 2""", {}))
+        # The copy whose documents were carried but which was never deleted: what its delete said.
+        for tenant_id in tenants:
+            show(f"{tenant_id}: same-file alerts of journeys still holding carried documents", tenant_q(conn, tenant_id, """
+                SELECT a.subject_journey_id, a.related_journey_id, a.alert_kind, a.alert_status, a.outcome,
+                       left(a.payload->>'keptReason', 200) AS kept_reason,
+                       a.payload->'carriedDocuments' AS carried, a.payload->'carryDocuments' AS to_carry,
+                       a.created_at_utc, a.updated_at_utc, a.published_at_utc
+                FROM auditcore.p2_tenant_alerts a
+                WHERE a.tenant_id=%(tenant_id)s AND a.subject_journey_id IN (
+                    SELECT DISTINCT e.journey_id FROM auditcore.p2_document_queue q
+                    JOIN auditcore.evidence e ON e.tenant_id=q.tenant_id AND e.di_document_id=q.di_document_id
+                    WHERE q.tenant_id=%(tenant_id)s AND q.queue_status='SYNCING_TO_AUDIT_CORE'
+                      AND q.updated_at_utc < now() - interval '2 hours' AND e.journey_id<>q.journey_id)""", {}))
+            show(f"{tenant_id}: work items of those journeys", tenant_q(conn, tenant_id, """
+                SELECT w.journey_id, w.work_type, w.work_status, w.attempt_count, w.created_at_utc, w.updated_at_utc,
+                       w.next_attempt_at_utc, left(w.last_error, 220) AS last_error
+                FROM auditcore.p2_work_queue w
+                WHERE w.tenant_id=%(tenant_id)s AND w.journey_id IN (
+                    SELECT DISTINCT e.journey_id FROM auditcore.p2_document_queue q
+                    JOIN auditcore.evidence e ON e.tenant_id=q.tenant_id AND e.di_document_id=q.di_document_id
+                    WHERE q.tenant_id=%(tenant_id)s AND q.queue_status='SYNCING_TO_AUDIT_CORE'
+                      AND q.updated_at_utc < now() - interval '2 hours' AND e.journey_id<>q.journey_id)
+                ORDER BY w.updated_at_utc DESC LIMIT 25""", {}))
+            show(f"{tenant_id}: pages of those journeys by state", tenant_q(conn, tenant_id, """
+                SELECT x.journey_id, x.queue_status, x.unit_kind, count(*) AS pages, max(x.updated_at_utc) AS last_moved
+                FROM auditcore.p2_document_queue x
+                WHERE x.tenant_id=%(tenant_id)s AND x.journey_id IN (
+                    SELECT DISTINCT e.journey_id FROM auditcore.p2_document_queue q
+                    JOIN auditcore.evidence e ON e.tenant_id=q.tenant_id AND e.di_document_id=q.di_document_id
+                    WHERE q.tenant_id=%(tenant_id)s AND q.queue_status='SYNCING_TO_AUDIT_CORE'
+                      AND q.updated_at_utc < now() - interval '2 hours' AND e.journey_id<>q.journey_id)
+                GROUP BY 1, 2, 3 ORDER BY pages DESC""", {}))
+            show(f"{tenant_id}: how many other carried pages wait the same way (any age)", tenant_q(conn, tenant_id, """
+                SELECT count(*) AS pages, count(DISTINCT q.journey_id) AS bookings, min(q.created_at_utc) AS oldest
+                FROM auditcore.p2_document_queue q
+                JOIN auditcore.evidence e ON e.tenant_id=q.tenant_id AND e.di_document_id=q.di_document_id
+                WHERE q.tenant_id=%(tenant_id)s AND q.queue_status = ANY(%(active)s) AND e.journey_id<>q.journey_id""",
+                {"active": list(ACTIVE_PAGE)}))
         show("biggest tables", q(conn, """
             SELECT n.nspname || '.' || c.relname AS table_name,
                    pg_size_pretty(pg_total_relation_size(c.oid)) AS total,
