@@ -19,7 +19,7 @@ _ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[
 def mask(value: object) -> str:
     text = _ID.sub("<id>", " ".join(str(value).split()))
     text = re.sub(r"'[^']*'", "'<text>'", text)
-    return re.sub(r"\d{3,}", "#", text)[:260]
+    return re.sub(r"\d{6,}", "#", text)[:260]
 
 
 def show(title: str, rows: list[dict]) -> None:
@@ -132,8 +132,33 @@ def main() -> None:
                 FROM auditcore.p2_work_queue
                 WHERE tenant_id=%(tenant_id)s AND journey_id=%(j)s ORDER BY updated_at_utc DESC LIMIT 15""", {"j": WATCHED}))
             show(f"{t}: the 27 Nov copy -- bulk upload files", tenant_q(conn, t, """
-                SELECT outcome, count(*) AS files, min(created_at_utc) AS first, max(updated_at_utc) AS last
-                FROM auditcore.p2_bulk_files WHERE tenant_id=%(tenant_id)s AND journey_id=%(j)s GROUP BY 1""", {"j": WATCHED}))
+                SELECT outcome, count(*) AS files, min(created_at_utc) AS first, max(updated_at_utc) AS last,
+                       (placed_journey_id = journey_id) AS placed_on_itself,
+                       regexp_replace(regexp_replace(max(detail), '[A-Z]{2,}[-/][A-Za-z0-9/-]+', '<ref>', 'g'),
+                                      '[0-9]{4,}', '#', 'g') AS detail
+                FROM auditcore.p2_bulk_files WHERE tenant_id=%(tenant_id)s AND journey_id=%(j)s
+                GROUP BY 1, placed_journey_id, journey_id""", {"j": WATCHED}))
+            show(f"{t}: the 27 Nov copy -- same-file alerts and carried pages", tenant_q(conn, t, """
+                SELECT 'pages still on the copy' AS what, count(*) AS n, min(q.created_at_utc) AS first,
+                       max(q.updated_at_utc) AS last, string_agg(DISTINCT q.queue_status, ',') AS states
+                FROM auditcore.p2_document_queue q WHERE q.tenant_id=%(tenant_id)s AND q.journey_id=%(j)s
+                UNION ALL
+                SELECT 'evidence still on the copy', count(*), min(e.linked_at_utc), max(e.linked_at_utc), NULL
+                FROM auditcore.evidence e WHERE e.tenant_id=%(tenant_id)s AND e.journey_id=%(j)s
+                UNION ALL
+                SELECT 'pages elsewhere whose evidence is on the copy', count(*), min(q.created_at_utc),
+                       max(q.updated_at_utc), string_agg(DISTINCT q.queue_status, ',')
+                FROM auditcore.p2_document_queue q
+                JOIN auditcore.evidence e ON e.tenant_id=q.tenant_id AND e.di_document_id=q.di_document_id
+                WHERE q.tenant_id=%(tenant_id)s AND e.journey_id=%(j)s AND q.journey_id <> %(j)s""", {"j": WATCHED}))
+            show(f"{t}: bulk settle runs of the copy's drop on 27 Nov", tenant_q(conn, t, """
+                SELECT w.status, w.worker_id, w.started_at_utc, w.finished_at_utc
+                FROM auditcore.p2_worker_jobs w
+                WHERE w.job_kind='BULK_SETTLE' AND w.tag = %(tenant_id)s || ':' || (
+                        SELECT bulk_id::text FROM auditcore.p2_bulk_files
+                        WHERE tenant_id=%(tenant_id)s AND journey_id=%(j)s LIMIT 1)
+                  AND w.started_at_utc BETWEEN '2026-11-27 06:40+00' AND '2026-11-27 07:10+00'
+                ORDER BY w.started_at_utc LIMIT 40""", {"j": WATCHED}))
 
 
 if __name__ == "__main__":
