@@ -25,7 +25,7 @@ jobs:
     env:
       # The code under test: the pull request's branch.
       CODE_REF: dev
-      REFS: ADI-SJ-261120-001,ADI-SJ-261126-003,UTK-SA-261105-003,ADI-SJ-261102-002
+      REFS: ADI-SJ-261120-001,ADI-SJ-261126-003
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
