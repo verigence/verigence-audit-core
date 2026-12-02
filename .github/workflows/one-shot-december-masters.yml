@@ -21,7 +21,7 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
-      TAG: 2026-12-01f-december-commit
+      TAG: 2026-12-02-decconsumer-commit
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -126,6 +126,8 @@ jobs:
                       print(f"  CONSUMER {k}: {len(ch.get(k) or [])}")
                       for x in (ch.get(k) or [])[:200]:
                           print("     ", x)
+                  if (r.get("checks") or []) and all(c["ok"] for c in r["checks"]):
+                      print("  ALL CHECKS OK", len(r["checks"]))
                   sk = r.get("skuReadings") or {}
                   for k in ("movedBeforeDecember", "shortlistChanged", "nowCarried"):
                       print(f"  SKU {k}: {len(sk.get(k) or [])}")
