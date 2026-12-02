@@ -17,13 +17,13 @@ permissions:
 jobs:
   recompute:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
-      LABEL: after-reader-fix-2026-12-02
+      LABEL: after-reader-fix-2026-12-02-commit
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -70,7 +70,7 @@ jobs:
                   job_id = c.execute("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
                                      "VALUES ('DISCOUNT_VARIANCE_RECOMPUTE', %s, '{}', 'claude-github-actions') RETURNING job_id", (tag,)).fetchone()[0]
                   print("ENQUEUED")
-              for _ in range(690):
+              for _ in range(840):
                   status, detail = c.execute("SELECT status, detail FROM auditcore.p2_worker_jobs WHERE job_id=%s", (job_id,)).fetchone()
                   if status in ("DONE", "FAILED"):
                       break
