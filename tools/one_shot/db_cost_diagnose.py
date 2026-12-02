@@ -1,6 +1,6 @@
 """Read-only: what keeps the database busy and awake (product owner 2026-12-02, hosting cost).
 
-Prints, with no customer data: who is connected, which statements run most often and return
+Prints (counts only, no customer data): who is connected, which statements run most often and return
 most rows over a 60 second sample, what waits in the worker's queues (the reason the worker
 does not rest at night), and the biggest tables. Never writes.
 
