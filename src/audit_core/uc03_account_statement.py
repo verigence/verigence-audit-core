@@ -290,8 +290,8 @@ _BOXED_DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 )
 
 
-# A row the form's totals settled (uc03_statement_same_line): the mark on a second row of a
-# line that adds up with the first, and the mark on a second reading that is left out.
+# A row the form's totals settled (uc03_statement_same_line): the mark on a second reading of
+# a line, left out because the totals are met with the other reading alone.
 SAME_LINE_MARK = "_same_line"
 SAME_LINE_LEFT = "LEFT"
 # The discount printed as one row with no type: "Discount", "Less: Discount", "Disc.".
@@ -732,10 +732,6 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             # the same charge it adds up (SHI-SS-261027-023: "ACCESSORIES"
             # 5,000 and "Accesories" 8,380, two accessory bills on the ledger).
             row = "SPELLED"
-        if line.get(SAME_LINE_MARK):
-            # The form's own totals showed this row to be a second row of its line, not a
-            # second reading of it (uc03_statement_same_line): it adds up with the other.
-            row = f"{row}|{line[SAME_LINE_MARK]}"
         out.gave.append((line.get("_place", places.get(id(line))), kind, key, row, amount))
         found.setdefault((kind, key, row), []).append(amount)
         if line.get("_spelled_from") and not any(s["as"] == label for s in out.spelled):

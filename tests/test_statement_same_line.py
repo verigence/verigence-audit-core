@@ -1,11 +1,12 @@
-"""A line the NDC gives twice with two amounts is settled by the form's own printed totals;
-a discount printed as one row is the NDC's discount (2 Dec 2026). Pure: no database."""
+"""A line the NDC gives twice with two amounts: one reading stands when the form's own printed
+totals are met with it alone, and both are never counted by the rule; a discount printed as
+one row is the NDC's discount (2 Dec 2026). Pure: no database."""
 from __future__ import annotations
 
 from decimal import Decimal as D
 
 from audit_core import uc03_account_statement as module
-from audit_core.uc03_statement_same_line import BOTH, ONE, settle_same_line
+from audit_core.uc03_statement_same_line import ONE, settle_same_line
 from audit_core.uc03_statement_totals import statement_differences
 
 # UTK-PP-261023-008 in small: charges 11,01,570 = Total Cost; money 10,60,785 and discounts
@@ -26,10 +27,22 @@ def _read(fields: dict) -> tuple[module.StatementRead, list]:
     return module.read_statement(module.line_rows(read["line_items"])), settled
 
 
-def test_two_rows_of_the_box_with_one_name_both_count_when_the_totals_need_both() -> None:
-    read, settled = _read({"line_items": ROWS, "discount_details": BOX, "total_cost": "1101570", "total_receipts": "1101785"})
-    assert read.discounts == {"CASH_DISCOUNT": D(18000), "ADDITIONAL_DISCOUNT": D(23000)} and read.conflicts == []
-    assert [(s["key"], s["way"], s["amount"]) for s in settled] == [("ADDITIONAL_DISCOUNT", BOTH, D(23000))]
+def test_two_amounts_the_totals_both_need_stay_with_a_person() -> None:
+    """The totals show both amounts are money on the form, not that both are this line's: on
+    UTK-SA-261105-003 two receipts were written across the Corporate Discount row, on
+    ADI-RD-261113-028 the registration cost was read as a second insurance row."""
+    fields = {"line_items": ROWS, "discount_details": BOX, "total_cost": "1101570", "total_receipts": "1101785"}
+    read, settled = _read(fields)
+    assert settled == [] and read.discounts == {"CASH_DISCOUNT": D(18000)}
+    assert [(c["key"], sorted(c["amounts"])) for c in read.conflicts] == [("ADDITIONAL_DISCOUNT", [D(7000), D(16000)])]
+    assert statement_differences(module.as_the_deal_reads(fields)[0])  # and the copy still does not add up
+    # ... a charge the same: insurance 95,767 and the registration 1,78,564 read as insurance
+    rows = [{"particulars_raw": "Ex-showroom price of vehicle", "debit_amount": 2359000},
+            {"particulars_raw": "Insurance cost (normal)", "debit_amount": 95767},
+            {"particulars_raw": "Insurance cost (nil dep)", "debit_amount": 178564},
+            {"particulars_raw": "Booking amount", "credit_amount": 2633331}]
+    read, settled = _read({"line_items": rows, "total_cost": "2633331", "total_receipts": "2633331"})
+    assert settled == [] and "insurance_amount" not in read.components and read.conflicts
 
 
 def test_one_reading_stands_when_the_totals_are_met_with_it_alone() -> None:

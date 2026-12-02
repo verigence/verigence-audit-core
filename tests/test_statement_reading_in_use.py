@@ -25,9 +25,7 @@ ROWS = [
     {"particulars_raw": "Accessories", "debit_amount": 5565},
     {"particulars_raw": "Finance D/O", "credit_amount": 816565},
 ]
-# Two rows of the box under one name (live: UTK-PP-261023-008).
-BOX = [{"label": "Scheme Discount", "amount": 18000}, {"label": "Other Discount (if any)", "amount": 7000},
-       {"label": "Other Discount (if any)", "amount": 16000}]
+BOX = [{"label": "Scheme Discount", "amount": 18000}, {"label": "Other Discount (if any)", "amount": 23000}]
 
 
 @pytest.fixture
@@ -85,7 +83,7 @@ def _discounts(journey) -> D:
 
 def test_a_value_the_system_wrote_gives_way_to_a_reading_that_adds_up(journey) -> None:
     document_id = _ndc(journey)
-    assert _discounts(journey) == D(41000)  # the two rows under one name both count
+    assert _discounts(journey) == D(41000)
     _put_in_use(journey, document_id, "discount_details", "25000", actor="SYSTEM")
     with journey.engine.begin() as c:
         set_tenant_context(c, journey.tenant_id)
