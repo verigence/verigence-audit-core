@@ -233,9 +233,15 @@ def _statement_deal_with_excess(journey):
     # only as a document on file gives it (2026-11-03).
     from test_uc03_account_statement import _ledger, _sync
 
-    _ledger(journey, [{"particulars_raw": "Ex-Showroom", "debit_amount": 1000000},
-                      {"particulars_raw": "Cash Discount", "credit_amount": 30000},
-                      {"particulars_raw": "Corporate Discount", "credit_amount": 13000}])
+    document_id, _ = _ledger(journey, [{"particulars_raw": "Ex-Showroom", "debit_amount": 1000000},
+                                       {"particulars_raw": "Cash Discount", "credit_amount": 30000},
+                                       {"particulars_raw": "Corporate Discount", "credit_amount": 13000}])
+    # Its Net Value has both discounts in it: the page proves them (2026-12-02; without a total
+    # that does, a discount above its entitlement is excess not confirmed).
+    from p2_support import add_extracted_field
+
+    add_extracted_field(journey, di_document_id=document_id, field_key="net_value", value="957000",
+                        document_type="customer_ledger")
     _sync(journey)
     _sql(journey, "INSERT INTO auditcore.commercial_line_source_values (tenant_id, journey_id, line_kind, "
                   "component_key, source_document_type, amount, source_document_id) "
