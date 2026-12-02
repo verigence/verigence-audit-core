@@ -29,8 +29,8 @@ jobs:
       AUDIT_SERVICE: verigence-audit-core
       TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
       KIND: PAGE_IMAGES
-      LABEL: ndc-line-proof-papers-1
-      REPORTS: 'ADI-BM-261126-015:2'
+      LABEL: ndc-line-proof-papers-2
+      REPORTS: 'UTK-JP-261101-012:23'
     steps:
       - uses: actions/setup-python@v5
         with:
