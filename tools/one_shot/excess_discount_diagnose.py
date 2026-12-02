@@ -40,7 +40,7 @@ def main() -> None:
             print("   computed", computed)
             for d in view.get("discounts") or []:
                 v = d.get("verdict") or {}
-                if v.get("status") in (None, "NOT_GIVEN"):
+                if v.get("status") in (None, "NOT_GIVEN") and not d.get("current") and not d.get("sources"):
                     continue
                 print("   LINE", d.get("key"), "| current", d.get("current"), "|", v.get("status"), "| given", v.get("given"),
                       "| entitled", v.get("entitled"), "| variance", v.get("variance"), "|", v.get("reason"))
