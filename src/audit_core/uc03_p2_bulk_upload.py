@@ -215,34 +215,12 @@ def _close_files_not_uploaded(connection: Connection, tenant_id: str, bulk_id: U
     )
 
 
-_IN_BRACKETS = re.compile(r"\([^)]*\)")
-_EXTENSION = re.compile(r"\.[A-Za-z0-9]{2,5}$")
-_DIGIT_RUN = re.compile(r"\d+")
-
-
-def _is_date_part(run: str, today: datetime) -> bool:
-    """A run of digits that is a date, not a sale's number: this year (or the one before or
-    after) on its own, or eight digits that are a day of those years (20261116, 16112026)."""
-    years = {str(today.year + d) for d in (-1, 0, 1)}
-    if len(run) == 4:
-        return run in years
-    if len(run) == 8:
-        for year, month, day in ((run[:4], run[4:6], run[6:]), (run[4:], run[2:4], run[:2])):
-            if year in years and 1 <= int(month) <= 12 and 1 <= int(day) <= 31:
-                return True
-    return False
-
-
 def name_number(filename: str, today: datetime | None = None) -> str | None:
-    """The number a PC writes in a file's name to say which sale the file is of -- the invoice
-    number, the booking (OTF) number, the customer's mobile: "ASHA TRAVELS-3518.pdf" is
-    "3518", "S_KUMAR_AND_COMPANY__R261431998 (4).pdf" is "261431998". Runs of three digits or
-    more; never a copy counter in brackets ("(2)"), a page or part number ("Booking 4"), or a
-    date. None when the name has no such number."""
-    base = _IN_BRACKETS.sub(" ", _EXTENSION.sub("", str(filename or "").strip()))
-    now = today or datetime.now(UTC)
-    runs = [run for run in _DIGIT_RUN.findall(base) if len(run) >= 3 and not _is_date_part(run, now)]
-    return "-".join(dict.fromkeys(run.lstrip("0") or "0" for run in runs)) or None
+    """The number a PC writes in a file's name to say which sale it is of
+    (uc03_p2_file_identity.name_number)."""
+    from audit_core.uc03_p2_file_identity import name_number as number
+
+    return number(filename, today)
 
 
 def sale_numbers(filenames: Any, today: datetime | None = None) -> dict[str, set[str]]:

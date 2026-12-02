@@ -263,6 +263,36 @@ def file_stem(file_name: Any) -> str | None:
     return " ".join(kept) or None
 
 
+_IN_BRACKETS = re.compile(r"\([^)]*\)")
+_EXTENSION = re.compile(r"\.[A-Za-z0-9]{2,5}$")
+_DIGIT_RUN = re.compile(r"\d+")
+
+
+def _is_date_part(run: str, today: datetime) -> bool:
+    """A run of digits that is a date, not a sale's number: this year (or the one before or
+    after) on its own, or eight digits that are a day of those years (20261116, 16112026)."""
+    years = {str(today.year + d) for d in (-1, 0, 1)}
+    if len(run) == 4:
+        return run in years
+    if len(run) == 8:
+        for year, month, day in ((run[:4], run[4:6], run[6:]), (run[4:], run[2:4], run[:2])):
+            if year in years and 1 <= int(month) <= 12 and 1 <= int(day) <= 31:
+                return True
+    return False
+
+
+def name_number(file_name: Any, today: datetime | None = None) -> str | None:
+    """The number a PC writes in a file's name to say which sale the file is of -- the invoice
+    number, the booking (OTF) number, the customer's mobile: "ASHA TRAVELS-3518.pdf" is
+    "3518", "S_KUMAR_AND_COMPANY__R261431998 (4).pdf" is "261431998". Runs of three digits or
+    more; never a copy counter in brackets ("(2)"), a page or part number ("Booking 4"), or a
+    date. None when the name has no such number."""
+    base = _IN_BRACKETS.sub(" ", _EXTENSION.sub("", str(file_name or "").strip()))
+    now = today or datetime.now(UTC)
+    runs = [run for run in _DIGIT_RUN.findall(base) if len(run) >= 3 and not _is_date_part(run, now)]
+    return "-".join(dict.fromkeys(run.lstrip("0") or "0" for run in runs)) or None
+
+
 def _unit_key(stem: str | None, units: dict[str, Any]) -> str | None:
     """The unit a stem joins: one already seen whose words start with this
     stem's, or the reverse, two words at least ("bishnu charan" is "bishnu
@@ -782,6 +812,9 @@ _BOOKING_DOCUMENTS = frozenset({"booking_form", "booking_docket"})
 # the registration certificate (the exchanged car's).
 _SALE_VEHICLE_DOCUMENTS = _VEHICLE_DOCUMENTS | {"accessory_invoice_dms", "accessory_invoice_tally", "form_21"}
 _SERIAL_LENGTH = 6
+# A page carried from another booking ("insurance_cover from ADI-BO-261202-025 - <file> page
+# 4.pdf", uc03_duplicate_merge): its name is the carry's, not the PC's.
+_CARRIED_NAME = re.compile(r" from [A-Z]{2,5}-[A-Z]{2,3}-\d{6}-\d{3} - ")
 
 
 @dataclass
@@ -791,12 +824,15 @@ class _SaleFacts:
     otfs: dict[str, str] = field(default_factory=dict)
     # chassis serial (last six characters) -> the documents it is read on
     serials: dict[str, set[str]] = field(default_factory=dict)
+    # the customer's name in the file's name, and the number written after it
+    name: tuple[str, str] | None = None
 
 
 def _otf_key(value: str) -> tuple[str, str] | None:
     """A booking number as compared between two files: its longest run of digits when that
     has five or more ("B-13000222" and "13000222" are one number), else the whole number
-    without its label words. An enquiry number or a placeholder is no booking number."""
+    without its label words. An enquiry number, a placeholder, or a number of fewer than four
+    digits (a docket read as "133") is no booking number here."""
     from audit_core.uc03_p2_same_file import _otf_core, normalize_booking_reference
 
     code = normalize_booking_reference(value)
@@ -804,7 +840,7 @@ def _otf_key(value: str) -> tuple[str, str] | None:
         return None
     core = _otf_core(code)
     digits = max((run for run in core.split("-") if run.isdigit()), key=len, default="")
-    if not digits:
+    if len(digits) < 4:
         return None
     return (digits if len(digits) >= 5 else core), " ".join(str(value).split())
 
@@ -822,27 +858,46 @@ def _sale_facts(file: FileFacts) -> _SaleFacts:
                 key = _vehicle_key(value)
                 if key:
                     out.serials.setdefault(key[-_SERIAL_LENGTH:], set()).add(doc.document_id)
+    if not _CARRIED_NAME.search(file.file_name):
+        stem, number = file_stem(file.file_name), name_number(file.file_name, file.uploaded_at)
+        if stem and number:
+            out.name = (stem, number)
     return out
 
 
-def other_bookings(files: list[FileFacts]) -> dict[str, dict[str, str]]:
-    """The files that are another sale of the same customer, uploaded into this booking
-    (pure). ``{batch_id: {"otf", "chassis", "homeOtf", "homeChassis"}}``.
+@dataclass
+class _Sale:
+    """The files of one sale, and what they give together."""
+    files: list[FileFacts]
+    otfs: dict[str, str]            # as compared -> as printed
+    names: dict[str, set[str]]      # customer name in the file names -> the numbers after it
+    chassis: str | None             # a serial read on two documents at least
 
-    One customer can have several bookings; then the booking (OTF) number differs (product
-    owner 2026-11-14), and so does the car. Files are joined into sales by what they share:
-    the same booking number, or the same chassis serial on any paper. A sale is *complete*
-    when its files give both a booking number and a chassis read on two documents at least
-    (one misread paper is not a second car: 100-odd bookings hold a chassis read two ways).
-    Two complete sales in one booking are two bookings: the one with the earliest file is
-    this booking's, every file of another leaves it. A file that shares a number or a
-    chassis with the booking's own sale, or that gives only one of the two, stays.
+    @property
+    def complete(self) -> bool:
+        return bool(self.chassis and (self.otfs or self.names))
 
-    Found live 2026-12-02 (ADI-BO-261202-015): one customer's two delivery files, each with
-    its own booking number and its own car, were read on one journey; the second file's
-    docket, PAN and GST certificate replaced the first's, the receipts of both sales counted
-    as one, and the customer's earlier booking of the second car was deleted as a duplicate
-    of the mixed journey."""
+    def told_apart_from(self, other: _Sale) -> str | None:
+        """What says the two are two sales, as each is written: both by a booking number, or
+        both by a number the PC wrote after the same customer's name. None when the two are
+        not named in the same way (a booking number on one, a file number on the other):
+        nothing compares them."""
+        if self.otfs and other.otfs:
+            return "booking number"
+        if set(self.names) & set(other.names):
+            return "file number"
+        return None
+
+    def shown(self, how: str, other: _Sale) -> str:
+        if how == "booking number":
+            return next(iter(self.otfs.values()))
+        return min(self.names[min(set(self.names) & set(other.names))])
+
+
+def _sales(files: list[FileFacts]) -> list[_Sale]:
+    """The files joined into sales by what they share -- the same booking number, the same
+    chassis serial on any paper, the same number after the same customer's name -- in upload
+    order of each sale's first file."""
     ordered = sorted(files, key=lambda f: (f.uploaded_at, f.batch_id))
     facts = {f.batch_id: _sale_facts(f) for f in ordered}
     parent = {f.batch_id: f.batch_id for f in ordered}
@@ -853,39 +908,75 @@ def other_bookings(files: list[FileFacts]) -> dict[str, dict[str, str]]:
             batch_id = parent[batch_id]
         return batch_id
 
-    seen: dict[tuple[str, str], str] = {}
+    seen: dict[tuple[str, Any], str] = {}
     for f in ordered:
         mine = facts[f.batch_id]
-        for key in [("otf", k) for k in mine.otfs] + [("serial", k) for k in mine.serials]:
+        keys: list[tuple[str, Any]] = [("otf", k) for k in mine.otfs] + [("serial", k) for k in mine.serials]
+        if mine.name:
+            keys.append(("name", mine.name))
+        for key in keys:
             if key in seen:
                 parent[find(f.batch_id)] = find(seen[key])
             else:
                 seen[key] = f.batch_id
-    sales: dict[str, list[FileFacts]] = {}
+    grouped: dict[str, list[FileFacts]] = {}
     for f in ordered:
-        sales.setdefault(find(f.batch_id), []).append(f)
-
-    def described(members: list[FileFacts]) -> tuple[str, str] | None:
-        """(booking number as printed, confirmed chassis serial) of a complete sale."""
+        grouped.setdefault(find(f.batch_id), []).append(f)
+    out: list[_Sale] = []
+    for members in grouped.values():
         otfs: dict[str, str] = {}
+        names: dict[str, set[str]] = {}
         serials: dict[str, set[str]] = {}
         for f in members:
-            otfs.update({k: v for k, v in facts[f.batch_id].otfs.items() if k not in otfs})
-            for serial, documents in facts[f.batch_id].serials.items():
+            mine = facts[f.batch_id]
+            otfs.update({k: v for k, v in mine.otfs.items() if k not in otfs})
+            if mine.name:
+                names.setdefault(mine.name[0], set()).add(mine.name[1])
+            for serial, documents in mine.serials.items():
                 serials.setdefault(serial, set()).update(documents)
         confirmed = sorted((s for s, documents in serials.items() if len(documents) >= 2),
-                           key=lambda s: -len(serials[s]))
-        if not otfs or not confirmed:
-            return None
-        return next(iter(otfs.values())), confirmed[0]
+                           key=lambda s: (-len(serials[s]), s))
+        out.append(_Sale(members, otfs, names, confirmed[0] if confirmed else None))
+    return out
 
-    complete = [(members, found) for members in sales.values() if (found := described(members))]
+
+def other_bookings(files: list[FileFacts]) -> dict[str, dict[str, str]]:
+    """The files that are another sale of the same customer, uploaded into this booking
+    (pure). ``{batch_id: {"by", "number", "chassis", "homeNumber", "homeChassis"}}``.
+
+    One customer can have several bookings; then the booking (OTF) number differs (product
+    owner 2026-11-14), and so does the car. Files are joined into sales by what they share
+    (``_sales``). A sale is *complete* when its files give a chassis read on two documents at
+    least (one misread paper is not a second car: 100-odd bookings hold a chassis read two
+    ways) and say which sale they are of: a booking number on the booking form or docket, or
+    the number the PC wrote after the customer's name in the file's name (the invoice number,
+    usually: a delivery file often has no docket in it). Two complete sales told apart in the
+    same way -- two booking numbers, or two file numbers after one name -- are two bookings:
+    the one with the earliest file is this booking's, every file of the other leaves it. A
+    file that shares a number or a chassis with the booking's own sale, or that gives only
+    one of the two, stays.
+
+    Found live 2026-12-02 (ADI-BO-261202-015, -049, -051): one customer's delivery files, each
+    with its own car, were read on one journey; the later file's docket, PAN and GST
+    certificate replaced the first's, the receipts of all the sales counted as one, and the
+    customer's earlier booking of the second car was deleted as a duplicate of the mixed
+    journey."""
     # Decided once every page is read: a page still being read may be what joins two files.
-    if len(complete) < 2 or any(f.busy for f in ordered):
+    if any(f.busy for f in files):
         return {}
-    (_, (home_otf, home_chassis)), *others = complete  # ``sales`` is in upload order
-    return {f.batch_id: {"otf": otf, "chassis": chassis, "homeOtf": home_otf, "homeChassis": home_chassis}
-            for members, (otf, chassis) in others for f in members}
+    complete = [sale for sale in _sales(files) if sale.complete]
+    if len(complete) < 2:
+        return {}
+    home, *others = complete
+    out: dict[str, dict[str, str]] = {}
+    for sale in others:
+        how = sale.told_apart_from(home)
+        if how is None:
+            continue
+        for f in sale.files:
+            out[f.batch_id] = {"by": how, "number": sale.shown(how, home), "chassis": str(sale.chassis),
+                               "homeNumber": home.shown(how, sale), "homeChassis": str(home.chassis)}
+    return out
 
 
 def _take_other_bookings_out(files: list[FileFacts], decisions: dict[str, FileDecision]) -> None:
@@ -897,8 +988,8 @@ def _take_other_bookings_out(files: list[FileFacts], decisions: dict[str, FileDe
         was = decisions[batch_id]
         decisions[batch_id] = FileDecision(
             batch_id, "FOREIGN", OTHER_BOOKING,
-            (f"The customer's other booking (booking number {sale['otf']}, chassis ...{sale['chassis'][-5:]}), "
-             f"not this one (booking number {sale['homeOtf']}, chassis ...{sale['homeChassis'][-5:]}): "
+            (f"The customer's other booking ({sale['by']} {sale['number']}, chassis ...{sale['chassis'][-5:]}), "
+             f"not this one ({sale['by']} {sale['homeNumber']}, chassis ...{sale['homeChassis'][-5:]}): "
              "two sales were uploaded into one booking."),
             was.person_name, was.masked_pan)
 
