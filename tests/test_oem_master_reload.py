@@ -741,6 +741,22 @@ def test_december_grid_and_bulletin_stand_on_their_own_and_the_rest_continues(te
         assert line("SCORPIO CLASSIC", date(2027, 1, 10))["carriedFromPreviousGrid"] is True
 
 
+def test_decembers_bulletin_read_again_gives_both_n10_trims_their_offer(tenant) -> None:
+    """Product owner, 2 Dec 2026: "N10 R and N10 OPT should be new models" -- the
+    bulletin's Bolero Neo "N10 Refresh" offer is both Refresh N10 trims. Live loaded
+    December before the rule (N10 without an offer); "-decconsumer" reads it again and
+    nothing else moves."""
+    engine, tenant_id = tenant
+    tag = _month_history(engine, tenant_id)
+    for suffix in ("-schemes-commit", "-month-commit", "-novconsumer-commit", "-december-commit"):
+        (result,) = run_master_reload(engine, f"{tag}{suffix}", tenant_ids=[tenant_id])
+        assert result["status"] == "COMMITTED", [c for c in result.get("checks", []) if not c["ok"]] or result
+    (done,) = run_master_reload(engine, f"{tag}-decconsumer-commit", tenant_ids=[tenant_id])
+    assert done["status"] == "COMMITTED", [c for c in done.get("checks", []) if not c["ok"]] or done.get("error")
+    assert done["reprice"]["from"] == "2026-12-01"
+    assert done["consumerChanges"]["lost"] == [] and done["consumerChanges"]["changed"] == []
+
+
 def test_a_note_missing_its_opening_bracket_and_decembers_bulletin_wording() -> None:
     """December 2026's bulletin prints "Thar\\nDiscontinue Models)" (no "("),
     "N4/N8/N10/N11 Refresh" and the Veero "V4/V6 & LNT", "1.5 & 1.6 V2 & LNT"."""
@@ -770,4 +786,5 @@ def test_a_note_missing_its_opening_bracket_and_decembers_bulletin_wording() -> 
     assert named("1.5 & 1.6 V2 & LNT") == ["1.5XL CBC V2", "1.5XL SD V2 - LNT", "1.6XL SD V2"]
     assert named("1.4XXL SD V2 CNG") == []
     assert named("N4 Refresh") == ["N4 BS6.2 - Refresh (Commercial)", "N4 BS6.2 - Refresh (Private)"]
-    assert named("N10 Refresh") == []  # neither the N10 R nor the N10 OPT
+    # product owner, 2 Dec 2026: "N10" is both Refresh N10 trims
+    assert named("N10 Refresh") == ["N10 BS6.2 - R - Refresh (Private)", "N10 OPT BS6.2 - Refresh (Private)"]

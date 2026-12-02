@@ -1638,8 +1638,9 @@ DEC_CONSUMER_SPOT_CHECKS: tuple[tuple[str, str, date, str, Decimal | None], ...]
 DEC_CONSUMER_VARIANT_OFFERS: tuple[tuple[str, str, dict[str, str] | None], ...] = (
     ("BOLERO NEO", "N4 BS6.2 - Refresh (Private)", {"ACCESSORIES_KIT": "10000"}),
     ("BOLERO NEO", "N11 BS6.2 - Refresh (Commercial)", {"ACCESSORIES_KIT": "10000"}),
-    # "N10" names neither "N10 BS6.2 - R" nor "N10 OPT": left unresolved, reported
-    ("BOLERO NEO", "N10 BS6.2 - R - Refresh (Private)", None),
+    # "N10": both Refresh N10 trims (product owner, 2 Dec 2026)
+    ("BOLERO NEO", "N10 BS6.2 - R - Refresh (Private)", {"ACCESSORIES_KIT": "10000"}),
+    ("BOLERO NEO", "N10 OPT BS6.2 - Refresh (Commercial)", {"ACCESSORIES_KIT": "10000"}),
     ("BOLERO NEO PLUS", "P4 AMBULANCE BS6.2 (Private)", {"CASH_DISCOUNT": "20000"}),
 )
 # Every variant with a November consumer offer keeps one in December.
@@ -2145,6 +2146,59 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
             "modelsWithoutGridLine": [r["model"] for r in by_model if not r["line"]]}
 
 
+# ── December's consumer bulletin read again (2026-12-02) ───────────────────────
+# A tag containing "-decconsumer" publishes "Consumer Scheme Bhubaneswar RO_Dec'26"
+# again from 1 to 31 Dec, after the product owner's answer of 2 Dec 2026: the
+# bulletin's Bolero Neo "N10" ("N4/N8/N10/N11 Refresh", Rs 10,000 accessories) is both
+# Refresh N10 trims, "N10 BS6.2 - R" and "N10 OPT". December's first read left N10
+# without an offer. The new versions are created after December's first ones on the
+# same date, so they are the ones the deal check reads; nothing else may change.
+DEC_N10_VARIANTS: tuple[str, ...] = (
+    "N10 BS6.2 - R - Refresh (Private)", "N10 BS6.2 - R - Refresh (Commercial)",
+    "N10 OPT BS6.2 - Refresh (Private)", "N10 OPT BS6.2 - Refresh (Commercial)",
+)
+
+
+def reread_december_consumer_tenant(connection: Connection, *, tenant_id: str, tag: str,
+                                    store: bool) -> dict[str, Any]:
+    set_platform_super_admin_context(connection)
+    set_tenant_context(connection, tenant_id)
+    project = connection.execute(text(
+        "SELECT p.oem_id, o.oem_code FROM auditcore.projects p JOIN auditcore.oems o ON o.oem_id = p.oem_id "
+        "WHERE p.tenant_id = :t"), {"t": tenant_id}).mappings().one()
+    actor = f"worker:{tag}"[:160]
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool, expected: Any, actual: Any) -> None:
+        checks.append({"check": name, "ok": bool(ok), "expected": expected, "actual": actual})
+
+    def per_variant(on: date) -> dict[tuple[str, str], dict[str, str]]:
+        out: dict[tuple[str, str], dict[str, str]] = {}
+        for (_, model, variant), benefits in _offers_of(connection, tenant_id, on, ("CONSUMER",)).items():
+            for key, amount, _criteria in benefits:
+                out.setdefault((model, variant), {})[key] = amount
+        return out
+
+    eve = DEC_FROM - timedelta(days=1)
+    before_eve, before = per_variant(eve), per_variant(DEC_CHECK_DATE)
+    uploads = _publish_scheme_file(connection, tenant_id=tenant_id, project=project, kind="CONSUMER_SCHEME",
+                                   relative=DEC_CONSUMER_FILE, start=DEC_FROM, until=DEC_TO, tag=tag, actor=actor,
+                                   store=store, check=check)
+    after = per_variant(DEC_CHECK_DATE)
+    n10 = {("BOLERO NEO", v) for v in DEC_N10_VARIANTS}
+    for key in sorted(n10):
+        check(f"{key[0]} / {key[1]} on {DEC_CHECK_DATE}", after.get(key) == {"ACCESSORIES_KIT": "10000"},
+              {"ACCESSORIES_KIT": "10000"}, after.get(key))
+    moved = sorted(str(k) for k in (before.keys() | after.keys()) - n10 if before.get(k) != after.get(k))
+    check(f"every other variant's December offer as it was on {DEC_CHECK_DATE}", not moved, [], moved[:40])
+    check(f"the offers on {eve} as they were", per_variant(eve) == before_eve, len(before_eve),
+          len(per_variant(eve)))
+    for row in checks:
+        logger.info("oem_master_reload_check", tenant_id=tenant_id, tag=tag, **{k: str(v) for k, v in row.items()})
+    return {"checks": checks, "passed": all(c["ok"] for c in checks), "uploads": uploads,
+            "consumerChanges": _offer_changes(before, after)}
+
+
 # Masters published for dates already past (the October bulletins, live from
 # 5 Nov) leave every deal of those dates on the masters it last read --
 # September's schemes for October and November deals on 5 Nov. After a
@@ -2152,7 +2206,7 @@ def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, st
 # earliest date the job published for is re-priced (the deal check itself,
 # ``sync_deal_reconciliation``), one Journey per transaction.
 def _job_starts(tag: str) -> date | None:
-    if "-december" in tag:
+    if "-december" in tag or "-decconsumer" in tag:
         return DEC_FROM
     if "-consumerreread" in tag:
         return min(start for _, start, _, _ in CONSUMER_REREAD_PLAN)
@@ -2273,6 +2327,8 @@ def run_master_reload(engine: Engine, tag: str, *, tenant_ids: list[str] | None 
         return _run_reprice_only(engine, tag, commit=commit, tenant_ids=tenant_ids)
     if "-december" in tag:
         job = load_december_tenant
+    elif "-decconsumer" in tag:
+        job = reread_december_consumer_tenant
     elif "-consumerreread" in tag:
         job = reread_consumer_bulletins_tenant
     elif "-novconsumer" in tag:
@@ -2337,5 +2393,6 @@ __all__ = [
     "reload_schemes_tenant",
     "reload_tenant",
     "reread_consumer_bulletins_tenant",
+    "reread_december_consumer_tenant",
     "run_master_reload",
 ]
