@@ -147,7 +147,7 @@ def test_while_one_worker_runs_it_the_other_leaves_it_alone_and_an_interrupted_r
     try:
         _jobs(engine)
         assert worker.claim_one_shot(engine, "ACCOUNT_STATEMENT", "t:x")[0] == "CLAIMED"  # the first worker
-        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:x") == "RUNNING_ELSEWHERE"
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:x", look_again=False) == "RUNNING_ELSEWHERE"
         assert ran == []
         # the first worker is replaced by a deploy part-way: its heartbeat stops, the row is closed
         # as interrupted, and the next start runs the job (as it did before)
@@ -206,5 +206,73 @@ def test_the_master_reload_and_the_sku_run_keep_their_own_record(monkeypatch):
             assert worker.run_one_shot_once(engine, "SKU_RUN", "t:unresolved-1") == "RAN"
         assert ran == ["MASTER_RELOAD", "SKU_RUN"] * 2
         assert _rows(engine) == []
+    finally:
+        _clear(engine)
+
+
+class _Waits:
+    """Stands in for the worker's stop event: each wait is a moment in which something happens."""
+
+    def __init__(self, *happenings):
+        self.happenings = list(happenings)
+        self.waited: list[float] = []
+
+    def wait(self, seconds):
+        self.waited.append(seconds)
+        if not self.happenings:
+            return True  # the worker is stopping
+        self.happenings.pop(0)()
+        return False
+
+
+def test_a_run_cut_short_moments_ago_is_taken_up_once_it_is_known_to_be_gone(monkeypatch):
+    # Found live 2 Dec 2026: the replica running the account statement job restarted 24 minutes
+    # into it; three seconds later its new start found the old row still "running" and left the
+    # job alone, and nothing ran it until the next start.
+    engine = database_engine()
+    ran = []
+    monkeypatch.setattr(worker, "_one_shot_target",
+                        lambda kind, engine_, tag, reports: ((lambda *a: ran.append(tag)), ()))
+
+    def heartbeat_goes_stale():
+        with engine.begin() as c:
+            set_platform_super_admin_context(c)
+            c.execute(text("UPDATE auditcore.p2_worker_jobs SET heartbeat_at_utc=now()-interval '10 minutes' "
+                           "WHERE status='RUNNING'"))
+
+    waits = _Waits(lambda: None, heartbeat_goes_stale)  # still beating at the first look, gone at the second
+    monkeypatch.setattr(worker, "_stopping", waits)
+    try:
+        _jobs(engine)
+        assert worker.claim_one_shot(engine, "ACCOUNT_STATEMENT", "t:x")[0] == "CLAIMED"  # the run that was cut short
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:x") == "DONE"
+        assert ran == ["t:x"]
+        assert waits.waited == [worker._ONE_SHOT_LOOK_AGAIN_SECONDS] * 2
+    finally:
+        _clear(engine)
+
+
+def test_with_the_other_worker_really_running_it_the_look_ends_when_that_run_is_done(monkeypatch):
+    engine = database_engine()
+    ran = []
+    monkeypatch.setattr(worker, "_one_shot_target",
+                        lambda kind, engine_, tag, reports: ((lambda *a: ran.append(tag)), ()))
+
+    def the_other_worker_finishes():
+        with engine.begin() as c:
+            set_platform_super_admin_context(c)
+            c.execute(text("UPDATE auditcore.p2_worker_jobs SET status='DONE', finished_at_utc=now()"))
+
+    monkeypatch.setattr(worker, "_stopping", _Waits(the_other_worker_finishes))
+    try:
+        _jobs(engine)
+        assert worker.claim_one_shot(engine, "ACCOUNT_STATEMENT", "t:x")[0] == "CLAIMED"
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:x") == "ALREADY_DONE"
+        assert ran == []
+        # and a worker that is stopping does not wait
+        _jobs(engine)
+        monkeypatch.setattr(worker, "_stopping", _Waits())
+        assert worker.claim_one_shot(engine, "ACCOUNT_STATEMENT", "t:y")[0] == "CLAIMED"
+        assert worker.run_one_shot_once(engine, "ACCOUNT_STATEMENT", "t:y") == "RUNNING_ELSEWHERE"
     finally:
         _clear(engine)

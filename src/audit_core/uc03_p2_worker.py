@@ -5924,6 +5924,13 @@ def claim_worker_jobs(engine: Engine) -> list[dict[str, Any]]:
 _ONE_SHOT_OWN_RECORD = frozenset({"MASTER_RELOAD", "SKU_RUN"})
 _ONE_SHOT_REQUESTED_BY = "worker-variable"
 _ONE_SHOT_TAG_MAX = 160  # p2_worker_jobs.tag
+# A worker that finds the job running elsewhere looks again once that run's heartbeat would be
+# stale. Found live the day this went in: the replica running the account statement job was
+# restarted 24 minutes into it; three seconds later its own new start found its old row still
+# "running" (the heartbeat was seconds old), left the job alone, and nothing ran it again until
+# the next start. Now it looks again and takes the job up once the old run is known to be gone;
+# with the other worker really running it, the look ends when that run is DONE.
+_ONE_SHOT_LOOK_AGAIN_SECONDS = _JOB_STALE_SECONDS + 30
 
 
 def claim_one_shot(engine: Engine, kind: str, tag: str) -> tuple[str, str | None]:
@@ -5963,21 +5970,31 @@ def claim_one_shot(engine: Engine, kind: str, tag: str) -> tuple[str, str | None
     return "CLAIMED", str(job_id)
 
 
-def run_one_shot_once(engine: Engine, kind: str, tag: str) -> str:
+def run_one_shot_once(engine: Engine, kind: str, tag: str, *, look_again: bool = True) -> str:
     """Run the one-off job a variable asks for, unless its label has already finished or
-    another worker is running it. Returns what was done."""
+    another worker is running it. While it runs elsewhere this worker looks again
+    (``look_again``) until that run is DONE or is known to have stopped, and then takes the
+    job up. Returns what was done."""
     if kind in _ONE_SHOT_OWN_RECORD or len(tag) > _ONE_SHOT_TAG_MAX:
         target, args = _one_shot_target(kind, engine, tag, [])
         target(*args)
         return "RAN"
-    try:
-        outcome, job_id = claim_one_shot(engine, kind, tag)
-    except Exception:  # not knowing is not a reason to run a whole Project's job again
-        logger.warning("p2_one_shot_claim_failed", kind=kind, tag=tag, exc_info=True)
-        return "NOT_CLAIMED"
+    told = False
+    while True:
+        try:
+            outcome, job_id = claim_one_shot(engine, kind, tag)
+        except Exception:  # not knowing is not a reason to run a whole Project's job again
+            logger.warning("p2_one_shot_claim_failed", kind=kind, tag=tag, exc_info=True)
+            return "NOT_CLAIMED"
+        if outcome != "RUNNING_ELSEWHERE":
+            break
+        if not told:
+            told = True
+            logger.info("p2_one_shot_running_elsewhere", kind=kind, tag=tag)
+        if not look_again or _stopping.wait(_ONE_SHOT_LOOK_AGAIN_SECONDS):
+            return outcome
     if job_id is None:
-        logger.info("p2_one_shot_already_done" if outcome == "ALREADY_DONE" else "p2_one_shot_running_elsewhere",
-                    kind=kind, tag=tag)
+        logger.info("p2_one_shot_already_done", kind=kind, tag=tag)
         return outcome
     status, detail = "DONE", None
     done = threading.Event()
