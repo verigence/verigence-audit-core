@@ -68,7 +68,7 @@ def main() -> None:
 
         before = {r["queryid"] + str(r.get("role")): r for r in q(conn, STATEMENTS) if "queryid" in r}
         db_before = q(conn, "SELECT xact_commit, tup_returned FROM pg_stat_database WHERE datname=current_database()")
-        time.sleep(60)
+        time.sleep(int(os.environ.get('SAMPLE_SECONDS', '60')))
         after = [r for r in q(conn, STATEMENTS)]
         db_after = q(conn, "SELECT xact_commit, tup_returned FROM pg_stat_database WHERE datname=current_database()")
         if after and "error" in after[0]:
@@ -94,8 +94,8 @@ def main() -> None:
             show("since reset: most time", sorted(after, key=lambda d: -d["total_ms"])[:15])
 
         show("worker jobs pending or running", q(conn, """
-            SELECT job_id, job_kind, status, created_at_utc, updated_at_utc
-            FROM auditcore.p2_worker_jobs WHERE status IN ('PENDING','RUNNING') ORDER BY created_at_utc LIMIT 20"""))
+            SELECT *
+            FROM auditcore.p2_worker_jobs WHERE status IN ('PENDING','RUNNING') LIMIT 20"""))
         tenants = [r["tenant_id"] for r in q(conn, "SELECT DISTINCT tenant_id FROM auditcore.projects "
                                                    "WHERE project_status='ACTIVE'") if "tenant_id" in r]
         print(f"\nactive Projects: {len(tenants)}")
@@ -125,6 +125,43 @@ def main() -> None:
                 WHERE tenant_id=%(tenant_id)s AND updated_at_utc > now() - interval '24 hours'
                 GROUP BY 1, 2 ORDER BY items DESC LIMIT 25""", {}))
 
+        # Why the pages that never settle are not copied: who else holds their document.
+        for tenant_id in tenants:
+            show(f"{tenant_id}: stuck syncing pages -- evidence and values held, by journey", tenant_q(conn, tenant_id, """
+                SELECT q.queue_id, q.journey_id AS page_journey, q.di_document_id,
+                       e.journey_id AS evidence_journey, e.association_status, e.document_type_key,
+                       e.linked_at_utc, (e.journey_id = q.journey_id) AS same_journey,
+                       (SELECT j.audit_state FROM auditcore.journeys j
+                         WHERE j.tenant_id=e.tenant_id AND j.journey_id=e.journey_id) AS evidence_journey_state,
+                       (SELECT j.created_at_utc FROM auditcore.journeys j
+                         WHERE j.tenant_id=e.tenant_id AND j.journey_id=e.journey_id) AS evidence_journey_created,
+                       (SELECT count(*) FROM auditcore.journey_document_extracted_fields f
+                         WHERE f.tenant_id=q.tenant_id AND f.di_document_id=q.di_document_id
+                           AND f.journey_id=q.journey_id) AS values_on_page_journey,
+                       (SELECT count(*) FROM auditcore.journey_document_extracted_fields f
+                         WHERE f.tenant_id=q.tenant_id AND f.di_document_id=q.di_document_id
+                           AND f.journey_id<>q.journey_id) AS values_elsewhere
+                FROM auditcore.p2_document_queue q
+                LEFT JOIN auditcore.evidence e ON e.tenant_id=q.tenant_id AND e.di_document_id=q.di_document_id
+                WHERE q.tenant_id=%(tenant_id)s AND q.queue_status='SYNCING_TO_AUDIT_CORE'
+                  AND q.updated_at_utc < now() - interval '2 hours'
+                ORDER BY q.created_at_utc LIMIT 30""", {}))
+            show(f"{tenant_id}: journeys of the stuck pages", tenant_q(conn, tenant_id, """
+                SELECT j.journey_id, j.audit_state, j.created_at_utc, j.updated_at_utc,
+                       (SELECT count(*) FROM auditcore.p2_document_queue x
+                         WHERE x.tenant_id=j.tenant_id AND x.journey_id=j.journey_id) AS pages,
+                       (SELECT count(*) FROM auditcore.p2_upload_batches b
+                         WHERE b.tenant_id=j.tenant_id AND b.journey_id=j.journey_id) AS files
+                FROM auditcore.journeys j
+                WHERE j.tenant_id=%(tenant_id)s AND j.journey_id IN (
+                    SELECT q.journey_id FROM auditcore.p2_document_queue q
+                    WHERE q.tenant_id=%(tenant_id)s AND q.queue_status='SYNCING_TO_AUDIT_CORE'
+                      AND q.updated_at_utc < now() - interval '2 hours')""", {}))
+            show(f"{tenant_id}: reconcile reschedules, last 7 days", tenant_q(conn, tenant_id, """
+                SELECT work_type, work_status, count(*) AS items, min(created_at_utc) AS oldest
+                FROM auditcore.p2_work_queue
+                WHERE tenant_id=%(tenant_id)s AND work_status IN ('PENDING','RETRY_WAIT')
+                GROUP BY 1, 2""", {}))
         show("biggest tables", q(conn, """
             SELECT n.nspname || '.' || c.relname AS table_name,
                    pg_size_pretty(pg_total_relation_size(c.oid)) AS total,
