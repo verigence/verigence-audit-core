@@ -130,6 +130,36 @@ def part_two() -> None:
             ORDER BY 1, 2""")
 
 
+def part_three() -> None:
+    """Who runs the whole-dealership reads: by database role, and what the worker ran since it woke."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "the whole-dealership reads, by role that ran them (since the database last started)", """
+            SELECT r.rolname AS role, s.calls, round(s.total_exec_time / 1000) AS total_s,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1)) AS mb_per_call,
+                   s.rows / GREATEST(s.calls, 1) AS rows_per_call,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 90) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE (s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1) > 150
+            ORDER BY (s.shared_blks_read + s.shared_blks_hit) DESC LIMIT 25""")
+        show(conn, "all statements by role (since the database last started)", """
+            SELECT r.rolname AS role, sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s,
+                   pg_size_pretty(sum(s.shared_blks_read + s.shared_blks_hit) * 8192) AS pages_read
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid GROUP BY 1 ORDER BY 3 DESC""")
+        try:
+            with conn.transaction():
+                conn.execute("SET TRANSACTION READ ONLY")
+                conn.execute("SELECT set_config('app.platform_super_admin', 'true', true)")
+                print("\n===== worker jobs since 02:20 UTC today")
+                for r in conn.execute("""
+                        SELECT job_kind, status, count(*) AS jobs, min(started_at_utc) AS first, max(finished_at_utc) AS last,
+                               round(sum(extract(epoch FROM (COALESCE(finished_at_utc, now()) - started_at_utc)))) AS seconds
+                        FROM auditcore.p2_worker_jobs WHERE requested_at_utc > '2026-12-03 02:20+00' OR status = 'RUNNING'
+                        GROUP BY 1, 2 ORDER BY 6 DESC NULLS LAST""").fetchall():
+                    print(" | ".join(f"{k}={v}" for k, v in r.items()))
+        except Exception as exc:  # noqa: BLE001
+            print(f"not available: {type(exc).__name__}: {str(exc)[:200]}")
+
+
 if __name__ == "__main__":
-    main()
-    part_two()
+    part_three()
