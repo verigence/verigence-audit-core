@@ -8,6 +8,7 @@ from uuid import uuid4
 import test_p2_project_tracker as tt
 import test_uc03_p2_gate_pass as gate_pass_tests
 from p2_support import add_batch_pages
+from sqlalchemy import text
 
 from audit_core import uc03_p2_performance as perf
 from audit_core.db import set_tenant_context
@@ -835,3 +836,87 @@ def test_a_drive_file_joined_to_another_pcs_booking_counts_for_its_pc_as_drive(s
             connection, tenant_id=s.journey.tenant_id, start=start, end=start + timedelta(days=1),
             tz="Asia/Kolkata", actor_id=me)}
     assert days[booking]["kind"] == "delivery" and days[booking]["channel"] == "drive"
+
+
+def test_the_upload_summary_finds_a_bulk_file_through_its_indexes(setup):
+    """Found live 3 Dec 2026: asked as one condition ("this upload's file OR a file read on that
+    Journey") neither index on the bulk files could be used, and every bulk file of the Project
+    was read once for each row of the answer -- 4,083 times for a 35-day summary, 8.3 of the
+    8.7 GB of pages it touched. Asked one after the other, each lookup has its index and the
+    answer is the same."""
+    from audit_core import uc03_p2_upload_kind as uk
+
+    s = setup
+    outlet = str(s.journey.outlet_id)
+    me = s.journey.actor_id
+    as_before = uk._SQL.rsplit("LEFT JOIN LATERAL (", 1)[0] + """LEFT JOIN LATERAL (
+        SELECT CASE WHEN bool_or(bu.source = 'DRIVE') THEN 'drive' ELSE 'bulk' END AS channel
+        FROM auditcore.p2_bulk_files bf
+        JOIN auditcore.p2_bulk_uploads bu ON bu.tenant_id = bf.tenant_id AND bu.bulk_id = bf.bulk_id
+        WHERE bf.tenant_id = :t
+          AND (bf.batch_id = up.first_batch
+               OR bf.journey_id IN (
+                   SELECT CAST(substr(a.details->>'job', 11) AS uuid)
+                   FROM auditcore.p2_activity_events a
+                   WHERE a.tenant_id = :t AND a.journey_id = up.journey_id
+                     AND a.subject_id = CAST(up.first_batch AS text)
+                     AND a.event_type = 'DOCUMENT_COPIED_FROM_DUPLICATE'
+                     AND a.details->>'job' ~ '^same-file:[0-9a-fA-F-]{36}$'))
+        HAVING count(*) > 0
+    ) c ON true
+    """
+    assert as_before != uk._SQL
+
+    def bulk(source: str) -> str:
+        return tt._exec(s, "INSERT INTO auditcore.p2_bulk_uploads (tenant_id, dealer_id, outlet_id, "
+                           "uploaded_by_actor_id, uploaded_by_name, folder, status, source) "
+                           "VALUES (:t, :d, :o, :a, 'Me', 'f', 'DONE', :src) RETURNING bulk_id",
+                        d=s.journey.dealer_id, o=outlet, a=me, src=source).scalar_one()
+
+    # One Journey uploaded to directly, one whose file came in a bulk upload (found by its
+    # upload), one with a page carried from a Drive file read on a Journey of its own.
+    direct, by_bulk, carried = (tt._journey(s, outlet, me) for _ in range(3))
+    for journey in (direct, by_bulk, carried):
+        _uploads(s, me, journey, 1)
+    tt._exec(s, "INSERT INTO auditcore.p2_bulk_files (tenant_id, bulk_id, original_filename, content_type, object_key, "
+                "upload_status, outcome, journey_id, batch_id) SELECT CAST(:t AS varchar), CAST(:b AS uuid), 'Booking.pdf', "
+                "'application/pdf', 'k1', "
+                "'UPLOADED', 'NEW_BOOKING', CAST(:j AS uuid), batch_id FROM auditcore.p2_upload_batches "
+                "WHERE tenant_id = CAST(:t AS varchar) AND journey_id = CAST(:j AS uuid) LIMIT 1", b=bulk("UPLOAD"),
+             j=by_bulk)
+    read_journey = str(uuid4())
+    tt._exec(s, "INSERT INTO auditcore.p2_bulk_files (tenant_id, bulk_id, original_filename, content_type, object_key, "
+                "upload_status, outcome, journey_id, placed_journey_id) VALUES (:t, :b, 'Delivery.pdf', "
+                "'application/pdf', 'k2', 'UPLOADED', 'ADDED_TO_BOOKING', :r, :j)", b=bulk("DRIVE"), r=read_journey,
+             j=carried)
+    tt._exec(s, "INSERT INTO auditcore.p2_activity_events (tenant_id, journey_id, event_type, subject_type, subject_id, "
+                "details) SELECT CAST(:t AS varchar), CAST(:j AS uuid), 'DOCUMENT_COPIED_FROM_DUPLICATE', 'UPLOAD_BATCH', "
+                "CAST(batch_id AS text), "
+                "CAST(:d AS jsonb) FROM auditcore.p2_upload_batches WHERE tenant_id = CAST(:t AS varchar) "
+                "AND journey_id = CAST(:j AS uuid) LIMIT 1",
+             j=carried, d=f'{{"job": "same-file:{read_journey}"}}')
+
+    now = datetime.now(UTC)
+    window = {"t": s.journey.tenant_id, "s": now - timedelta(days=2), "e": now + timedelta(days=1),
+              "tz": "Asia/Kolkata", "me": None}
+    with s.journey.engine.begin() as connection:
+        set_tenant_context(connection, s.journey.tenant_id)
+
+        def rows(sql: str) -> list[tuple[str, ...]]:
+            return sorted(tuple(str(v) for v in r) for r in connection.execute(text(sql), window).all())
+
+        def plan(sql: str) -> str:
+            connection.execute(text("SET LOCAL enable_seqscan = off"))
+            try:
+                return "\n".join(str(r[0]) for r in connection.execute(text("EXPLAIN " + sql), window).all())
+            finally:
+                connection.execute(text("SET LOCAL enable_seqscan = on"))
+
+        answer = rows(uk._SQL)
+        assert answer == rows(as_before)
+        channel = {r[0]: r[6] for r in answer}
+        assert (channel[direct], channel[by_bulk], channel[carried]) == ("direct", "bulk", "drive")
+        # Before, an index could at most narrow to the Project; now each lookup has its own.
+        before, now_plan = plan(as_before), plan(uk._SQL)
+        for index in ("ix_p2_bulk_files_batch", "ix_p2_bulk_files_journey"):
+            assert index not in before and index in now_plan, index

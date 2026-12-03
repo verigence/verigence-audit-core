@@ -96,19 +96,31 @@ _SQL = f"""
     -- direct (by the bulk files' index on the upload, 0258). A page carried from a file read on a
     -- Journey of its own (the copy's activity names it: job "same-file:<that journey>") goes by
     -- the bulk or Drive file read there.
+    --
+    -- The two ways a bulk file is found are asked one after the other (3 Dec 2026). Asked as one
+    -- condition ("this upload's file OR a file read on that Journey") neither index on the bulk
+    -- files could be used, and every bulk file of the Project was read once for each row of the
+    -- answer: 4,083 times for 35 days of uploads, 8.3 of the 8.7 GB of pages the read touched.
     LEFT JOIN LATERAL (
-        SELECT CASE WHEN bool_or(bu.source = 'DRIVE') THEN 'drive' ELSE 'bulk' END AS channel
-        FROM auditcore.p2_bulk_files bf
-        JOIN auditcore.p2_bulk_uploads bu ON bu.tenant_id = bf.tenant_id AND bu.bulk_id = bf.bulk_id
-        WHERE bf.tenant_id = :t
-          AND (bf.batch_id = up.first_batch
-               OR bf.journey_id IN (
+        SELECT CASE WHEN bool_or(x.source = 'DRIVE') THEN 'drive' ELSE 'bulk' END AS channel
+        FROM (
+            SELECT bu.source
+            FROM auditcore.p2_bulk_files bf
+            JOIN auditcore.p2_bulk_uploads bu ON bu.tenant_id = bf.tenant_id AND bu.bulk_id = bf.bulk_id
+            WHERE bf.tenant_id = :t AND bf.batch_id = up.first_batch
+            UNION ALL
+            SELECT bu.source
+            FROM auditcore.p2_bulk_files bf
+            JOIN auditcore.p2_bulk_uploads bu ON bu.tenant_id = bf.tenant_id AND bu.bulk_id = bf.bulk_id
+            WHERE bf.tenant_id = :t
+              AND bf.journey_id IN (
                    SELECT CAST(substr(a.details->>'job', 11) AS uuid)
                    FROM auditcore.p2_activity_events a
                    WHERE a.tenant_id = :t AND a.journey_id = up.journey_id
                      AND a.subject_id = CAST(up.first_batch AS text)
                      AND a.event_type = 'DOCUMENT_COPIED_FROM_DUPLICATE'
-                     AND a.details->>'job' ~ '^same-file:[0-9a-fA-F-]{{36}}$'))
+                     AND a.details->>'job' ~ '^same-file:[0-9a-fA-F-]{{36}}$')
+        ) x
         HAVING count(*) > 0
     ) c ON true
 """
