@@ -360,8 +360,5 @@ def part_ten() -> None:
 
 
 if __name__ == "__main__":
-    part_five()
     part_six()
-    part_ten()
-# second reading
-# reading after #1025
+    part_four()
