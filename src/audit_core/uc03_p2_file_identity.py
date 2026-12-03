@@ -1670,6 +1670,14 @@ def apply_file_identity(connection: Connection, *, tenant_id: str, journey_id: U
         logger.info("p2_file_identity_decided", tenant_id=tenant_id, journey_id=str(journey_id), batch_id=batch_id,
                     status=d.status, reason_code=d.reason_code, person=d.person_name, masked_pan=d.masked_pan,
                     customer=decision.customer_name, enforce=enforce)
+    if enforce and any(c.get("check") == "MULTIPLE_VEHICLES" for c in decision.checks):
+        # A paper of another booking's vehicle among this booking's files goes to that booking
+        # by itself (3 Dec 2026, uc03_vehicle_paper_move): asked for here when the files show
+        # more than one vehicle. A misread chassis is on no other booking: nothing is asked for.
+        from audit_core.uc03_vehicle_paper_move import request_move
+
+        summary["vehicle_paper_move_asked"] = request_move(
+            connection, tenant_id=tenant_id, holder_journey_id=journey_id)
     target = decision.foreign() if enforce else []
     if not target and not _applied_before(connection, tenant_id=tenant_id, journey_id=journey_id):
         return summary
