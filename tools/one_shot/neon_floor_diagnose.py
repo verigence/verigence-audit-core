@@ -170,7 +170,7 @@ def part_four() -> None:
             SELECT s.calls, round(s.total_exec_time / 1000) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
                    s.rows / GREATEST(s.calls, 1) AS rows_per_call,
                    round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
-                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 230) AS statement
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 420) AS statement
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
             WHERE r.rolname = 'audit_core_runtime'
               AND s.query !~* '^(begin|commit|rollback|set |select set_config|show )'
@@ -188,8 +188,8 @@ def part_five() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
         show(conn, "duplicate lookups as the application ran them (old and new statements)", """
-            SELECT CASE WHEN s.query ~ 'UNION' THEN 'new' ELSE 'old' END AS statement,
-                   CASE WHEN s.query ~ 'AS kind|v\\.kind' THEN 'same number' ELSE 'same customer' END AS lookup,
+            SELECT CASE WHEN s.query ~ 'duplicate_shar' THEN 'function (0270)' WHEN s.query ~ 'UNION' THEN 'indexes (0269)' ELSE 'before' END AS statement,
+                   CASE WHEN s.query ~ 'AS kind|v\\.kind|duplicate_shared_numbers' THEN 'same number' ELSE 'same customer' END AS lookup,
                    s.calls, round((s.total_exec_time / 1000)::numeric, 1) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
                    round(s.min_exec_time::numeric, 1) AS best_ms, round(s.max_exec_time::numeric) AS worst_ms, round(s.stddev_exec_time::numeric) AS spread_ms, s.plans, round(s.mean_plan_time::numeric, 1) AS mean_plan_ms,
                    round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
@@ -197,7 +197,8 @@ def part_five() -> None:
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
             WHERE r.rolname = 'audit_core_runtime'
               AND (s.query ~ '^\\s*SELECT DISTINCT v\\.journey_id, v\\.kind, v\\.number'
-                   OR s.query ~ '^\\s*SELECT k\\.journey_id\\s+FROM auditcore\\.journey_document_extracted_fields k')
+                   OR s.query ~ '^\\s*SELECT k\\.journey_id\\s+FROM auditcore\\.journey_document_extracted_fields k'
+                   OR s.query ~ 'auditcore\\.duplicate_shar(ing_journeys|ed_numbers)\\(')
             ORDER BY 2, 1""")
         show(conn, "application totals now", """
             SELECT now() AS now_utc, sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s
@@ -206,3 +207,4 @@ def part_five() -> None:
 
 if __name__ == "__main__":
     part_five()
+    part_four()
