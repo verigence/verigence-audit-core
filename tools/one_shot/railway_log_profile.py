@@ -116,6 +116,17 @@ def http(label: str, path: str) -> None:
     print("-- most calls")
     for key, (count, tx, _b, _rx) in sorted(by.items(), key=lambda kv: -kv[1][0])[:25]:
         print(f"{count:7d} calls  {tx / 1e6:9.1f} MB  {key}")
+    spent: dict[str, list[float]] = defaultdict(lambda: [0, 0.0, 0.0])
+    for r in data:
+        route = _REF.sub("/#", _ID.sub("<id>", str(r.get("path") or "").split("?")[0]))
+        ms = float(r.get("totalDuration") or r.get("upstreamRqDuration") or 0)
+        entry = spent[f"{r.get('method')} {route}"]
+        entry[0] += 1
+        entry[1] += ms
+        entry[2] = max(entry[2], ms)
+    print("-- most time spent answering")
+    for key, (count, ms, worst) in sorted(spent.items(), key=lambda kv: -kv[1][1])[:25]:
+        print(f"{ms / 1000:8.0f} s total  {int(count):6d} calls  avg {ms / count:7.0f} ms  max {worst:7.0f} ms  {key}")
     agents = Counter(str(r.get("clientUa") or "")[:40] for r in data)
     print("-- callers:", agents.most_common(8))
 

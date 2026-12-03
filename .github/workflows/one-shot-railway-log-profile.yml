@@ -46,38 +46,10 @@ jobs:
           # at most 5000 lines a call: fetch in slices and append
           get() { out="$1"; shift; railway logs "$@" --json --lines 5000 >> "/tmp/$out.jsonl" 2>> "/tmp/$out.err" || true; }
           said() { for f in "$@"; do echo "$f: $(wc -l < /tmp/$f.jsonl 2>/dev/null || echo 0) lines; $(sort -u /tmp/$f.err 2>/dev/null | head -c 300)"; done; }
-          # which address each service uses for the other services: name and host only, never a value
-          for svc in "$API" "$WORKER" "$DI_WORKER" di-api di-worker security HRMgmt analytics; do
-            railway variables --service "$svc" --json > /tmp/vars.json 2>/dev/null || { echo "== $svc: variables not readable"; continue; }
-            SVC="$svc" python - <<'PY'
-          import json, os
-          from urllib.parse import urlsplit
-          data = json.load(open('/tmp/vars.json'))
-          print(f"== {os.environ['SVC']}")
-          for name in sorted(data):
-              value = str(data[name])
-              if 'railway.app' not in value and 'railway.internal' not in value:
-                  continue
-              if name.startswith('RAILWAY_'):
-                  continue
-              for part in value.split(','):
-                  u = urlsplit(part.strip() if '://' in part else '//' + part.strip())
-                  if u.hostname and 'railway' in u.hostname:
-                      kind = 'PRIVATE' if u.hostname.endswith('.railway.internal') else 'PUBLIC'
-                      print(f"   {kind:7} {name} -> {u.scheme or '-'}://{u.hostname}{':' + str(u.port) if u.port else ''}")
-          PY
-          done
-          rm -f /tmp/vars.json
-          # where each service's bytes go, five one-minute slices of this morning
-          for a in 3 6 9 12 15; do
-            get api_flow --service "$API" --network --since ${a}m --until $((a - 1))m
-            get di_flow --service "$DI_WORKER" --network --since ${a}m --until $((a - 1))m
-            get diapi_flow --service di-api --network --since ${a}m --until $((a - 1))m
-          done
-          said api_flow di_flow diapi_flow
+          # which API paths take the time, 08:00-08:55 IST today (the heavy whole-dealership reads)
+          get api_http --service "$API" --http --since 2026-12-03T02:30:00Z --until 2026-12-03T03:25:00Z
+          said api_http
       - name: Profile
         if: ${{ !cancelled() }}
         run: |
-          python tools/one_shot/railway_log_profile.py flow "API traffic by destination" /tmp/api_flow.jsonl
-          python tools/one_shot/railway_log_profile.py flow "DI worker traffic by destination" /tmp/di_flow.jsonl
-          python tools/one_shot/railway_log_profile.py flow "DI API traffic by destination" /tmp/diapi_flow.jsonl
+          python tools/one_shot/railway_log_profile.py http "API requests 08:00-08:55 IST" /tmp/api_http.jsonl
