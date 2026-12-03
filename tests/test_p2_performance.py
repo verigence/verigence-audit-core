@@ -905,34 +905,27 @@ def test_the_upload_summary_finds_a_bulk_file_through_its_indexes(setup):
         def rows(sql: str) -> list[tuple[str, ...]]:
             return sorted(tuple(str(v) for v in r) for r in connection.execute(text(sql), window).all())
 
-        def plan(sql: str) -> str:
-            connection.execute(text("SET LOCAL enable_seqscan = off"))
-            try:
-                return "\n".join(str(r[0]) for r in connection.execute(text("EXPLAIN " + sql), window).all())
-            finally:
-                connection.execute(text("SET LOCAL enable_seqscan = on"))
-
         answer = rows(uk._SQL)
         assert answer == rows(as_before)
         channel = {r[0]: r[6] for r in answer}
         assert (channel[direct], channel[by_bulk], channel[carried]) == ("direct", "bulk", "drive")
-        def by_its_upload(sql: str) -> bool:
-            """Whether the bulk file of an upload is gone to through an index on the upload."""
-            return any("Index Cond" in line and "batch_id = up.first_batch" in line for line in plan(sql).splitlines())
 
-        # Before, an index could at most narrow to the Project and the upload was compared row by
-        # row; now the upload is what the index is asked for.
-        assert not by_its_upload(as_before)
-        assert by_its_upload(uk._SQL)
-
-        # The copy event of a carried page is found by its Journey and upload (migration 0271),
-        # not by reading every activity event of the Journey: with a busy Journey's worth of
-        # other events on file, the lookup goes to the index that holds copy events only.
+        # With a Project's worth of bulk files and a busy Journey's worth of activity events on
+        # file (and the planner told so), each lookup goes to its own index: the bulk file of an
+        # upload by the upload, and the copy event of a carried page by its Journey and upload
+        # (migration 0271) rather than through every activity event of the Journey.
+        connection.execute(text("""
+            INSERT INTO auditcore.p2_bulk_files (tenant_id, bulk_id, original_filename, content_type, object_key,
+                                                 upload_status, outcome, journey_id)
+            SELECT CAST(:t AS varchar), CAST(:b AS uuid), 'File ' || g || '.pdf', 'application/pdf', 'many-' || g,
+                   'UPLOADED', 'NEW_BOOKING', gen_random_uuid()
+            FROM generate_series(1, 3000) g"""), {"t": s.journey.tenant_id, "b": bulk("UPLOAD")})
         connection.execute(text("""
             INSERT INTO auditcore.p2_activity_events (tenant_id, journey_id, event_type, subject_type, subject_id, details)
             SELECT CAST(:t AS varchar), CAST(:j AS uuid), 'PAGE_READ', 'PAGE', 'page-' || g, '{}'::jsonb
             FROM generate_series(1, 4000) g"""), {"t": s.journey.tenant_id, "j": carried})
+        connection.execute(text("ANALYZE auditcore.p2_bulk_files"))
         connection.execute(text("ANALYZE auditcore.p2_activity_events"))
-        assert "ix_p2_activity_events_copied" in "\n".join(
-            str(r[0]) for r in connection.execute(text("EXPLAIN " + uk._SQL), window).all())
-        assert rows(uk._SQL) == answer
+        plan = "\n".join(str(r[0]) for r in connection.execute(text("EXPLAIN " + uk._SQL), window).all())
+        assert "ix_p2_bulk_files_batch" in plan and "ix_p2_activity_events_copied" in plan, plan
+        assert rows(uk._SQL) == answer == rows(as_before)
