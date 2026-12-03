@@ -1599,13 +1599,19 @@ def sync_duplicate_booking_detection(
                 # booking, but a receipt is unique -- the Team Lead decides which
                 # booking it pays for, or whether it pays for both.
                 basis, number = "SHARED_RECEIPT", ("SHARED_RECEIPT", number[1])
-            if number is not None and number[0] == "VIN" and other_vehicle_paper(
-                    connection, tenant_id=tenant_id, journey_id=journey_id,
-                    other_journey_id=candidate["journey_id"], chassis=number[1]):
+            misfiled = (other_vehicle_paper(connection, tenant_id=tenant_id, journey_id=journey_id,
+                                            other_journey_id=candidate["journey_id"], chassis=number[1])
+                        if number is not None and number[0] == "VIN" else None)
+            if misfiled:
                 # One vehicle's paper filed on the other vehicle's booking (3 Dec 2026): two
-                # vehicles, each with its own invoice -- the Team Lead moves the paper; "merge
-                # the bookings" was wrong advice.
+                # vehicles, each with its own invoice; "merge the bookings" was wrong advice.
+                # The system moves the paper itself when the two chassis are clearly two
+                # vehicles (uc03_vehicle_paper_move; product owner 3 Dec: not the Team Lead),
+                # and this finding then closes on its own; otherwise it stays for the Team Lead.
+                from audit_core.uc03_vehicle_paper_move import request_move
+
                 basis, number = "OTHER_VEHICLE_PAPER", ("OTHER_VEHICLE_PAPER", number[1])
+                request_move(connection, tenant_id=tenant_id, holder_journey_id=misfiled["holder"])
             if number is None and different_bookings(own_numbers, theirs, by_model=basis in _SAME_CUSTOMER_BASES):
                 continue  # the same customer's other booking; any open finding resolves below
             if number is None and basis == "CUSTOMER_MATCHES_RELATIVE" and not relative_booking(own_numbers, theirs):

@@ -44,12 +44,21 @@ ADI-BO-261203-009 and -010), is replaced when the bookings' checks run again
     rerun-dry-run   asks for the existing RULES_RERUN job, as a dry run, on REPAIR_RERUN_REFERENCES.
     rerun           the same with "-commit": the bookings' own checks run again, the usual way.
 
+A paper of one vehicle scanned into another vehicle's file is moved to its own vehicle's
+booking by the system (uc03_vehicle_paper_move, VEHICLE_PAPER_MOVE):
+
+    papers-dry-run  asks for that job as a dry run on REPAIR_PAPER_REFERENCES, or, when that is
+                    empty, on every booking whose files show more than one vehicle: the job row
+                    lists what it would move and what it leaves to the Team Lead, and why.
+    papers          the same with "-commit", on REPAIR_PAPER_REFERENCES only (never the whole
+                    Project from here).
+
 The log carries journey references, file positions, page counts, decisions and reason codes
 only: never a customer's name, a file's name, a PAN or a number read off a paper.
 
     DATABASE_URL, REPAIR_TENANT_ID, REPAIR_REFERENCES (comma separated),
     REPAIR_UNDO (comma separated <BOOKING_REF><<READ_REF>)
-    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo|alerts-dry-run|alerts|rerun-dry-run|rerun
+    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo|alerts-dry-run|alerts|rerun-dry-run|rerun|papers-dry-run|papers
 """
 from __future__ import annotations
 
@@ -172,10 +181,34 @@ def _ask_rerun(connection, tenant_id: str, *, commit: bool) -> None:
           if job_id else "That job already waits or runs; not asked again.")
 
 
+def _ask_papers(connection, tenant_id: str, *, commit: bool) -> None:
+    references = [r.strip() for r in os.environ.get("REPAIR_PAPER_REFERENCES", "").split(",") if r.strip()]
+    if commit and not references:
+        print("REPAIR_PAPER_REFERENCES names no booking: nothing moved from here.")
+        return
+    tag = f"{tenant_id}:vehicle-papers-2026-12-03{'-commit' if commit else ''}"
+    job_id = connection.execute(
+        text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+             "SELECT 'VEHICLE_PAPER_MOVE', CAST(:tag AS varchar), CAST(:refs AS text[]), 'two-sales-repair' "
+             "WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind='VEHICLE_PAPER_MOVE' "
+             "                  AND tag = CAST(:tag AS varchar) AND status IN ('PENDING', 'RUNNING')) "
+             "RETURNING job_id"),
+        {"tag": tag, "refs": references},
+    ).scalar_one_or_none()
+    scope = ", ".join(references) if references else "every booking whose files show more than one vehicle"
+    print(f"Asked for: VEHICLE_PAPER_MOVE job {job_id} ({'commit' if commit else 'dry run'}) on {scope}"
+          if job_id else "That job already waits or runs; not asked again.")
+
+
 def main(mode: str) -> int:
     tenant_id = os.environ["REPAIR_TENANT_ID"].strip()
     references = [r.strip() for r in os.environ["REPAIR_REFERENCES"].split(",") if r.strip()]
     engine = create_engine(os.environ["DATABASE_URL"])
+    if mode in ("papers-dry-run", "papers"):
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            _ask_papers(connection, tenant_id, commit=mode == "papers")
+        return 0
     if mode in ("rerun-dry-run", "rerun"):
         with engine.begin() as connection:
             set_tenant_context(connection, tenant_id)
