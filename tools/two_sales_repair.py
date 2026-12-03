@@ -14,11 +14,20 @@ booking of its own. This tool:
              them where enforcement is on and plans the moves). Never asked twice while one
              waits or runs.
 
+Two more bookings had the pages of several sales *carried* into them by the drop's join
+(ADI-RD-261103-005, ADI-RD-261026-018). Those are undone by the BULK_JOIN_UNDO job
+(uc03_bulk_join_undo):
+
+    undo-dry-run   asks for the job without "-commit": it reports what it would do (on the job
+                   row and in the worker's log) and changes nothing.
+    undo           asks for the job with "-commit".
+
 The log carries journey references, file positions, page counts, decisions and reason codes
 only: never a customer's name, a file's name, a PAN or a number read off a paper.
 
-    DATABASE_URL, REPAIR_TENANT_ID, REPAIR_REFERENCES (comma separated)
-    python tools/two_sales_repair.py report|request
+    DATABASE_URL, REPAIR_TENANT_ID, REPAIR_REFERENCES (comma separated),
+    REPAIR_UNDO (comma separated <BOOKING_REF><<READ_REF>)
+    python tools/two_sales_repair.py report|request|undo-dry-run|undo
 """
 from __future__ import annotations
 
@@ -78,10 +87,33 @@ def _report(connection, tenant_id: str, reference: str) -> bool:
     return waiting
 
 
+def _ask_undo(connection, tenant_id: str, *, commit: bool) -> None:
+    entries = [e.strip() for e in os.environ.get("REPAIR_UNDO", "").split(",") if e.strip()]
+    if not entries:
+        print("REPAIR_UNDO names no booking: nothing asked for.")
+        return
+    tag = f"{tenant_id}:{_LABEL}-undo{'-commit' if commit else ''}"
+    job_id = connection.execute(
+        text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+             "SELECT 'BULK_JOIN_UNDO', CAST(:tag AS varchar), CAST(:entries AS text[]), 'two-sales-repair' "
+             "WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind='BULK_JOIN_UNDO' "
+             "                  AND tag = CAST(:tag AS varchar) AND status IN ('PENDING', 'RUNNING')) "
+             "RETURNING job_id"),
+        {"tag": tag, "entries": entries},
+    ).scalar_one_or_none()
+    print(f"Asked for: BULK_JOIN_UNDO job {job_id} ({'commit' if commit else 'dry run'}) for {', '.join(entries)}"
+          if job_id else "That job already waits or runs; not asked again.")
+
+
 def main(mode: str) -> int:
     tenant_id = os.environ["REPAIR_TENANT_ID"].strip()
     references = [r.strip() for r in os.environ["REPAIR_REFERENCES"].split(",") if r.strip()]
     engine = create_engine(os.environ["DATABASE_URL"])
+    if mode in ("undo-dry-run", "undo"):
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            _ask_undo(connection, tenant_id, commit=mode == "undo")
+        return 0
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
         waiting = [reference for reference in references if _report(connection, tenant_id, reference)]

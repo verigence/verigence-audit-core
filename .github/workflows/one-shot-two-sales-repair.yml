@@ -6,10 +6,13 @@ name: One-shot two sales on one booking (DEV)
 # This asks for that recompute on the bookings named, through the existing
 # FILE_IDENTITY_SCAN job, and reports where each file stands
 # (tools/two_sales_repair.py).
-#   MODE report   reads only.
-#   MODE request  the report, then one job row for the bookings that hold a
-#                 file to move. Nothing is deleted; the job never turns
-#                 enforcement on.
+#   MODE report        reads only.
+#   MODE request       the report, then one job row for the bookings that hold
+#                      a file to move. Nothing is deleted; the job never turns
+#                      enforcement on.
+#   MODE undo-dry-run  asks for BULK_JOIN_UNDO as a dry run for REPAIR_UNDO
+#                      (pages of several sales carried into one booking).
+#   MODE undo          the same, to act. Only once that job is deployed.
 # The log carries journey references, page counts and decisions only -- never
 # a customer's name, a file's name or a number read off a paper.
 # Run again by changing RUN below.
@@ -41,6 +44,8 @@ jobs:
       # Mahindra Orissa, the live Project.
       REPAIR_TENANT_ID: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
       REPAIR_REFERENCES: ADI-BO-261202-015,ADI-BO-261202-049,ADI-BO-261202-051
+      # <booking> < <the read journey that was joined into it>
+      REPAIR_UNDO: ADI-RD-261103-005<ADI-BO-261202-025,ADI-RD-261026-018<ADI-BO-261202-037
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -81,7 +86,7 @@ jobs:
           echo "::add-mask::$url"
           echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
 
-      - name: Report, and ask for the recompute when MODE is request
+      - name: Report, or ask for the job MODE names
         shell: bash
         run: |
           set -euo pipefail
