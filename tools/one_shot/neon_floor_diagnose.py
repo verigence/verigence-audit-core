@@ -359,6 +359,35 @@ def part_ten() -> None:
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid GROUP BY 1 ORDER BY 4 DESC LIMIT 4""")
 
 
+def part_eleven() -> None:
+    """After verigence-di 0071: its indexes, valid or not, and the migration recorded."""
+    names = ["ix_document_field_values_document_fact", "ix_validation_results_document", "ix_document_classifications_document",
+             "ix_document_artifacts_document_run", "ix_extracted_facts_run", "ix_extracted_facts_invocation",
+             "ix_processor_invocations_run", "ix_validation_results_run", "ix_document_classifications_run",
+             "ix_processing_runs_job", "ix_documents_duplicate_of", "ix_documents_replaces", "ix_documents_replaced_by",
+             "ix_entity_links_document", "ix_integration_intake_events_document", "ix_document_field_values_verification",
+             "ix_backout_jobs_job", "ix_processing_jobs_live", "ix_document_capture_v2_classification_live"]
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        rows = conn.execute("""
+            SELECT c.relname AS name, i.indisvalid AS valid, i.indisready AS ready,
+                   pg_size_pretty(pg_relation_size(c.oid)) AS size
+            FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'docintel' AND c.relname = ANY(%s) ORDER BY 1""", (names,)).fetchall()
+        print(f"\n===== Document Intelligence 0071 indexes: {len(rows)} of {len(names)} present, "
+              f"{sum(1 for r in rows if r['valid'] and r['ready'])} valid")
+        for r in rows:
+            print(" | ".join(f"{k}={v}" for k, v in r.items()))
+        print("missing:", sorted(set(names) - {r["name"] for r in rows}))
+        try:
+            print("migration recorded:", conn.execute("SELECT version_num FROM docintel.alembic_version").fetchall())
+        except Exception as exc:  # noqa: BLE001
+            print("migration table:", type(exc).__name__, str(exc)[:120])
+        show(conn, "copy-event index of Audit Core 0271", """
+            SELECT c.relname AS name, i.indisvalid AS valid, pg_size_pretty(pg_relation_size(c.oid)) AS size
+            FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ix_p2_activity_events_copied'""")
+
+
 if __name__ == "__main__":
-    part_six()
-    part_four()
+    part_eleven()
+    part_eight()
