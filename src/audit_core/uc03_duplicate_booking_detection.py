@@ -552,29 +552,41 @@ _FIELD_DIGITS = f"regexp_replace({_FIELD_TEXT}, '[^0-9]', '', 'g')"
 # COLLATE "C": only A-Z / a-z change case, exactly the letters a surname is made of.
 _FIELD_UPPER = f"upper({_FIELD_TEXT} COLLATE \"C\")"
 
-_SHARING_JOURNEYS_SQL = f"""
+# Each way of sharing is its own SELECT, written so that Postgres goes to the matching values
+# through an index (migration 0269, 3 Dec 2026) instead of fetching every name, mobile and
+# number of the Project to compare them: 60,000 rows over most of the table's pages, 0.3 s a
+# booking checked. What is compared and with what is unchanged -- the field lists stand in
+# the statement as they stand in the indexes, which is how Postgres knows an index holds
+# every row a SELECT could want (tests/test_duplicate_lookup_indexes.py holds both to it).
+def _sql_list(keys: Any) -> str:
+    """Field keys and paper kinds of this module, as a SQL list (never a value read from outside)."""
+    return ", ".join(f"'{key}'" for key in keys)
+
+
+_SHARING_ROWS = """
     SELECT k.journey_id
     FROM auditcore.journey_document_extracted_fields k
     WHERE k.tenant_id = :tenant_id AND k.journey_id <> :journey_id
       AND k.effective_value IS NOT NULL
-      AND (
-           (k.field_key = 'pan_number' AND {_FIELD_DIGITS} = CAST(:pan_digits AS text))
-        OR (k.field_key = 'aadhaar_number' AND {_FIELD_DIGITS} = CAST(:aadhaar AS text))
-        OR (k.field_key = 'customer_phone' AND right({_FIELD_DIGITS}, 10) = CAST(:mobile AS text))
-        OR (k.field_key = ANY(:relationship_fields) AND {_FIELD_UPPER} LIKE CAST(:surname_like AS text))
-        OR (k.field_key = ANY(:name_fields) AND {_FIELD_UPPER} LIKE CAST(:relative_surname_like AS text))
-        OR (k.field_key = 'address_pincode' AND {_FIELD_DIGITS} = CAST(:pincode AS text)
-            AND EXISTS (
-                SELECT 1 FROM auditcore.journey_document_extracted_fields n
-                WHERE n.tenant_id = k.tenant_id AND n.journey_id = k.journey_id
-                  AND n.field_key = ANY(:name_fields) AND n.effective_value IS NOT NULL
-                  AND upper((n.effective_value #>> '{{}}') COLLATE "C") LIKE CAST(:surname_like AS text)))
-        OR (k.field_key = ANY(:number_fields) AND (
-                jsonb_typeof(k.effective_value) IN ('object', 'array')
-                OR (jsonb_typeof(k.effective_value) = 'number' AND strpos({_FIELD_TEXT}, '.') > 0)
-                OR octet_length({_FIELD_TEXT}) <> char_length({_FIELD_TEXT})))
-      )
-"""
+      AND """
+_FIELD_ODD = (f"(jsonb_typeof(k.effective_value) IN ('object', 'array') "
+              f"OR (jsonb_typeof(k.effective_value) = 'number' AND strpos({_FIELD_TEXT}, '.') > 0) "
+              f"OR octet_length({_FIELD_TEXT}) <> char_length({_FIELD_TEXT}))")
+_SHARING_JOURNEYS_SQL = "\n    UNION\n".join(_SHARING_ROWS + arm for arm in (
+    f"k.field_key = 'pan_number' AND {_FIELD_DIGITS} = CAST(:pan_digits AS text)",
+    f"k.field_key = 'aadhaar_number' AND {_FIELD_DIGITS} = CAST(:aadhaar AS text)",
+    f"k.field_key = 'customer_phone' AND right({_FIELD_DIGITS}, 10) = CAST(:mobile AS text)",
+    f"k.field_key IN ({_sql_list(_RELATIONSHIP_NAME_FIELDS)}) AND {_FIELD_UPPER} LIKE CAST(:surname_like AS text)",
+    f"k.field_key IN ({_sql_list(_NAME_FIELDS.values())}) AND {_FIELD_UPPER} LIKE CAST(:relative_surname_like AS text)",
+    f"""k.field_key = 'address_pincode' AND {_FIELD_DIGITS} = CAST(:pincode AS text)
+      AND EXISTS (
+          SELECT 1 FROM auditcore.journey_document_extracted_fields n
+          WHERE n.tenant_id = k.tenant_id AND n.journey_id = k.journey_id
+            AND n.field_key IN ({_sql_list(_NAME_FIELDS.values())}) AND n.effective_value IS NOT NULL
+            AND upper((n.effective_value #>> '{{}}') COLLATE "C") LIKE CAST(:surname_like AS text))""",
+    f"k.field_key IN ({_sql_list(_NUMBER_FIELDS)}) AND {_FIELD_ODD}",
+))
+
 
 # How many journeys are read at a time when only "is there anyone to compare
 # with at all" is asked (see _another_journey_is_identified).
@@ -603,9 +615,6 @@ def _sharing_journey_ids(
             "pincode": signals.get("pincode"),
             "surname_like": f"%{surname}%" if surname else None,
             "relative_surname_like": f"%{relative_surname}%" if relative_surname else None,
-            "relationship_fields": list(_RELATIONSHIP_NAME_FIELDS),
-            "name_fields": list(_NAME_FIELDS.values()),
-            "number_fields": _NUMBER_FIELDS,
         },
     ).scalars().all())
     gst_digits = _ascii_digits(signals.get("gst"))
@@ -1087,19 +1096,17 @@ def two_vehicles(left: dict[str, set[str]], right: dict[str, set[str]]) -> bool:
 # booking or receipt number is a dealership's own series: matched within the
 # dealership; a VIN anywhere in the Project.
 _NUMBER_BASES = (("C", "VIN"), ("B", "OTF"), ("R", "RECEIPT"))
-_SHARED_NUMBERS_SQL = """
-    SELECT DISTINCT v.journey_id, v.kind, v.number, v.amount, v.payer
-    FROM (
-        SELECT f.journey_id, j.dealer_id,
-               CASE
-                 WHEN e.document_type_key IN ('booking_docket', 'booking_form')
-                      AND f.field_key = 'booking_reference_number' THEN 'B'
-                 WHEN e.document_type_key IN ('dealer_receipt', 'payment_receipt')
-                      AND f.field_key = 'receipt_number' THEN 'R'
-                 ELSE 'C'
-               END AS kind,
-               upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')) AS number,
-               """ + _RECEIPT_AMOUNT_DATE + """
+# One SELECT a kind of number, each going to this booking's own numbers through an index
+# (migration 0269, 3 Dec 2026). Until then every booking, receipt and chassis number of the
+# Project was read with its paper and its booking to find the ones equal to these: 0.55 s a
+# booking checked on the live database. The same rows come out.
+_ALNUM = "upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g'))"
+
+
+def _numbers_arm(kind: str, papers: tuple[str, ...], fields: tuple[str, ...], equal_to: str) -> str:
+    return f"""
+        SELECT f.journey_id, j.dealer_id, '{kind}' AS kind, {_ALNUM} AS number,
+               """ + _RECEIPT_AMOUNT_DATE + f"""
         FROM auditcore.journey_document_extracted_fields f
         JOIN auditcore.evidence e
           ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id AND e.di_document_id = f.di_document_id
@@ -1107,19 +1114,24 @@ _SHARED_NUMBERS_SQL = """
         JOIN auditcore.journeys j ON j.tenant_id = f.tenant_id AND j.journey_id = f.journey_id
         WHERE f.tenant_id = :tenant_id AND f.journey_id <> :journey_id
           AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
-          AND (
-            (e.document_type_key IN ('booking_docket', 'booking_form') AND f.field_key = 'booking_reference_number')
-            OR (e.document_type_key IN ('dealer_receipt', 'payment_receipt') AND f.field_key = 'receipt_number')
-            OR (e.document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally', 'insurance_cover',
-                                        'vehicle_rc', 'rto_challan')
-                AND f.field_key IN ('chassis_number', 'vin_number'))
-          )
-          AND """ + _NOT_TAKEN_OUT + """
-    ) v
-    WHERE (v.kind = 'C' AND right(v.number, :tail) = ANY(:chassis))
-       OR (v.kind = 'B' AND v.number = ANY(:bookings) AND v.dealer_id IS NOT DISTINCT FROM :dealer_id)
-       OR (v.kind = 'R' AND v.number = ANY(:receipts) AND v.dealer_id IS NOT DISTINCT FROM :dealer_id)
-"""
+          AND f.field_key IN ({_sql_list(fields)}) AND {equal_to}
+          AND e.document_type_key IN ({_sql_list(papers)})
+          AND """ + _NOT_TAKEN_OUT
+
+
+_SHARED_NUMBERS_SQL = (
+    "SELECT DISTINCT v.journey_id, v.kind, v.number, v.amount, v.payer\n    FROM ("
+    + "\n        UNION ALL".join((
+        _numbers_arm("B", ("booking_docket", "booking_form"), ("booking_reference_number",),
+                     f"{_ALNUM} = ANY(:bookings)"),
+        _numbers_arm("R", ("dealer_receipt", "payment_receipt"), ("receipt_number",),
+                     f"{_ALNUM} = ANY(:receipts)"),
+        _numbers_arm("C", ("customer_invoice_dms", "tax_invoice_tally", "insurance_cover", "vehicle_rc",
+                           "rto_challan"), ("chassis_number", "vin_number"),
+                     f"right({_ALNUM}, {_CHASSIS_TAIL}) = ANY(:chassis)"),
+    ))
+    + "\n    ) v\n    WHERE v.kind = 'C' OR v.dealer_id IS NOT DISTINCT FROM :dealer_id\n"
+)
 
 
 def shared_numbers(connection: Connection, *, tenant_id: str, journey_id: UUID,
@@ -1134,7 +1146,7 @@ def shared_numbers(connection: Connection, *, tenant_id: str, journey_id: UUID,
     ).scalar_one_or_none()
     rows = connection.execute(
         text(_SHARED_NUMBERS_SQL),
-        {"tenant_id": tenant_id, "journey_id": journey_id, "tail": _CHASSIS_TAIL, "dealer_id": dealer_id,
+        {"tenant_id": tenant_id, "journey_id": journey_id, "dealer_id": dealer_id,
          "chassis": sorted(own["C"]), "bookings": sorted(own["B"]),
          "receipts": sorted({key.split("|")[0] for key in own["R"]})},
     ).mappings().all()
