@@ -1172,6 +1172,9 @@ def two_bookings(new: FileIdentity, existing: FileIdentity) -> bool:
         return False
     if not any(_same_kind_of_number(a, b) for a in new.booking_refs for b in existing.booking_refs):
         return False
+    # Filed by the PC under the other one's booking number: the PC says it is that booking.
+    if new.filed_numbers & existing.booking_refs or existing.filed_numbers & new.booking_refs:
+        return False
     filed_apart = bool(new.filed_numbers and existing.filed_numbers
                        and not new.filed_numbers & existing.filed_numbers)
     return filed_apart or _booking_numbers_differ(new, existing)

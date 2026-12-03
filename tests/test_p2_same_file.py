@@ -1751,6 +1751,8 @@ def test_two_bookings_of_one_customer_are_told_apart_by_their_numbers():
     assert not two_bookings(booking("767", filed_numbers=frozenset({"767"})),
                             booking("B-13465018", filed_numbers=frozenset({"B-13465018"})))
     assert not two_bookings(booking("4675"), booking("1-F-27-B-23695"))
+    # Filed by the PC under the other one's booking number: the PC says it is that booking.
+    assert not two_bookings(booking("B-13412393", filed_numbers=frozenset({"B-13102270"})), booking("B-13102270"))
     # Never when a number is not read on one, or something is in common.
     assert not two_bookings(booking(None), booking("27-M-3631"))
     assert not two_bookings(booking("27-M-3598"), booking("27-M-3598"))
