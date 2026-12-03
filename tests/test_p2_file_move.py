@@ -327,3 +327,107 @@ def test_the_moved_files_pages_that_failed_on_our_side_are_sent_again(journey):
                          "AND work_key=:k", k=str(pages["NOT_READ_IN_30_MIN"])).scalar_one() == 1
     # Run again: nothing left to send.
     assert move.run_file_move_resend(journey.engine, tag + "-commit")["pages"] == 0
+
+
+# ------------------------------------------- the customer's other booking (2026-12-02)
+
+_CAR_ONE, _CAR_TWO = "MA1ZZ2ZXT6K11844", "MA1ZZ2XZXT6K22895"
+
+
+def _two_sales_in_one_booking(journey) -> dict:
+    """An invented customer's two delivery files -- each with its own booking number and its
+    own car -- uploaded into one booking (ADI-BO-261202-015): the second file's PAN and docket
+    replaced the first's. The second file's original is stored."""
+    requirements = fid._requirements(journey)
+    for key in ("gate_pass", "rto_challan", "customer_invoice_dms", "insurance_cover"):
+        requirements[key] = UUID(str(_sql(
+            journey, "INSERT INTO auditcore.journey_document_requirements (tenant_id, journey_id, requirement_key, "
+                     "document_type_key, process_area, requirement_level) VALUES (:t, :j, :k, :k, 'DELIVERY', "
+                     "'REQUIRED') RETURNING journey_document_requirement_id", j=journey.journey_id, k=key,
+        ).scalar_one()))
+    kyc = ("pan_card", "pan_card", {"pan_number": "ABCPT1234F", "pan_name": "ASHA KUMARI DAS"})
+    first = fid._upload(journey, requirements, "ASHA TRAVELS-3518.pdf", 0, [
+        kyc,
+        ("booking_docket", "booking_docket", {"customer_name": "ASHA KUMARI DAS",
+                                              "booking_reference_number": "B-13000111"}),
+        ("gate_pass", "gate_pass", {"chassis_number": _CAR_ONE[-8:]}),
+        ("rto_challan", "rto_challan", {"chassis_number": _CAR_ONE}),
+    ])
+    second = fid._upload(journey, requirements, "ASHA TRAVELS-3834.pdf", 1, [
+        kyc,
+        ("booking_docket", "booking_docket", {"customer_name": "ASHA KUMARI DAS",
+                                              "booking_reference_number": "B-13000222"}),
+        ("customer_invoice_dms", "customer_invoice_dms", {"chassis_number": _CAR_TWO}),
+        ("insurance_cover", "insurance_cover", {"chassis_number": _CAR_TWO}),
+    ])
+    batch = second["pan_card:1"]["batch_id"]
+    payload = one_page_pdf(654)
+    key = f"p2-documents/{journey.tenant_id}/{journey.journey_id}/{batch}/original/ASHA_TRAVELS-3834.pdf"
+    journey.storage.objects[key] = payload
+    _sql(journey, "UPDATE auditcore.p2_upload_batches SET original_object_key=:k, sha256=:s, size_bytes=:n "
+                  "WHERE tenant_id=:t AND batch_id=:b",
+         k=key, s=hashlib.sha256(payload).hexdigest(), n=len(payload), b=batch)
+    return {"first": first, "second": second, "batch": batch, "payload": payload}
+
+
+def _other_booking_jobs(journey) -> list[dict]:
+    with journey.engine.begin() as connection:
+        return [dict(r) for r in connection.execute(
+            text("SELECT job_kind, tag, reports, status, requested_by FROM auditcore.p2_worker_jobs "
+                 "WHERE tag LIKE :tag ORDER BY requested_at_utc"),
+            {"tag": f"{journey.tenant_id}:other-booking-%"}).mappings().all()]
+
+
+def test_the_customers_other_sale_leaves_the_booking_and_goes_to_a_booking_of_its_own(journey):
+    """Nothing is asked of the PC or an operator: the recompute takes the second sale's file
+    out, gives the first sale its own PAN and docket back, plans the move and asks for it;
+    the FILE_MOVE job starts the second sale's booking and uploads the file there."""
+    case = _two_sales_in_one_booking(journey)
+    first, second = case["first"], case["second"]
+    replaced = [first["pan_card:1"], first["booking_docket:2"]]
+    assert fid._state(journey, *replaced) == ["SUPERSEDED"] * 2
+
+    # Enforcement off: decided, nothing taken out, nothing planned.
+    fid._settle(journey)
+    assert fid._state(journey, *second.values()) == ["ACTIVE"] * 4
+    assert _sql(journey, "SELECT count(*) FROM auditcore.p2_file_moves WHERE tenant_id=:t").scalar_one() == 0
+    assert _other_booking_jobs(journey) == []
+
+    fid._switch(journey, True)
+    fid._settle(journey)
+    assert fid._state(journey, *second.values()) == ["FOREIGN"] * 4
+    assert fid._state(journey, *first.values()) == ["ACTIVE"] * 4
+    [planned] = _sql(journey, "SELECT move_id, action, status, source_batch_id, planned_by, person_name "
+                              "FROM auditcore.p2_file_moves WHERE tenant_id=:t").mappings().all()
+    assert (planned["action"], planned["status"], planned["source_batch_id"], planned["planned_by"]) == (
+        "NEW_BOOKING", "PLANNED", case["batch"], "p2-worker:other-booking")
+    [source] = _journeys(journey)
+    [job] = _other_booking_jobs(journey)
+    assert (job["job_kind"], job["status"], job["reports"]) == ("FILE_MOVE", "PENDING", [source["journey_reference"]])
+    assert job["tag"] == f"{journey.tenant_id}:other-booking-{source['journey_reference']}-commit"
+    # A recompute plans nothing twice.
+    fid._settle(journey)
+    assert len(_other_booking_jobs(journey)) == 1
+    assert _sql(journey, "SELECT count(*) FROM auditcore.p2_file_moves WHERE tenant_id=:t").scalar_one() == 1
+
+    # The job, as the worker runs it.
+    assert move.run_file_move(journey.engine, job["tag"], job["reports"]) == {"DONE": 1}
+    [source, new] = _journeys(journey)
+    row = _move_row(journey, str(planned["move_id"]))
+    assert (row["status"], row["target_journey_id"]) == ("DONE", new["journey_id"])
+    assert (new["outlet_id"], new["created_by_actor_id"]) == (journey.outlet_id, journey.actor_id)
+    batch = dict(_sql(journey, "SELECT journey_id, original_filename, batch_status, original_object_key "
+                               "FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND batch_id=:b",
+                      b=row["new_batch_id"]).mappings().one())
+    assert (batch["journey_id"], batch["original_filename"], batch["batch_status"]) == (
+        new["journey_id"], "ASHA TRAVELS-3834.pdf", "UPLOADED")
+    assert journey.storage.objects[batch["original_object_key"]] == case["payload"]
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        view = files_view(connection, tenant_id=journey.tenant_id, journey_id=journey.journey_id)
+    moved = next(f for f in view["files"] if f["fileName"] == "ASHA TRAVELS-3834.pdf")
+    assert moved["identity"]["status"] == "FOREIGN" and "other booking" in moved["identity"]["reason"]
+    assert moved["movedTo"] == {"journeyId": str(new["journey_id"]), "reference": new["journey_reference"]}
+    with journey.engine.begin() as connection:
+        connection.execute(text("DELETE FROM auditcore.p2_worker_jobs WHERE tag LIKE :tag"),
+                           {"tag": f"{journey.tenant_id}:other-booking-%"})

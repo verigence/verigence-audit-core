@@ -26,6 +26,7 @@ from audit_core.uc03_p2_file_identity import (
     files_view,
     names_match,
     normalise_aadhaar,
+    other_bookings,
     same_aadhaar,
     same_pan,
 )
@@ -269,6 +270,135 @@ def test_two_individual_pans_in_one_kept_file_and_two_cars_are_reported_only():
     decision = classify([mixed])
     assert decision.files["mx"].status == "BELONGS"
     assert {c["check"] for c in decision.checks} == {"TWO_PANS_IN_FILE", "MULTIPLE_VEHICLES"}
+
+
+# ------------------------------------------- the customer's other booking
+# An invented fleet customer (a proprietor's firm) buying two vehicles.
+
+_FLEET_KYC = [("pan_card", {"pan_number": "ABCPT1234F", "pan_name": "ASHA KUMARI DAS"}),
+              ("gst_certificate", {"gstin": "21ABCPT1234F1ZV", "organisation_trade_name": "ASHA TRAVELS"})]
+_CAR_ONE, _CAR_TWO = "MA1ZZ2ZXT6K11844", "MA1ZZ2XZXT6K22895"
+
+
+def _sale(batch_id: str, name: str, minutes: float, otf: str | None, chassis: list[tuple[str, str]],
+          busy: bool = False) -> FileFacts:
+    """One file of the customer: the KYC, the docket (``otf``) and the papers naming the car
+    (document type, chassis as read)."""
+    docs = list(_FLEET_KYC)
+    if otf:
+        docs.append(("booking_docket", {"customer_name": "ASHA TRAVELS", "booking_reference_number": otf}))
+    docs += [(doc_type, {"chassis_number": value}) for doc_type, value in chassis]
+    return _file(batch_id, name, minutes, *docs, pages=20, busy=busy)
+
+
+def _first_sale(**kwargs) -> FileFacts:
+    return _sale("s3518", "ASHA TRAVELS-3518.pdf", 0, "B-13000111",
+                 [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)], **kwargs)
+
+
+_SECOND_CAR = [("customer_invoice_dms", _CAR_TWO), ("insurance_cover", _CAR_TWO)]
+
+
+def test_two_sales_of_one_customer_in_one_booking_the_second_leaves():
+    """ADI-BO-261202-015 (2026-12-02): two vehicles of one customer, one file each, read on
+    one journey. Each file has its own booking number and its own car, read on two papers:
+    the earlier file's sale is the booking's, the other file leaves."""
+    second = _sale("s3834", "ASHA TRAVELS-3834.pdf", 0.05, "B-13000222",
+                   [*_SECOND_CAR, ("accessory_invoice_dms", _CAR_TWO[-8:])])
+    decision = classify([second, _first_sale()])
+    assert decision.files["s3518"].status == "BELONGS"
+    out = decision.files["s3834"]
+    assert (out.status, out.reason_code) == ("FOREIGN", "OTHER_BOOKING")
+    assert out.reason == ("The customer's other booking (booking number B-13000222, chassis ...22895), not this one "
+                          "(booking number B-13000111, chassis ...11844): two sales were uploaded into one booking.")
+    assert other_bookings([second, _first_sale()])["s3834"]["by"] == "booking number"
+    assert decision.foreign() == ["s3834"]
+    assert decision.checks == []  # one car left: nothing to report
+
+
+@pytest.mark.parametrize(("why", "second"), [
+    ("the same booking number, whatever the car reads as",
+     _sale("b", "Asha Travels delivery.pdf", 5, "B-13000111", _SECOND_CAR)),
+    ("the same car on one paper, whatever the booking number reads as",
+     _sale("b", "Asha Travels delivery.pdf", 5, "B-13000222", [*_SECOND_CAR, ("gate_pass", _CAR_ONE[-8:])])),
+    ("another chassis on one paper only is a misread, not a second car",
+     _sale("b", "Asha Travels delivery.pdf", 5, "B-13000222", _SECOND_CAR[:1])),
+    ("no booking number in the file: not known to be another booking",
+     _sale("b", "Asha Travels delivery.pdf", 5, None, _SECOND_CAR)),
+    ("a booking file with no car on it",
+     _sale("b", "Asha Travels booking.pdf", 5, "B-13000222", [])),
+    ("an enquiry number is no booking number",
+     _sale("b", "Asha Travels delivery.pdf", 5, "EN-0038000001", _SECOND_CAR)),
+    ("still being read: decided once every page is read",
+     _sale("b", "Asha Travels delivery.pdf", 5, "B-13000222", _SECOND_CAR, busy=True)),
+])
+def test_a_file_not_proven_to_be_another_sale_stays(why, second):
+    decision = classify([_first_sale(), second])
+    assert {d.status for d in decision.files.values()} == {"BELONGS"}, why
+    assert other_bookings([_first_sale(), second]) == {}, why
+
+
+def test_delivery_files_with_no_docket_are_told_apart_by_the_number_the_pc_wrote_in_their_names():
+    """ADI-BO-261202-049 and -051 (2026-12-02): a customer's delivery files, one per vehicle,
+    named "<customer>-<invoice number>.pdf", none with a booking number read. Each names its
+    own car on two papers: the first file's sale is the booking's, the others leave."""
+    files = [
+        _sale("f3615", "ASHA TRAVELS-3615.pdf", 0, None, [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)]),
+        _sale("f3618", "ASHA TRAVELS-3618.pdf", 0.1, "133", _SECOND_CAR),   # a docket read as "133": no number
+        _sale("f3619", "ASHA TRAVELS-3619 (1).pdf", 0.2, None,
+              [("customer_invoice_dms", "MA1ZZ2XZXT6K33604"), ("insurance_cover", "MA1ZZ2XZXT6K33604")]),
+    ]
+    found = other_bookings(files)
+    assert sorted(found) == ["f3618", "f3619"]
+    assert found["f3618"] == {"by": "file number", "number": "3618", "chassis": "K22895",
+                              "homeNumber": "3615", "homeChassis": "K11844"}
+    decision = classify(files)
+    assert decision.files["f3615"].status == "BELONGS"
+    assert decision.files["f3619"].reason == (
+        "The customer's other booking (file number 3619, chassis ...33604), not this one (file number 3615, "
+        "chassis ...11844): two sales were uploaded into one booking.")
+
+
+@pytest.mark.parametrize(("why", "files"), [
+    ("the same number in both names: the two files of one sale",
+     [_sale("a", "ASHA TRAVELS-3615.pdf", 0, None, [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)]),
+      _sale("b", "ASHA TRAVELS-3615 (2).pdf", 1, None, _SECOND_CAR)]),
+    ("another car on one paper only is a misread",
+     [_sale("a", "ASHA TRAVELS-3615.pdf", 0, None, [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)]),
+      _sale("b", "ASHA TRAVELS-3618.pdf", 1, None, _SECOND_CAR[:1])]),
+    ("a booking number on one and a file number on the other: nothing compares them",
+     [_sale("a", "Asha Travels booking.pdf", 0, "B-13000111", [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)]),
+      _sale("b", "ASHA TRAVELS-3618.pdf", 1, None, _SECOND_CAR)]),
+    ("a date or a copy counter in the name is not a sale's number",
+     [_sale("a", "Asha Travels delivery 20261116.pdf", 0, None, [("gate_pass", _CAR_ONE[-8:]),
+                                                                  ("rto_challan", _CAR_ONE)]),
+      _sale("b", "Asha Travels delivery 20261128 (2).pdf", 1, None, _SECOND_CAR)]),
+    ("pages carried from another booking are named by the carry, not by the PC",
+     [_sale("a", "ASHA TRAVELS-3615.pdf", 0, None, [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)]),
+      _sale("b", "customer_invoice_dms from ADI-BO-261202-025 - ASHA TRAVELS-3618 page 3.pdf", 1, None,
+            _SECOND_CAR[:1]),
+      _sale("c", "insurance_cover from ADI-BO-261202-025 - ASHA TRAVELS-3618 pages 4-5.pdf", 1.1, None,
+            _SECOND_CAR[1:])]),
+])
+def test_files_whose_names_do_not_prove_another_sale_stay(why, files):
+    assert other_bookings(files) == {}, why
+    assert {d.status for d in classify(files).files.values()} == {"BELONGS"}, why
+
+
+def test_a_booking_file_and_the_delivery_file_of_each_of_two_sales():
+    """Four files: the booking file and the delivery file of each sale. The files of one sale
+    are joined by its booking number; the second sale's two files both leave."""
+    files = [
+        _sale("a1", "Asha Travels booking.pdf", 0, "B-13000111", []),
+        _sale("a2", "Asha Travels delivery.pdf", 5, "B-13000111",
+              [("gate_pass", _CAR_ONE[-8:]), ("rto_challan", _CAR_ONE)]),
+        _sale("b1", "Asha Travels booking two.pdf", 10, "B-13000222", []),
+        _sale("b2", "Asha Travels delivery two.pdf", 15, "13000222", _SECOND_CAR),
+    ]
+    assert sorted(other_bookings(files)) == ["b1", "b2"]
+    decision = classify(files)
+    assert {b: d.status for b, d in decision.files.items()} == {"a1": "BELONGS", "a2": "BELONGS",
+                                                                "b1": "FOREIGN", "b2": "FOREIGN"}
 
 
 # --------------------------------------------------- the booking, end to end

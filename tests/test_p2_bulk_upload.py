@@ -146,6 +146,66 @@ def test_names_and_folders():
     assert a == bulk_upload.group_key("asha das invoice (2).pdf", "2") or a.startswith("stem:")
 
 
+@pytest.mark.parametrize(("name", "number"), [
+    ("ASHA TRAVELS-3518.pdf", "3518"),
+    ("ASHA TRAVELS-3834.pdf", "3834"),
+    ("HIRAMOHAN MANDAL-3933 (1).pdf", "3933"),            # a copy counter is not a number
+    ("S_KUMAR_AND_COMPANY__R261431998 (4).pdf", "261431998"),
+    ("Hiramohan Mandal Booking 4.pdf", None),             # a part number
+    ("Asha Das KYC.pdf", None),
+    ("Niranjan sahu Booking_20261116.pdf", None),         # a date
+    ("Asha Das 16-11-2026.pdf", None),
+    ("Asha Das-0042817.pdf", "42817"),
+    ("Asha Das 9876543210 B-13000222.pdf", "9876543210-13000222"),
+])
+def test_the_number_in_a_files_name(name, number):
+    from datetime import UTC, datetime
+
+    assert bulk_upload.name_number(name, datetime(2026, 12, 2, tzinfo=UTC)) == number
+
+
+def test_one_customers_files_with_different_numbers_are_a_group_each():
+    """2026-12-02, ADI-BO-261202-015: two vehicles of one customer, named by their invoice
+    numbers, were read on one journey."""
+    names = ["ASHA TRAVELS-3518.pdf", "ASHA TRAVELS-3834.pdf", "Asha Travels.pdf",
+             "Asha Das-3900.pdf", "Asha Das KYC.pdf", "IMG_0042.pdf"]
+    numbers = bulk_upload.sale_numbers(names)
+    keys = {name: bulk_upload.group_key(name, name, numbers) for name in names}
+    assert keys["ASHA TRAVELS-3518.pdf"] == "stem:asha travels#3518"
+    assert keys["ASHA TRAVELS-3834.pdf"] == "stem:asha travels#3834"
+    assert keys["Asha Travels.pdf"] == "stem:asha travels"  # no number: on its own
+    # One number for the customer, or none: one group, as before.
+    assert keys["Asha Das-3900.pdf"] == keys["Asha Das KYC.pdf"] == "stem:asha das"
+    assert keys["IMG_0042.pdf"] == "file:IMG_0042.pdf"
+    # Two groups whose keys differ only at the end never share a journey, however long.
+    long = "stem:" + "x" * 300
+    assert bulk_upload._group_idempotency_key("b", long + "#3518") != bulk_upload._group_idempotency_key(
+        "b", long + "#3834")
+    assert bulk_upload._group_idempotency_key("b", "stem:asha das") == "p2-bulk:b:stem:asha das"
+
+
+def test_two_vehicles_of_one_customer_in_a_drop_are_read_on_two_journeys(s):
+    bulk_id = _drop(s, {"ASHA TRAVELS-3518.pdf": b"%PDF vehicle one",
+                        "ASHA TRAVELS-3834.pdf": b"%PDF vehicle two",
+                        "Asha Das-3900.pdf": b"%PDF asha delivery", "Asha Das KYC.pdf": b"%PDF asha kyc"})
+    result = _run_upload(s, bulk_id)
+    assert result["reading"] == 4 and result["groups"] == 3
+    files = {f["original_filename"]: f for f in _files(s, bulk_id)}
+    assert files["ASHA TRAVELS-3518.pdf"]["journey_id"] != files["ASHA TRAVELS-3834.pdf"]["journey_id"]
+    assert files["Asha Das-3900.pdf"]["journey_id"] == files["Asha Das KYC.pdf"]["journey_id"]
+    assert files["ASHA TRAVELS-3834.pdf"]["group_key"] == "stem:asha travels#3834"
+    # A file left for a second run (a restart) is grouped as the first run would have.
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        was = files["ASHA TRAVELS-3834.pdf"]["journey_id"]
+        c.execute(text("UPDATE auditcore.p2_bulk_files SET outcome='PENDING', group_key=NULL, journey_id=NULL "
+                       "WHERE tenant_id=:t AND file_id=:f"),
+                  {"t": s.journey.tenant_id, "f": files["ASHA TRAVELS-3834.pdf"]["file_id"]})
+    _run_upload(s, bulk_id)
+    again = {f["original_filename"]: f for f in _files(s, bulk_id)}
+    assert again["ASHA TRAVELS-3834.pdf"]["journey_id"] == was
+
+
 def test_the_drop_keeps_each_file_under_its_own_name_and_waits_for_submit(s):
     created = s.client.post(s.base, json={"outletId": str(s.journey.outlet_id)}).json()
     added = s.client.post(f"{s.base}/{created['bulkId']}/files", json={"files": [
@@ -309,6 +369,29 @@ def test_a_file_of_the_customer_with_another_otf_is_not_joined(s):
     [file] = _files(s, bulk_id)
     assert file["outcome"] == "KEPT_FOR_REVIEW" and "OTF" in file["detail"]
     assert _exists(s, file["journey_id"]) and _exists(s, booking.journey_id)
+
+
+def test_a_file_joins_the_booking_it_is_of_when_the_customer_has_several(s):
+    """2026-12-02, the customer of ADI-BO-261202-015: three open bookings at the outlet. The delivery file
+    of the later booking was held next to the earliest one ("no OTF in common") and never
+    joined its own."""
+    first = s.journey
+    _identity(first, otf="B-13000001")
+    one = _drop(s, {"Asha Travels second booking.pdf": b"%PDF the second booking"})
+    _run_upload(s, one)
+    [booked] = _files(s, one)
+    second = _read(s, booked["journey_id"], shas=[uuid4().hex], kinds=["pan_card"])
+    _identity(second, otf="B-13000222")
+    assert _settle(s, one)["settled"] == {"KEPT_FOR_REVIEW": 1}  # another OTF than the first: its own booking
+    two = _drop(s, {"Asha Travels delivery.pdf": b"%PDF the delivery file of the second"})
+    _run_upload(s, two)
+    [delivery] = _files(s, two)
+    read_on = _read(s, delivery["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(read_on, otf="B-13000222")
+    assert _settle(s, two)["settled"] == {"ADDED_TO_BOOKING": 1}
+    [delivery] = _files(s, two)
+    assert delivery["placed_journey_id"] == second.journey_id
+    assert _exists(s, first.journey_id) and _exists(s, second.journey_id) and not _exists(s, read_on.journey_id)
 
 
 def test_a_file_with_no_booking_of_its_customer_stays_a_new_booking(s):

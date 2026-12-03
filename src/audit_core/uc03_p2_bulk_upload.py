@@ -23,6 +23,10 @@ What happens to each file (job BULK_UPLOAD, then BULK_SETTLE)
        file it is (uc03_p2_file_identity.file_stem; a generic name is a group
        of its own), and each group is read on a journey of its own at the
        outlet, started for the PC as their New booking would be (READING).
+       One customer's files whose names carry different numbers (the invoice
+       or booking number of each sale: "...-3518.pdf", "...-3834.pdf") are a
+       group each: two vehicles are never read on one journey (2026-12-02,
+       ``group_key``).
     3. Once every page of that journey is read (BULK_SETTLE, requested from
        the journey's rule run): when an open booking of the same outlet has
        the same customer -- PAN and/or Aadhaar, one read on both and never
@@ -211,12 +215,45 @@ def _close_files_not_uploaded(connection: Connection, tenant_id: str, bulk_id: U
     )
 
 
-def group_key(filename: str, file_id: str) -> str:
-    """Files whose names say they are one customer's are read together."""
+def name_number(filename: str, today: datetime | None = None) -> str | None:
+    """The number a PC writes in a file's name to say which sale it is of
+    (uc03_p2_file_identity.name_number)."""
+    from audit_core.uc03_p2_file_identity import name_number as number
+
+    return number(filename, today)
+
+
+def sale_numbers(filenames: Any, today: datetime | None = None) -> dict[str, set[str]]:
+    """Per customer name (file_stem), the different numbers the drop's file names carry."""
+    from audit_core.uc03_p2_file_identity import file_stem
+
+    out: dict[str, set[str]] = {}
+    for filename in filenames:
+        stem, number = file_stem(filename), name_number(filename, today)
+        if stem and number:
+            out.setdefault(stem, set()).add(number)
+    return out
+
+
+def group_key(filename: str, file_id: str, numbers: dict[str, set[str]] | None = None,
+              today: datetime | None = None) -> str:
+    """Files whose names say they are one customer's are read together -- unless the names
+    carry different numbers (``numbers``: sale_numbers of the whole drop). One customer buying
+    two vehicles has two files, "ASHA TRAVELS-3518.pdf" and "...-3834.pdf" (the two
+    invoice numbers): each is read on a journey of its own, and a file of that customer with
+    no number in its name on a third (2026-12-02: ADI-BO-261202-015 held both vehicles, the
+    second file's booking docket replaced the first's, and the customer's earlier booking was
+    then deleted as a duplicate of the mixed journey). Where the customer's files carry one
+    number or none, they are one group as before."""
     from audit_core.uc03_p2_file_identity import file_stem
 
     stem = file_stem(filename)
-    return f"stem:{stem}" if stem else f"file:{file_id}"
+    if not stem:
+        return f"file:{file_id}"
+    if numbers and len(numbers.get(stem, ())) > 1:
+        number = name_number(filename, today)
+        return f"stem:{stem}#{number}" if number else f"stem:{stem}"
+    return f"stem:{stem}"
 
 
 # --------------------------------------------------------------------------- API
@@ -649,6 +686,16 @@ def _open_target(engine: Engine, tenant_id: str, journey_id: Any) -> dict[str, A
     return {"journey_id": me.journey_id, "journey_reference": me.reference}
 
 
+def _group_idempotency_key(bulk_id: Any, key: str) -> str:
+    """One journey per group of a drop. A key too long for the column is cut -- and then ends
+    with a digest of the whole key, so two groups whose keys differ only at the end (the
+    number of the sale) never share a journey."""
+    full = f"p2-bulk:{bulk_id}:{key}"
+    if len(full) <= 200:
+        return full
+    return f"{full[:159]}:{hashlib.sha256(full.encode()).hexdigest()[:40]}"
+
+
 def _journey_for_group(engine: Engine, tenant_id: str, bulk: dict[str, Any], key: str, names: list[str]) -> UUID:
     """The journey a group is read on: the PC's New booking at the outlet (idempotent per group)."""
     from audit_core.uc03_p2_api import start_p2_journey
@@ -658,7 +705,7 @@ def _journey_for_group(engine: Engine, tenant_id: str, bulk: dict[str, Any], key
         created = start_p2_journey(
             connection, tenant_id=tenant_id, actor_id=bulk["uploaded_by_actor_id"], outlet_id=bulk["outlet_id"],
             customer_name=None, created_by_name=bulk["uploaded_by_name"],
-            idempotency_key=f"p2-bulk:{bulk['bulk_id']}:{key}"[:200],
+            idempotency_key=_group_idempotency_key(bulk["bulk_id"], key),
             started_details={"startedBy": "BULK_UPLOAD", "bulkId": str(bulk["bulk_id"]), "files": names[:20]},
         )
     return UUID(created["journeyId"])
@@ -751,6 +798,14 @@ def run_bulk_upload(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
                  "AND upload_status='UPLOADED' ORDER BY created_at_utc, original_filename"),
             {"t": tenant_id, "b": bulk_id},
         ).mappings().all()]
+        # The numbers in the names of every file of the drop (not only those this run reads:
+        # a run after a restart groups the rest as the first run did). A Drive drop's files
+        # carry their customer folder as their group and are not regrouped by name.
+        numbers = sale_numbers(connection.execute(
+            text("SELECT original_filename FROM auditcore.p2_bulk_files WHERE tenant_id=:t AND bulk_id=:b "
+                 "AND upload_status='UPLOADED' AND (group_key IS NULL OR group_key LIKE 'stem:%')"),
+            {"t": tenant_id, "b": bulk_id},
+        ).scalars().all(), today=bulk.get("submitted_at_utc") or bulk.get("created_at_utc"))
     storage = get_p2_document_storage()
     groups: dict[str, list[dict[str, Any]]] = {}
     duplicates = direct = 0
@@ -776,7 +831,9 @@ def run_bulk_upload(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
                           detail=f"Added to {target['journey_reference']}: its customer's folder is this booking's")
                 direct += 1
                 continue
-            key = file.get("group_key") or group_key(file["original_filename"], str(file["file_id"]))
+            key = file.get("group_key") or group_key(
+                file["original_filename"], str(file["file_id"]), numbers,
+                today=bulk.get("submitted_at_utc") or bulk.get("created_at_utc"))
             _set_file(engine, tenant_id, file["file_id"], sha256=file["sha256"], group_key=key)
             groups.setdefault(key, []).append(file)
         except Exception as exc:
@@ -829,11 +886,16 @@ def _still_reading(connection: Connection, tenant_id: str, journey_id: UUID) -> 
 def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
     """The open booking of the same outlet with the same customer as the journey read for the
     drop -- PAN and/or Aadhaar (one read on both and never different), and the same model
-    when both are known -- the earliest when several; None when there is none or the
-    journey has no PAN / Aadhaar read."""
+    when both are known; None when there is none or the journey has no PAN / Aadhaar read.
+    When the customer has several such bookings, the one this file is known to be of (the same
+    booking number, receipt or VIN: ``booking_identified``), else the earliest. 2026-12-02:
+    the customer of ADI-BO-261202-015 had three open bookings at the outlet; the delivery file
+    of the latest was held next to the earliest, "no OTF in common", and never reached its
+    own."""
     from audit_core.uc03_p2_same_file import (
         _SAME_CUSTOMER_SQL,
         _identities,
+        booking_identified,
         same_customer,
         same_model,
         same_outlet,
@@ -855,7 +917,8 @@ def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
         # Another file of the drop still being read is joined only when it came first.
         and (o.journey_id not in busy or o.order_key < me.order_key)
     ]
-    return min(candidates, key=lambda o: o.order_key) if candidates else None
+    ordered = sorted(candidates, key=lambda o: o.order_key)
+    return next((o for o in ordered if booking_identified(me, o)), ordered[0]) if ordered else None
 
 
 def find_booking_by_number(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
