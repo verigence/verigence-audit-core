@@ -5846,6 +5846,16 @@ def dry_run_missing(connection: Connection, job: dict[str, Any]) -> str | None:
 
     if job.get("job_kind") == dms_sku.JOB and dms_sku.is_dump_tag(job.get("tag")):
         return None
+    # The move the recompute itself asks for (3 Dec 2026): a file of the customer's other sale,
+    # taken out of a booking by the file identity rule, goes to a booking of its own. Nobody is
+    # there to check a dry run of it, and without this the job was refused and the file stayed
+    # taken out and nowhere. What it may do is fixed: only moves the recompute planned, only for
+    # the booking it names, each file once, the source file never changed (uc03_file_move). A
+    # FILE_MOVE a person starts still needs its dry run.
+    from audit_core.uc03_p2_file_identity import is_other_booking_move_tag
+
+    if job.get("job_kind") == "FILE_MOVE" and is_other_booking_move_tag(job.get("tag")):
+        return None
     found = connection.execute(
         text(
             """

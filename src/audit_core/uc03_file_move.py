@@ -118,7 +118,8 @@ class Move:
         return self.book_as_name if self.book_as else self.pc_name
 
 
-def _moves(connection: Connection, tenant_id: str, references: list[str]) -> list[Move]:
+def _moves(connection: Connection, tenant_id: str, references: list[str],
+           planner: str | None = None) -> list[Move]:
     rows = connection.execute(
         text(
             """
@@ -132,11 +133,12 @@ def _moves(connection: Connection, tenant_id: str, references: list[str]) -> lis
             JOIN auditcore.p2_upload_batches b ON b.tenant_id=m.tenant_id AND b.batch_id=m.source_batch_id
             WHERE m.tenant_id=:t AND m.status IN ('PLANNED', 'FAILED')
               AND (cardinality(CAST(:refs AS text[])) = 0 OR sj.journey_reference = ANY(CAST(:refs AS text[])))
+              AND (CAST(:planner AS varchar) IS NULL OR m.planned_by = CAST(:planner AS varchar))
             -- a SAME_FILE row after the row it follows; otherwise in upload order
             ORDER BY (m.action = 'SAME_FILE'), b.created_at_utc, m.move_id
             """
         ),
-        {"t": tenant_id, "refs": references},
+        {"t": tenant_id, "refs": references, "planner": planner},
     ).mappings().all()
     return [Move(
         move_id=str(r["move_id"]), action=r["action"], status=r["status"],
@@ -419,10 +421,21 @@ def _carry_out(engine: Engine, tenant_id: str, move: Move, *, commit: bool) -> s
 
 
 def run_file_move(engine: Engine, tag: str, references: list[str] | None = None) -> dict[str, int]:
+    from audit_core.uc03_p2_file_identity import (
+        OTHER_BOOKING_PLANNER,
+        is_other_booking_move_tag,
+    )
+
     tenant_id, commit = parse_tag(tag)
+    # The job the recompute asks for (the customer's other sale, to a booking of its own) runs
+    # with no dry run before it, so it carries out only what the recompute planned, for the
+    # bookings it names -- never a move an operator planned for review.
+    own = is_other_booking_move_tag(tag)
+    if own and not references:
+        return {}
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
-        moves = _moves(connection, tenant_id, list(references or []))
+        moves = _moves(connection, tenant_id, list(references or []), OTHER_BOOKING_PLANNER if own else None)
     counts: dict[str, int] = {}
     for move in moves:
         try:

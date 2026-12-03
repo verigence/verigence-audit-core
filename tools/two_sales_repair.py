@@ -9,6 +9,10 @@ booking of its own. This tool:
     report   read only. For each booking: every file's recorded decision and the decision the
              code now makes, whether it is taken out, the move planned for it and where it
              went, and how far the booking it went to has been read.
+    request-dry-run
+             the same report, then one FILE_IDENTITY_SCAN job for those bookings as a dry run.
+             The job refuses to act for a Project unless a dry run of it finished in the last
+             24 hours, so this comes first and its result is checked.
     request  the same report, then one FILE_IDENTITY_SCAN "-commit" job for those bookings (the
              existing job: it records the decisions and asks for the recompute, which applies
              them where enforcement is on and plans the moves). Never asked twice while one
@@ -27,7 +31,7 @@ only: never a customer's name, a file's name, a PAN or a number read off a paper
 
     DATABASE_URL, REPAIR_TENANT_ID, REPAIR_REFERENCES (comma separated),
     REPAIR_UNDO (comma separated <BOOKING_REF><<READ_REF>)
-    python tools/two_sales_repair.py report|request|undo-dry-run|undo
+    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo
 """
 from __future__ import annotations
 
@@ -118,12 +122,12 @@ def main(mode: str) -> int:
         set_tenant_context(connection, tenant_id)
         waiting = [reference for reference in references if _report(connection, tenant_id, reference)]
         print(f"{len(waiting)} of {len(references)} booking(s) hold a file to move: {', '.join(waiting) or '-'}")
-        if mode != "request":
+        if mode not in ("request", "request-dry-run"):
             return 0
         if not waiting:
             print("Nothing to ask for.")
             return 0
-        tag = f"{tenant_id}:{_LABEL}-commit"
+        tag = f"{tenant_id}:{_LABEL}{'-commit' if mode == 'request' else ''}"
         job_id = connection.execute(
             text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
                  "SELECT 'FILE_IDENTITY_SCAN', CAST(:tag AS varchar), CAST(:refs AS text[]), 'two-sales-repair' "
@@ -132,10 +136,15 @@ def main(mode: str) -> int:
                  "RETURNING job_id"),
             {"tag": tag, "refs": waiting},
         ).scalar_one_or_none()
-        print(f"Asked for: FILE_IDENTITY_SCAN job {job_id} for {', '.join(waiting)}" if job_id
+        print(f"Asked for: FILE_IDENTITY_SCAN job {job_id} ({'commit' if mode == 'request' else 'dry run'}) "
+              f"for {', '.join(waiting)}" if job_id
               else "A scan for these bookings already waits or runs; not asked again.")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "report"))
+    # Several modes in one run, comma separated ("request,undo-dry-run"): each in turn.
+    for _mode in (sys.argv[1] if len(sys.argv) > 1 else "report").split(","):
+        print(f"== {_mode.strip()}")
+        main(_mode.strip())
+    sys.exit(0)
