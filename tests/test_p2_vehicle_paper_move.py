@@ -15,9 +15,12 @@ from audit_core.db import set_tenant_context
 from audit_core.uc03_vehicle_paper_move import (
     JOB,
     PLANNER,
+    _carry_out,
     is_system_move_tag,
     move_tag,
+    plan,
     run_vehicle_paper_move,
+    same_paper,
 )
 
 FIRST, SECOND = "MA1ZZ2ZXT6K11844", "MA1ZZ2ZXT6K22895"   # clearly two vehicles
@@ -188,8 +191,8 @@ def test_every_kind_of_vehicle_paper_is_handled_and_a_misread_is_left_alone(s): 
     _customer(s, owner, "RAVI KUMAR NAYAK")
     for kind in ("insurance_cover", "vehicle_rc"):        # most of its papers are its own vehicle's
         _paper(s, holder, kind, SECOND)
-    _paper(s, owner, "gate_pass", FIRST)
-    _paper(s, holder, "gate_pass", FIRST)                                             # the owner holds its own
+    for journey in (owner, holder):                                                   # the owner holds this very one
+        _field(s, _paper(s, journey, "gate_pass", FIRST), journey, "gate_pass", "delivery_date", "2026-10-19")
     _named(s, holder, "accessory_invoice_dms", FIRST, "buyer_name", "RAVI KUMAR NAYAK")  # the owner's, a stray page
     _named(s, holder, "bank_approval_letter", FIRST, "finance_applicant_name", "ASHA DAS")  # not a filing slip
     _paper(s, holder, "form_21", "MA1ZZ2ZXT6K2289S")                                  # its own, one character misread
@@ -246,13 +249,56 @@ def test_the_holders_own_recompute_asks_for_the_move_when_its_files_show_two_veh
     assert _sql(s, checks, j=case["holder"].journey_id)[0]["checks"] == []
 
 
-def test_when_the_owner_already_holds_that_paper_it_is_only_taken_off_the_holder(s):  # noqa: F811
+def _field(s, unit: UUID, journey: P2Journey, kind: str, key: str, value: str) -> None:  # noqa: F811
+    from p2_support import add_extracted_field
+
+    document = _sql(s, "SELECT di_document_id FROM auditcore.p2_document_queue WHERE tenant_id=:t AND queue_id=:q",
+                    q=unit)[0]["di_document_id"]
+    add_extracted_field(journey, di_document_id=document, field_key=key, value=value, document_type=kind)
+
+
+def test_when_the_owner_already_holds_this_very_paper_it_is_only_taken_off_the_holder(s):  # noqa: F811
+    """Live: UTK-RM-261103-005 and UTK-RM-261125-002 both held the RTO receipt of one
+    registration number."""
     case = _two_vehicles(s)
-    _paper(s, case["owner"], "rto_challan", FIRST)
+    _field(s, case["unit"], case["holder"], "rto_challan", "receipt_number", "OR2D261100009591/OR26112666096905")
+    owners = _paper(s, case["owner"], "rto_challan", FIRST)
+    _field(s, owners, case["owner"], "rto_challan", "receipt_number", "OR26112666096905 / OR2D261100009591")
     out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
     assert (out["moved"], out["taken_off"]) == (0, 1)
     assert _documents(s, case["holder"])["rto_challan"] == ["VOIDED"] and not _carried(s, case["owner"])
     assert _documents(s, case["owner"])["rto_challan"] == ["ACTIVE"]
+
+
+def test_the_same_page_on_both_bookings_is_only_taken_off_the_holder(s):  # noqa: F811
+    """Live: UTK-SB-261128-004 and -005 hold the one gate pass page, byte for byte."""
+    case = _two_vehicles(s)
+    owners = _paper(s, case["owner"], "rto_challan", FIRST)
+    _sql(s, "UPDATE auditcore.p2_document_queue SET page_sha256=(SELECT page_sha256 FROM auditcore.p2_document_queue "
+            "WHERE tenant_id=:t AND queue_id=:h) WHERE tenant_id=:t AND queue_id=:o", h=case["unit"], o=owners)
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["taken_off"]) == (0, 1) and not _carried(s, case["owner"])
+
+
+def test_another_paper_of_that_kind_for_the_same_vehicle_is_moved_not_dropped(s):  # noqa: F811
+    """Live, found on the dry run of 3 Dec 2026: UTK-JP-261031-005 holds an accessory invoice of
+    the owner's vehicle that the owner does not hold -- another number, another amount -- while
+    the owner holds its own accessory invoice. The same kind and chassis is not the same paper."""
+    case = _two_vehicles(s, paper_chassis=SECOND)
+    for kind in ("insurance_cover",):
+        _paper(s, case["holder"], kind, SECOND)
+    stray = _paper(s, case["holder"], "accessory_invoice_dms", FIRST)
+    _field(s, stray, case["holder"], "accessory_invoice_dms", "invoice_number", "C1R27A00000149")
+    owners = _paper(s, case["owner"], "accessory_invoice_dms", FIRST)
+    _field(s, owners, case["owner"], "accessory_invoice_dms", "invoice_number", "C1R27A00000154")
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["taken_off"]) == (1, 0)
+    assert [u["original_filename"].split(" from ")[0] for u in _carried(s, case["owner"])] == ["accessory_invoice_dms"]
+    # Nothing known to tell them apart or together (no number on either): moved, never dropped.
+    again = _two_more = _paper(s, case["holder"], "gate_pass", FIRST)
+    _paper(s, case["owner"], "gate_pass", FIRST)
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["taken_off"]) == (1, 0) and again == _two_more
 
 
 def test_a_review_complete_booking_is_not_changed(s):  # noqa: F811
@@ -291,3 +337,66 @@ def test_the_duplicate_check_asks_for_the_move_and_that_job_needs_no_dry_run(s):
     out = run_vehicle_paper_move(s.journey.engine, jobs[0]["tag"], list(jobs[0]["reports"]))
     assert (out["commit"], out["moved"]) == (True, 1)
     assert _documents(s, case["holder"])["rto_challan"] == ["VOIDED"]
+
+
+def test_the_same_paper_is_told_by_its_own_number_or_date_not_by_its_kind():
+    # One RTO receipt read twice: its two numbers in either order, with or without spaces.
+    assert same_paper("rto_challan", {"receipt_number": "OR2D261100009591/OR26112666096905"},
+                      {"receipt_number": "OR26112666096905 / OR2D261100009591"})
+    # Two receipts of one vehicle (live UTK-RM-261103-005 and its owner: other numbers).
+    assert not same_paper("rto_challan", {"receipt_number": "OR261118P2889820/OR261118W5889937"},
+                          {"receipt_number": "OR26111182388247 / OR9D261100001596"})
+    # A registration number names the vehicle, not the receipt: it tells nothing.
+    assert not same_paper("rto_challan", {"registration_number": "OD02DX3461"}, {"registration_number": "OD02DX3461"})
+    # A policy number's own strokes are not separate numbers.
+    assert same_paper("insurance_cover", {"policy_number": "2311/20451/00/000"}, {"policy_number": "2311 20451 00 000"})
+    assert not same_paper("insurance_cover", {"policy_number": "2311/20451/00/000"},
+                          {"policy_number": "2311/99872/00/000"})
+    # A gate pass by its delivery day, however the day is printed.
+    assert same_paper("gate_pass", {"delivery_date": "19-Oct-2026"}, {"delivery_date": "2026-10-19"})
+    assert not same_paper("gate_pass", {"delivery_date": "19-Oct-2026"}, {"delivery_date": "2026-10-20"})
+    # Something the same and something that differs: not the same paper. Nothing read: not known.
+    assert not same_paper("form_21", {"certificate_number": "C1", "invoice_number": "INV7"},
+                          {"certificate_number": "C2", "invoice_number": "INV7"})
+    assert not same_paper("accessory_invoice_dms", {}, {"invoice_number": "C1R27A00000154"})
+
+
+def test_a_page_taken_off_while_the_owner_held_another_paper_is_carried_to_the_owner(s):  # noqa: F811
+    """Live 3 Dec 2026: the RTO receipt of the owner's vehicle was taken off UTK-RM-261103-005 as
+    "the owner already holds it" -- by kind and chassis -- while the owner held another receipt
+    of that vehicle. The job puts it right: the page goes to the owner, once."""
+    case = _two_vehicles(s)
+    _field(s, case["unit"], case["holder"], "rto_challan", "receipt_number", "OR261118P2889820/OR261118W5889937")
+    owners = _paper(s, case["owner"], "rto_challan", FIRST)
+    _field(s, owners, case["owner"], "rto_challan", "receipt_number", "OR26111182388247 / OR9D261100001596")
+    engine, tenant = s.journey.engine, s.journey.tenant_id
+    with engine.begin() as c:
+        set_tenant_context(c, tenant)
+        item = next(i for i in plan(c, tenant_id=tenant, journey_id=case["holder"].journey_id))
+    assert item["action"] == "MOVE"
+    from datetime import UTC, datetime
+
+    _carry_out(engine, tenant, {**item, "action": "TAKE_OFF"}, tag=f"{tenant}:then", now=datetime.now(UTC))  # as it was
+    assert _documents(s, case["holder"])["rto_challan"] == ["VOIDED"] and not _carried(s, case["owner"])
+
+    look = run_vehicle_paper_move(engine, f"{tenant}:look", [case["holder_ref"]])
+    assert look["would_carry"] == 1 and not _carried(s, case["owner"])
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (out["carried"], out["moved"], out["taken_off"], out["failed"]) == (1, 0, 0, 0)
+    assert len(_carried(s, case["owner"])) == 1
+    again = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (again["carried"], again["would_carry"]) == (0, 0) and len(_carried(s, case["owner"])) == 1
+
+
+def test_a_page_rightly_taken_off_is_not_carried_also_after_the_owners_copy_is_removed(s):  # noqa: F811
+    case = _two_vehicles(s)
+    _field(s, case["unit"], case["holder"], "rto_challan", "receipt_number", "OR2D261100009591/OR26112666096905")
+    owners = _paper(s, case["owner"], "rto_challan", FIRST)
+    _field(s, owners, case["owner"], "rto_challan", "receipt_number", "OR2D261100009591/OR26112666096905")
+    engine, tenant = s.journey.engine, s.journey.tenant_id
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (out["taken_off"], out["carried"]) == (1, 0)
+    _sql(s, "UPDATE auditcore.evidence SET association_status='VOIDED' WHERE tenant_id=:t AND journey_id=:j "
+            "AND document_type_key='rto_challan'", j=case["owner"].journey_id)             # someone removed it there
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (out["carried"], out["moved"]) == (0, 0) and not _carried(s, case["owner"])
