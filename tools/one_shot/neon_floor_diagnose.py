@@ -205,6 +205,32 @@ def part_five() -> None:
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'audit_core_runtime'""")
 
 
+def part_six() -> None:
+    """What fills the local file cache, by table and index (3 Dec 2026). Sizes only."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "working set the autoscaler sizes for (MB)", """
+            SELECT now() AS now_utc, round(public.approximate_working_set_size_seconds(60) * 8 / 1024.0) AS last_1_min,
+                   round(public.approximate_working_set_size_seconds(300) * 8 / 1024.0) AS last_5_min,
+                   round(public.approximate_working_set_size_seconds(900) * 8 / 1024.0) AS last_15_min,
+                   round(public.approximate_working_set_size_seconds(3600) * 8 / 1024.0) AS last_60_min""")
+        show(conn, "local file cache by table and index (MB held, top 30)", """
+            SELECT COALESCE(n.nspname || '.' || c.relname, 'other ' || l.relfilenode::text) AS relation,
+                   CASE c.relkind WHEN 'r' THEN 'table' WHEN 'i' THEN 'index' WHEN 't' THEN 'toast' ELSE COALESCE(c.relkind::text, '?') END AS kind,
+                   round(count(*) * 8 / 1024.0) AS cached_mb,
+                   round(pg_relation_size(c.oid) / 1048576.0) AS size_mb,
+                   round(sum(l.accesscount) / GREATEST(count(*), 1)::numeric, 1) AS mean_uses
+            FROM public.local_cache l
+            LEFT JOIN pg_class c ON c.relfilenode = l.relfilenode
+            LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE l.reldatabase IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
+            GROUP BY 1, 2, c.oid ORDER BY count(*) DESC LIMIT 30""")
+        show(conn, "local file cache in all", "SELECT round(count(*) * 8 / 1024.0) AS cached_mb, count(DISTINCT relfilenode) AS relations FROM public.local_cache")
+        show(conn, "connections", """
+            SELECT usename AS role, count(*) AS n, count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '5 minutes') AS idle_over_5_min
+            FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1 ORDER BY 2 DESC""")
+
+
 if __name__ == "__main__":
     part_five()
-    main()
+    part_six()
