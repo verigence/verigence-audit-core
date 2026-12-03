@@ -448,6 +448,16 @@ def test_the_customers_other_sale_leaves_the_booking_and_goes_to_a_booking_of_it
     row = _move_row(journey, str(planned["move_id"]))
     assert (row["status"], row["target_journey_id"]) == ("DONE", new["journey_id"])
     assert (new["outlet_id"], new["created_by_actor_id"]) == (journey.outlet_id, journey.actor_id)
+    # The booking it made is known as one of the customer's several sales: a receipt number
+    # shared with another of them joins it to none (uc03_p2_same_file.booking_identified).
+    from audit_core.db import set_tenant_context
+    from audit_core.uc03_p2_same_file import _identities
+
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        known = _identities(connection, tenant_id=journey.tenant_id,
+                            journey_ids=[source["journey_id"], new["journey_id"]])
+    assert known[new["journey_id"]].one_of_several and not known[source["journey_id"]].one_of_several
     # Done: nothing more is asked for.
     with journey.engine.begin() as connection:
         connection.execute(text("UPDATE auditcore.p2_worker_jobs SET status='DONE', "

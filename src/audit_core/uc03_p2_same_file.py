@@ -276,6 +276,9 @@ _ON_ACTIVE_DOCUMENT = """
               AND COALESCE(e.identity_check_status, 'PASSED') NOT IN ('HELD', 'REJECTED'))
 """
 
+# uc03_p2_file_identity.OTHER_BOOKING_PLANNER (that module imports this one).
+_OTHER_BOOKING_PLANNER = "p2-worker:other-booking"
+
 _IDENTITY_SQL = f"""
     WITH ranked AS (
         SELECT f.journey_id, f.field_key, f.effective_value #>> '{{}}' AS value,
@@ -376,6 +379,15 @@ _IDENTITY_SQL = f"""
                            WHERE e.tenant_id = p.tenant_id AND e.journey_id = p.journey_id
                              AND e.di_document_id = p.source_di_document_id
                              AND e.association_status = 'ACTIVE')) AS first_receipt,
+           -- 2026-12-03: the PC's own files say the customer has several sales -- it was read from
+           -- a drop file filed under its sale's number (group_key "stem:<name>#<number>"), or it is
+           -- a file taken out of a booking as the customer's other booking and booked on its own.
+           (EXISTS (SELECT 1 FROM auditcore.p2_bulk_files bf
+                     WHERE bf.tenant_id = j.tenant_id AND bf.journey_id = j.journey_id
+                       AND bf.group_key LIKE 'stem:%#%')
+            OR EXISTS (SELECT 1 FROM auditcore.p2_file_moves m
+                        WHERE m.tenant_id = j.tenant_id AND m.target_journey_id = j.journey_id
+                          AND m.action = 'NEW_BOOKING' AND m.planned_by = '{_OTHER_BOOKING_PLANNER}')) AS one_of_several,
            {_CLOSED_SQL} AS is_closed
     FROM auditcore.journeys j
     JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
@@ -493,6 +505,9 @@ class FileIdentity:
     identity_documents: frozenset[str] = frozenset()
     # 2026-11-23: its booking date -- the booking form's and the first receipt's (either).
     booking_days: frozenset[date] = frozenset()
+    # 2026-12-03: one of several sales of its customer, by the PC's own files (see _IDENTITY_SQL):
+    # a receipt number then names no one booking (booking_identified).
+    one_of_several: bool = False
 
     @property
     def nameless(self) -> bool:
@@ -615,6 +630,7 @@ def _identities(connection: Connection, *, tenant_id: str, journey_ids: Iterable
             chassis=_chassis(row["chassis_values"], row["vin"]),
             identity_documents=frozenset(str(k) for k in row["identity_documents"] or [] if k),
             booking_days=frozenset(d for d in (row["form_date"], row["first_receipt"]) if d is not None),
+            one_of_several=bool(row["one_of_several"]),
         )
     return out
 
@@ -1145,10 +1161,18 @@ def booking_identified(new: FileIdentity, existing: FileIdentity) -> bool:
 
     2026-12-02: never on a receipt number alone when the two files' own papers say they are two
     sales (``two_sales_on_paper``) -- only the same booking number or the same VIN joins those;
-    otherwise the Team Lead decides."""
+    otherwise the Team Lead decides.
+
+    2026-12-03: nor when either file is one of several sales of its customer by the PC's own
+    files (``one_of_several``). One receipt can be for several vehicles of a fleet buyer: the
+    same receipt number is in two of one customer's four delivery files (ADI-BO-261203-005,
+    docket 044, and ADI-BO-261203-008, docket 047, each its own chassis). The settle took the
+    first to be the booking ADI-RD-261103-005 (docket 047) and only a Document Intelligence
+    error stopped the join. The model is the same on all four, so ``two_sales_on_paper`` does
+    not tell them apart."""
     if booking_reference_shared(new, existing):
         return True
-    if two_sales_on_paper(new, existing):
+    if two_sales_on_paper(new, existing) or new.one_of_several or existing.one_of_several:
         return bool(new.vin and new.vin == existing.vin and not two_people(new, existing))
     if same_sale_fields(new, existing) is not None:
         return True

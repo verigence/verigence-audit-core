@@ -1722,6 +1722,35 @@ def test_a_shared_receipt_number_does_not_join_two_sales_that_the_papers_tell_ap
     assert booking_identified(firm, _identity(name="Asha Kumari Das", booking_refs=frozenset({"B-13348112"}), **shared))
 
 
+def test_one_of_several_sales_of_a_customer_is_not_joined_on_a_shared_receipt():
+    """2026-12-03: four vehicles of one customer, one model, each file under its own docket
+    number, and the same receipt number in more than one file. The settle took the file of
+    docket 044 to be the booking of docket 047."""
+    from audit_core.uc03_p2_file_identity import OTHER_BOOKING_PLANNER
+    from audit_core.uc03_p2_same_file import (
+        _IDENTITY_SQL,
+        booking_identified,
+        same_sale_fields,
+    )
+
+    outlet, dealer = uuid4(), uuid4()
+    shared = {"receipt_numbers": frozenset({"AMCB306402627"}), "outlet_id": outlet, "dealer_id": dealer}
+    booking = _identity(booking_refs=frozenset({"047"}), **shared)  # the booking, no vehicle yet
+    other = _identity(booking_refs=frozenset({"044"}), one_of_several=True, vin="MA1ZZ2ZXT6K11844", **shared)
+    own = _identity(booking_refs=frozenset({"047"}), one_of_several=True, vin="MA1ZZ2ZXT6K22895", **shared)
+    assert same_sale_fields(other, booking) is not None  # still found and shown to the Team Lead
+    assert not booking_identified(other, booking) and not booking_identified(booking, other)
+    assert booking_identified(own, booking)  # the same booking number
+    # No booking number read on the booking: the Team Lead decides, nothing is joined.
+    assert not booking_identified(other, _identity(booking_refs=frozenset(), **shared))
+    # The same vehicle is the same sale, whatever the number was read as.
+    assert booking_identified(own, _identity(booking_refs=frozenset({"041"}), vin="MA1ZZ2ZXT6K22895", **shared))
+    # A file on its own (not one of several) still joins on its receipt (2026-11-17).
+    assert booking_identified(_identity(booking_refs=frozenset({"044"}), **shared), booking)
+    # The planner's name is written into the query (the two modules import each other).
+    assert f"'{OTHER_BOOKING_PLANNER}'" in _IDENTITY_SQL
+
+
 def test_the_same_booking_merged_is_not_told():
     """Product owner 2026-11-17: the same booking's new pages are added, not reported."""
     from audit_core.uc03_p2_tenant_alerts import is_silent_merge
