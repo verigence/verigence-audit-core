@@ -42,7 +42,9 @@ def main() -> None:
     @event.listens_for(engine, "before_cursor_execute")
     def capture(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001, ARG001
         head = " ".join(statement.split())[:80]
-        if head.startswith("SELECT k.journey_id FROM auditcore.journey_document_extracted_fields k") or (
+        if "auditcore.duplicate_sharing_journeys(" in head + statement[:400] or (
+                "auditcore.duplicate_shared_numbers(" in statement[:600]) or (
+                head.startswith("SELECT k.journey_id FROM auditcore.journey_document_extracted_fields k")) or (
                 head.startswith("SELECT DISTINCT v.journey_id, v.kind, v.number")):
             seen.append((statement, dict(parameters)))
 
@@ -87,7 +89,7 @@ def measure(engine, seen, tenant, role) -> None:
                 print(f"booking {n}: not run: {type(exc).__name__}: {str(exc)[:160]}")
                 continue
             for statement, params in list(seen):
-                kind = "number" if "v.kind" in statement[:120] else "customer"
+                kind = "number" if ("v.kind" in statement[:120] or "duplicate_shared_numbers" in statement) else "customer"
                 plan = [r[0] for r in c.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) " + statement, params).all()]
                 ms = next((float(m.group(1)) for line in plan if (m := re.search(r"Execution Time: ([\d.]+)", line))), 0.0)
                 pages = next((sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", line)) for line in plan
