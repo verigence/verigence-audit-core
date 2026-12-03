@@ -388,6 +388,71 @@ def part_eleven() -> None:
             FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ix_p2_activity_events_copied'""")
 
 
+def part_twelve() -> None:
+    """Evening idle: what touches pages when nobody is working. Two readings of the statement
+    statistics five minutes apart; pages touched in between, by statement and role."""
+    import time
+
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    snap = """
+        SELECT r.rolname AS role, s.queryid, s.calls, s.total_exec_time AS ms,
+               s.shared_blks_hit + s.shared_blks_read AS pages, s.shared_blks_read AS from_outside,
+               left(regexp_replace(s.query, '\\s+', ' ', 'g'), 210) AS statement
+        FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid"""
+    ws = """SELECT now() AS now_utc, round(public.approximate_working_set_size_seconds(60) * 8 / 1024.0) AS last_1_min,
+                   round(public.approximate_working_set_size_seconds(300) * 8 / 1024.0) AS last_5_min,
+                   round(public.approximate_working_set_size_seconds(900) * 8 / 1024.0) AS last_15_min,
+                   round(public.approximate_working_set_size_seconds(3600) * 8 / 1024.0) AS last_60_min"""
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "working set at the start (MB)", ws)
+        show(conn, "memory settings", """
+            SELECT name, setting, unit FROM pg_settings
+            WHERE name IN ('shared_buffers', 'neon.file_cache_size_limit', 'neon.max_file_cache_size', 'max_connections')""")
+        show(conn, "connections by role", """
+            SELECT usename AS role, count(*) AS n, count(*) FILTER (WHERE state = 'active') AS active,
+                   count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '5 minutes') AS idle_over_5_min
+            FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1 ORDER BY 2 DESC""")
+        first = {(r["role"], r["queryid"]): r for r in conn.execute(snap).fetchall()}
+        t0 = time.time()
+    time.sleep(300)
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        second = conn.execute(snap).fetchall()
+        seconds = time.time() - t0
+        rows = []
+        for r in second:
+            a = first.get((r["role"], r["queryid"]))
+            pages = r["pages"] - (a["pages"] if a else 0)
+            calls = r["calls"] - (a["calls"] if a else 0)
+            if calls > 0 and pages >= 0:
+                rows.append((pages, calls, r["ms"] - (a["ms"] if a else 0), r["from_outside"] - (a["from_outside"] if a else 0), r))
+        total_pages = sum(x[0] for x in rows)
+        print(f"\n===== pages touched in {seconds:.0f} s of idle evening, by statement (all roles): "
+              f"{total_pages * 8 / 1024:.0f} MB touched, {sum(x[1] for x in rows)} calls, {sum(x[2] for x in rows) / 1000:.1f} s")
+        by_role: dict[str, list[float]] = {}
+        for pages, calls, ms, outside, r in rows:
+            b = by_role.setdefault(r["role"], [0, 0, 0.0])
+            b[0] += pages; b[1] += calls; b[2] += ms
+        for role, (pages, calls, ms) in sorted(by_role.items(), key=lambda kv: -kv[1][0]):
+            print(f"role={role} | mb_touched={pages * 8 / 1024:.0f} | calls={calls} | seconds={ms / 1000:.1f}")
+        print("\n===== top statements by pages touched in the interval")
+        for pages, calls, ms, outside, r in sorted(rows, key=lambda x: -x[0])[:28]:
+            print(f"{pages * 8 / 1024:8.0f} MB | calls={calls} | mb_per_call={pages * 8 / 1024 / calls:.1f} | from_outside_mb={outside * 8 / 1024:.0f} "
+                  f"| ms={ms:.0f} | {r['role']} | {r['statement']}")
+        show(conn, "working set at the end (MB)", ws)
+        show(conn, "local file cache by table and index (MB held, top 16)", """
+            SELECT COALESCE(n.nspname || '.' || c.relname, 'other') AS relation,
+                   round(count(*) * 8 / 1024.0) AS cached_mb, round(pg_relation_size(c.oid) / 1048576.0) AS size_mb
+            FROM public.local_cache l LEFT JOIN pg_class c ON c.relfilenode = l.relfilenode
+            LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+            GROUP BY 1, c.oid ORDER BY count(*) DESC LIMIT 16""")
+        show(conn, "Document Intelligence deletes since the database woke", """
+            SELECT s.calls, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 90) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'di_runtime' AND s.query ~ '^DELETE FROM docintel\\.(extracted_facts|documents|document_field_values|processor_invocations|processing_runs)'
+            ORDER BY s.calls DESC""")
+
+
 if __name__ == "__main__":
-    part_eleven()
-    part_eight()
+    part_twelve()
