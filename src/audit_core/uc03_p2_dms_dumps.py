@@ -1532,10 +1532,16 @@ class DumpPlan:
     field_fixes: list[dict[str, Any]] = field(default_factory=list)
 
 
-def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> DumpPlan:
+def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID,
+              index: JourneyIndex | None = None) -> DumpPlan:
     """Match every row of one dump with Verigence as it is now, reading only: the outcome each
     row would get. match_dump stores it; tools/dms_replay.py compares it across code versions
-    on the live dumps before a change is merged (product owner 2026-11-21)."""
+    on the live dumps before a change is merged (product owner 2026-11-21).
+
+    ``index``: the dealership's Journeys as build_index gives them, when the caller has just
+    read them for another dump of the same dealership in this transaction. It is only read
+    here, never changed. Without it the dealership is read (every Journey and every value on
+    its papers: about 2.8 GB of pages on the live database, 3 Dec 2026)."""
     dump = connection.execute(
         text("SELECT dump_id, dump_kind, dealer_id, period_month, business_date, file_name, uploaded_by, "
              "uploaded_by_name, uploaded_at_utc FROM auditcore.p2_dms_dumps WHERE tenant_id = :t AND dump_id = :id"),
@@ -1547,7 +1553,8 @@ def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> DumpP
     connection.execute(text("SET LOCAL idle_in_transaction_session_timeout = '5min'"))
     first, last = dump_window(dump["period_month"], dump["business_date"])
     kind, dealer_id = dump["dump_kind"], dump["dealer_id"]
-    index = build_index(connection, tenant_id=tenant_id, dealer_id=dealer_id)
+    if index is None:
+        index = build_index(connection, tenant_id=tenant_id, dealer_id=dealer_id)
     # The dealership's DMS location names (p2_dms_outlet_map, 2026-11-16), else the outlet names.
     from audit_core.uc03_p2_dms_outlet_report import outlet_map, resolve_outlet
 
