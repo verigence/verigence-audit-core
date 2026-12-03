@@ -1700,7 +1700,25 @@ def apply_file_identity(connection: Connection, *, tenant_id: str, journey_id: U
     return summary
 
 
-_OTHER_BOOKING_PLANNER = "p2-worker:other-booking"
+OTHER_BOOKING_PLANNER = "p2-worker:other-booking"
+_OTHER_BOOKING_PLANNER = OTHER_BOOKING_PLANNER
+_OTHER_BOOKING_LABEL = "other-booking-"
+# A move still planned is asked for again by a later recompute, but not more often than this
+# (a job already waiting or running is never doubled).
+_MOVE_REASK_MINUTES = 30
+
+
+def other_booking_move_tag(tenant_id: str, journey_reference: str) -> str:
+    """The FILE_MOVE job the recompute asks for, for one booking."""
+    return f"{tenant_id}:{_OTHER_BOOKING_LABEL}{journey_reference}-commit"
+
+
+def is_other_booking_move_tag(tag: Any) -> bool:
+    """A FILE_MOVE job the recompute itself asked for (``other_booking_move_tag``). Such a job
+    carries out only the moves the recompute planned (uc03_file_move), and runs without a dry
+    run before it (uc03_p2_worker.dry_run_missing)."""
+    _, sep, label = str(tag or "").partition(":")
+    return bool(sep) and label.startswith(_OTHER_BOOKING_LABEL) and label.endswith("-commit")
 
 
 def plan_other_booking_moves(connection: Connection, *, tenant_id: str, journey_id: UUID,
@@ -1731,7 +1749,16 @@ def plan_other_booking_moves(connection: Connection, *, tenant_id: str, journey_
         {"t": tenant_id, "j": journey_id, "batches": batches, "by": _OTHER_BOOKING_PLANNER,
          "name": decision.customer_name[:300] if decision.customer_name else None},
     ).scalars().all()
-    if not planned:
+    # Asked for when a move was planned now -- and again, by a later recompute, while a move
+    # the recompute planned is still to be carried out (the job found the file not ready, or
+    # was refused or cut short): never while a job for the booking waits or runs, and not
+    # within _MOVE_REASK_MINUTES of the last one.
+    waiting = connection.execute(
+        text("SELECT count(*) FROM auditcore.p2_file_moves WHERE tenant_id=:t AND source_journey_id=:j "
+             "AND planned_by=:by AND status='PLANNED'"),
+        {"t": tenant_id, "j": journey_id, "by": _OTHER_BOOKING_PLANNER},
+    ).scalar_one()
+    if not waiting:
         return 0
     reference = connection.execute(
         text("SELECT journey_reference FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
@@ -1743,15 +1770,19 @@ def plan_other_booking_moves(connection: Connection, *, tenant_id: str, journey_
                 """
                 INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by)
                 SELECT 'FILE_MOVE', CAST(:tag AS varchar), CAST(:reports AS text[]), CAST(:by AS varchar)
-                WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs
-                                  WHERE job_kind='FILE_MOVE' AND tag = CAST(:tag AS varchar) AND status='PENDING')
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM auditcore.p2_worker_jobs
+                    WHERE job_kind='FILE_MOVE' AND tag = CAST(:tag AS varchar)
+                      AND (status IN ('PENDING', 'RUNNING')
+                           OR requested_at_utc > now() - make_interval(mins => :reask)))
                 """
             ),
-            {"tag": f"{tenant_id}:other-booking-{reference}-commit", "reports": [reference],
-             "by": _OTHER_BOOKING_PLANNER},
+            {"tag": other_booking_move_tag(tenant_id, reference), "reports": [reference],
+             "by": _OTHER_BOOKING_PLANNER, "reask": 0 if planned else _MOVE_REASK_MINUTES},
         )
-    logger.info("p2_other_booking_move_planned", tenant_id=tenant_id, journey_id=str(journey_id),
-                journey_reference=reference, files=len(planned))
+    if planned:
+        logger.info("p2_other_booking_move_planned", tenant_id=tenant_id, journey_id=str(journey_id),
+                    journey_reference=reference, files=len(planned))
     return len(planned)
 
 

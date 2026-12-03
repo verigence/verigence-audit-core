@@ -367,7 +367,7 @@ def _two_sales_in_one_booking(journey) -> dict:
     _sql(journey, "UPDATE auditcore.p2_upload_batches SET original_object_key=:k, sha256=:s, size_bytes=:n "
                   "WHERE tenant_id=:t AND batch_id=:b",
          k=key, s=hashlib.sha256(payload).hexdigest(), n=len(payload), b=batch)
-    return {"first": first, "second": second, "batch": batch, "payload": payload}
+    return {"first": first, "second": second, "batch": batch, "payload": payload, "requirements": requirements}
 
 
 def _other_booking_jobs(journey) -> list[dict]:
@@ -410,12 +410,50 @@ def test_the_customers_other_sale_leaves_the_booking_and_goes_to_a_booking_of_it
     assert len(_other_booking_jobs(journey)) == 1
     assert _sql(journey, "SELECT count(*) FROM auditcore.p2_file_moves WHERE tenant_id=:t").scalar_one() == 1
 
+    # The worker takes the job with no dry run before it (nobody is there to check one): found
+    # live 3 Dec 2026, the rule that a "-commit" job needs its dry run would refuse it and
+    # leave the file taken out and nowhere. A FILE_MOVE a person starts is still refused.
+    from audit_core import uc03_p2_worker as worker
+
+    with journey.engine.begin() as connection:
+        assert worker.dry_run_missing(connection, {"job_kind": "FILE_MOVE", "tag": job["tag"]}) is None
+        assert "no dry run" in worker.dry_run_missing(
+            connection, {"job_kind": "FILE_MOVE", "tag": f"{journey.tenant_id}:moves-commit"})
+    # Refused or cut short, the move is still planned: a later recompute asks again -- not at
+    # once, and never beside a job that waits.
+    with journey.engine.begin() as connection:
+        connection.execute(text("UPDATE auditcore.p2_worker_jobs SET status='FAILED' WHERE tag=:tag"),
+                           {"tag": job["tag"]})
+    fid._settle(journey)
+    assert len(_other_booking_jobs(journey)) == 1
+    with journey.engine.begin() as connection:
+        connection.execute(text("UPDATE auditcore.p2_worker_jobs SET requested_at_utc = now() - interval '31 minutes' "
+                                "WHERE tag=:tag"), {"tag": job["tag"]})
+    fid._settle(journey)
+    fid._settle(journey)
+    assert [j["status"] for j in _other_booking_jobs(journey)] == ["FAILED", "PENDING"]
+    # Its job carries out only what the recompute planned: a move an operator planned for
+    # review on the same booking waits for the operator's own job, and its dry run.
+    other = fid._upload(journey, case["requirements"], "Someone else.pdf", 2, [
+        ("pan_card", "pan_card", {"pan_number": "ZZZPZ9999Z", "pan_name": "SOMEONE ELSE"})])
+    _sql(journey, "UPDATE auditcore.p2_upload_batches SET identity_status='FOREIGN', identity_enforced_at_utc=now() "
+                  "WHERE tenant_id=:t AND batch_id=:b", b=other["pan_card:1"]["batch_id"])
+    operators = _plan(journey, other["pan_card:1"]["batch_id"], person="SOMEONE ELSE")
+
     # The job, as the worker runs it.
     assert move.run_file_move(journey.engine, job["tag"], job["reports"]) == {"DONE": 1}
+    assert _move_row(journey, operators)["status"] == "PLANNED"
+    assert move.run_file_move(journey.engine, job["tag"], []) == {}  # never without the booking it is for
     [source, new] = _journeys(journey)
     row = _move_row(journey, str(planned["move_id"]))
     assert (row["status"], row["target_journey_id"]) == ("DONE", new["journey_id"])
     assert (new["outlet_id"], new["created_by_actor_id"]) == (journey.outlet_id, journey.actor_id)
+    # Done: nothing more is asked for.
+    with journey.engine.begin() as connection:
+        connection.execute(text("UPDATE auditcore.p2_worker_jobs SET status='DONE', "
+                                "requested_at_utc = now() - interval '2 hours' WHERE tag=:tag"), {"tag": job["tag"]})
+    fid._settle(journey)
+    assert "PENDING" not in [j["status"] for j in _other_booking_jobs(journey)]
     batch = dict(_sql(journey, "SELECT journey_id, original_filename, batch_status, original_object_key "
                                "FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND batch_id=:b",
                       b=row["new_batch_id"]).mappings().one())

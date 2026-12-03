@@ -5521,6 +5521,12 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # changes or deletes the source file.
         from audit_core.uc03_file_move import run_file_move
         return run_file_move, (engine, tag, reports)
+    if kind == "BULK_JOIN_UNDO":
+        # Pages of several sales carried into one booking by a bulk join are taken
+        # back out and the drop's files read again, one journey per sale
+        # (2026-12-03): see uc03_bulk_join_undo. Dry run unless "-commit".
+        from audit_core.uc03_bulk_join_undo import run_bulk_join_undo
+        return run_bulk_join_undo, (engine, tag, reports)
     if kind == "FILE_MOVE_RESEND":
         # The moved files' pages that failed on our side are sent again
         # (2026-11-01): see uc03_file_move.run_file_move_resend.
@@ -5839,6 +5845,16 @@ def dry_run_missing(connection: Connection, job: dict[str, Any]) -> str | None:
     from audit_core import uc03_dms_sku_discovery as dms_sku
 
     if job.get("job_kind") == dms_sku.JOB and dms_sku.is_dump_tag(job.get("tag")):
+        return None
+    # The move the recompute itself asks for (3 Dec 2026): a file of the customer's other sale,
+    # taken out of a booking by the file identity rule, goes to a booking of its own. Nobody is
+    # there to check a dry run of it, and without this the job was refused and the file stayed
+    # taken out and nowhere. What it may do is fixed: only moves the recompute planned, only for
+    # the booking it names, each file once, the source file never changed (uc03_file_move). A
+    # FILE_MOVE a person starts still needs its dry run.
+    from audit_core.uc03_p2_file_identity import is_other_booking_move_tag
+
+    if job.get("job_kind") == "FILE_MOVE" and is_other_booking_move_tag(job.get("tag")):
         return None
     found = connection.execute(
         text(
