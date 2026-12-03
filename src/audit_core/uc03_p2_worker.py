@@ -220,6 +220,34 @@ def page_refused_for_scan_quality_before(connection: Connection, *, tenant_id: s
     ).scalar())
 
 
+_CARRIED_UPLOAD = "dup-merge-"
+
+
+def carried_scan_confirmed(connection: Connection, *, tenant_id: str, batch_id: Any) -> bool:
+    """True when this upload is a page the system carried from another booking
+    (uc03_duplicate_merge._copy_unit: ``dup-merge-<the unit it was carried from>``) and a person
+    had confirmed that page's scan as good there (``quality_confirmed``). The person's word is
+    about the page, and goes with it.
+
+    Live 3 Dec 2026: an RTO receipt refused as blurred on UTK-RM-261103-005 was read after a
+    person confirmed the scan; carried to its vehicle's booking UTK-RM-261125-002, the same
+    bytes were refused as blurred again and the PC was asked to re-scan a page already read."""
+    client_upload_id = connection.execute(
+        text("SELECT client_upload_id FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND batch_id=:b"),
+        {"t": tenant_id, "b": batch_id},
+    ).scalar_one_or_none()
+    if not str(client_upload_id or "").startswith(_CARRIED_UPLOAD):
+        return False
+    try:
+        source = UUID(str(client_upload_id)[len(_CARRIED_UPLOAD):])
+    except ValueError:
+        return False
+    return bool(connection.execute(
+        text("SELECT quality_confirmed FROM auditcore.p2_document_queue WHERE tenant_id=:t AND queue_id=:q"),
+        {"t": tenant_id, "q": source},
+    ).scalar_one_or_none())
+
+
 def _max_attempts(work_type: str, payload: dict[str, Any] | None = None) -> int:
     return _ladder(work_type, payload)[1]
 
@@ -1290,6 +1318,9 @@ def _split_batch(engine: Engine, work: WorkItem) -> None:
                  "shas": fresh_shas},
             ).scalars().all()
         } if fresh_shas else set()
+        if fresh_shas and carried_scan_confirmed(connection, tenant_id=work.tenant_id, batch_id=batch["batch_id"]):
+            # A page carried from another booking, whose scan a person confirmed there.
+            quality_confirmed_shas |= set(fresh_shas)
         for record in page_records:
             if record["pageSha"] in already:
                 continue

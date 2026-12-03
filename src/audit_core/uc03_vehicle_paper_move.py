@@ -49,6 +49,11 @@ How
   never a loss, taking off can be.
 - A page this job took off a booking without adding it to the owner, which the owner does not
   hold, is carried to the owner (CARRY): the wrong take-off above is put right by the same job.
+- A scan a person confirmed as good on the holder stays confirmed on the owner
+  (uc03_p2_worker.carried_scan_confirmed). A page carried before that rule and refused for
+  its scan on the owner is read again there as confirmed (READ_AGAIN) -- live 3 Dec 2026: the
+  RTO receipt carried to UTK-RM-261125-002 was refused as blurred, the same bytes a person had
+  confirmed and the reader had read on UTK-RM-261103-005 that morning.
 - The page is then taken off the holder (uc03_p2_page_removal.take_page_off_journey): its
   document is voided there, never deleted; the stored file is not touched.
 - Both bookings' histories say what moved, from where, to where and why; both bookings' checks
@@ -183,23 +188,28 @@ _FIELDS_SQL = """
     WHERE f.tenant_id = :t AND f.journey_id = :j AND f.di_document_id = ANY(:documents)
       AND f.field_key = ANY(:keys)
 """
-# The pages this job took off a booking without adding them to the owner: by the last thing
-# this job did with each page.
+# The pages this job took off a booking: by the last thing this job did with each page --
+# added to the owner or not -- and whether a person confirmed its scan as good here.
 _TAKEN_OFF_SQL = """
-    SELECT * FROM (
-        SELECT DISTINCT ON (q.queue_id) q.queue_id, q.batch_id, q.unit_kind, q.page_number, q.page_numbers,
-               q.page_object_key, q.page_sha256, q.di_document_id, b.original_filename, b.content_type,
-               b.uploaded_by_actor_id, a.details ->> 'documentType' AS document_type_key,
-               a.details ->> 'to' AS owner_reference, a.details ->> 'chassis' AS chassis,
-               a.details ->> 'addedToOwner' AS added
-        FROM auditcore.p2_activity_events a
-        JOIN auditcore.p2_document_queue q
-          ON q.tenant_id = a.tenant_id AND q.journey_id = a.journey_id AND q.queue_id::text = a.subject_id
-         AND q.queue_status = 'CANCELLED' AND q.page_object_key IS NOT NULL
-        JOIN auditcore.p2_upload_batches b ON b.tenant_id = q.tenant_id AND b.batch_id = q.batch_id
-        WHERE a.tenant_id = :t AND a.journey_id = :j AND a.event_type = :event
-        ORDER BY q.queue_id, a.event_id DESC
-    ) last WHERE last.added = 'false'
+    SELECT DISTINCT ON (q.queue_id) q.queue_id, q.batch_id, q.unit_kind, q.page_number, q.page_numbers,
+           q.page_object_key, q.page_sha256, q.di_document_id, b.original_filename, b.content_type,
+           b.uploaded_by_actor_id, a.details ->> 'documentType' AS document_type_key,
+           a.details ->> 'to' AS owner_reference, a.details ->> 'chassis' AS chassis,
+           a.details ->> 'addedToOwner' AS added, q.quality_confirmed AS scan_confirmed
+    FROM auditcore.p2_activity_events a
+    JOIN auditcore.p2_document_queue q
+      ON q.tenant_id = a.tenant_id AND q.journey_id = a.journey_id AND q.queue_id::text = a.subject_id
+     AND q.queue_status = 'CANCELLED' AND q.page_object_key IS NOT NULL
+    JOIN auditcore.p2_upload_batches b ON b.tenant_id = q.tenant_id AND b.batch_id = q.batch_id
+    WHERE a.tenant_id = :t AND a.journey_id = :j AND a.event_type = :event
+    ORDER BY q.queue_id, a.event_id DESC
+"""
+# The carried page on the owner, refused for its scan (also once the day-end sweep cleared it).
+_REFUSED_SQL = """
+    SELECT q.queue_id FROM auditcore.p2_document_queue q
+    WHERE q.tenant_id = :t AND q.journey_id = :j AND q.batch_id = :b AND NOT q.quality_confirmed
+      AND q.last_error LIKE 'DI\\_QUALITY\\_%' AND (q.queue_status IN ('FAILED', 'DEAD_LETTER') OR {swept})
+    ORDER BY q.page_number
 """
 _JOURNEY_SQL = """
     SELECT j.journey_id, j.journey_reference, j.created_by_actor_id, j.dealer_id,
@@ -380,44 +390,60 @@ def owner_holds(connection: Connection, *, tenant_id: str, holder_id: UUID, owne
 
 
 def _taken_off(connection: Connection, tenant_id: str, holder: dict[str, Any]) -> list[dict[str, Any]]:
-    """CARRY items: the pages this job took off ``holder`` without adding them to the owner,
-    which the owner does not hold and which were never carried to it."""
+    """What is still to do for the pages this job took off ``holder``:
+    CARRY -- taken off without being added to the owner, which neither holds nor held the paper
+    and to which it was never carried;
+    READ_AGAIN -- carried to the owner and refused there for its scan, which a person had
+    confirmed as good on the holder."""
     from audit_core.uc03_duplicate_booking_detection import _CHASSIS_TAIL
     from audit_core.uc03_duplicate_merge import new_batch_id
+    from audit_core.uc03_p2_runtime import swept_pending_sql
 
     items: list[dict[str, Any]] = []
     for row in connection.execute(
             text(_TAKEN_OFF_SQL), {"t": tenant_id, "j": holder["journey_id"], "event": EVENT}).mappings().all():
         unit = dict(row)
-        unit.pop("added")
+        added, scan_confirmed = unit.pop("added") == "true", bool(unit.pop("scan_confirmed"))
         chassis = str(unit.pop("chassis") or "").lstrip(".")[-_CHASSIS_TAIL:]
         owner = _journey(connection, tenant_id, reference=unit.pop("owner_reference"))
         if owner is None or owner["settled"] or owner["dealer_id"] != holder["dealer_id"]:
             continue
         if _tails(connection, tenant_id, owner["journey_id"])[0] != {chassis}:
             continue  # the vehicle is no longer the owner's by its invoice
+        holder_invoices, _ = _tails(connection, tenant_id, holder["journey_id"])
+        item = {"holder": holder, "owner": owner, "chassis": chassis,
+                "holderChassis": next(iter(holder_invoices)) if len(holder_invoices) == 1 else "",
+                "unit": unit, "kind": str(unit["document_type_key"]),
+                "pages": [int(n) for n in (unit["page_numbers"] or [unit["page_number"]])]}
+        batch_id = new_batch_id(unit["queue_id"], owner["journey_id"])
         carried = connection.execute(
             text("SELECT 1 FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND batch_id=:b"),
-            {"t": tenant_id, "b": new_batch_id(unit["queue_id"], owner["journey_id"])},
+            {"t": tenant_id, "b": batch_id},
         ).scalar_one_or_none()
-        if carried or owner_holds(connection, tenant_id=tenant_id, holder_id=holder["journey_id"],
-                                  owner_id=owner["journey_id"], chassis=chassis, unit=unit, ever=True):
+        if carried:
+            refused = connection.execute(
+                text(_REFUSED_SQL.format(swept=swept_pending_sql("q"))),
+                {"t": tenant_id, "j": owner["journey_id"], "b": batch_id},
+            ).scalars().all() if scan_confirmed else []
+            for queue_id in refused:
+                items.append({**item, "unit": {**unit, "queue_id": queue_id}, "action": "READ_AGAIN",
+                              "why": "refused for its scan on the owner; a person had confirmed this scan as "
+                                     "good on the holder"})
             continue
-        holder_invoices, _ = _tails(connection, tenant_id, holder["journey_id"])
-        items.append({"holder": holder, "owner": owner, "chassis": chassis,
-                      "holderChassis": next(iter(holder_invoices)) if len(holder_invoices) == 1 else "",
-                      "unit": unit, "kind": str(unit["document_type_key"]), "action": "CARRY",
+        if added or owner_holds(connection, tenant_id=tenant_id, holder_id=holder["journey_id"],
+                                owner_id=owner["journey_id"], chassis=chassis, unit=unit, ever=True):
+            continue
+        items.append({**item, "action": "CARRY",
                       "why": "taken off this booking earlier without being added to the owner, "
-                             "which does not hold this paper",
-                      "pages": [int(n) for n in (unit["page_numbers"] or [unit["page_number"]])]})
+                             "which does not hold this paper"})
     return items
 
 
 def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[dict[str, Any]]:
     """The papers to move for this booking, as holder or as owner: each with its holder, its
     owner, the chassis, the page and what to do -- MOVE, TAKE_OFF (the owner already holds this
-    very paper), CARRY (taken off this booking earlier, the owner does not hold it) or SKIP with
-    why. Nothing is changed."""
+    very paper), CARRY (taken off this booking earlier, the owner does not hold it), READ_AGAIN
+    (carried and refused for a scan a person had confirmed) or SKIP with why. Nothing is changed."""
     from audit_core.uc03_duplicate_booking_detection import _CHASSIS_TAIL
     from audit_core.uc03_p2_file_identity import _edits, names_match
 
@@ -503,6 +529,24 @@ def _carry_out(engine: Engine, tenant_id: str, item: dict[str, Any], *, tag: str
     own = f", whose own vehicle is ...{item['holderChassis']}" if item["holderChassis"] else ""
     why = (f"The {paper} of chassis ...{item['chassis']} was filed on {holder['journey_reference']}{own}: "
            "moved to the booking of that vehicle")
+    if item["action"] == "READ_AGAIN":
+        # As "Send again" on a page refused for its scan does (uc03_p2_api.send_page_again): read
+        # from its stored file, the scan confirmed -- here by the person who confirmed it on the holder.
+        from audit_core.uc03_p2_api import _page_unit, _send_page_again
+
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            refused = _page_unit(connection, tenant_id=tenant_id, journey_id=owner["journey_id"],
+                                 queue_id=UUID(str(unit["queue_id"])))
+            if not str(refused.get("last_error") or "").startswith("DI_QUALITY_"):
+                raise RuntimeError("the page changed since it was listed")
+            _send_page_again(
+                connection, tenant_id=tenant_id, journey_id=owner["journey_id"], unit=refused, template=None,
+                di_type=None, actor_id=ACTOR, role=f"the person who confirmed this scan on {holder['journey_reference']}",
+                swept=True, event_type="PAGE_SENT_AGAIN_QUALITY_CONFIRMED", override_reason=None,
+                correlation_id=f"p2-vehicle-paper:{unit['queue_id']}", quality_confirmed=True)
+        logger.info("p2_vehicle_paper_moved", tenant_id=tenant_id, tag=tag, **_shown(item, "READ_AGAIN"))
+        return "READ_AGAIN"
     outcome = "TAKEN_OFF"
     if item["action"] in ("MOVE", "CARRY"):
         # Under the person who put the page in (product owner 2026-11-24), as a carried page is.
@@ -609,18 +653,23 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
             ).mappings().all()
     now = datetime.now(UTC)
     items: list[dict[str, Any]] = []
-    totals = {"bookings": len(rows), "would_move": 0, "would_take_off": 0, "would_carry": 0, "moved": 0,
-              "taken_off": 0, "carried": 0, "skipped": 0, "failed": 0}
-    would = {"MOVE": "would_move", "TAKE_OFF": "would_take_off", "CARRY": "would_carry"}
-    did = {"MOVED": "moved", "TAKEN_OFF": "taken_off", "CARRIED": "carried"}
+    totals = {"bookings": len(rows), "would_move": 0, "would_take_off": 0, "would_carry": 0,
+              "would_read_again": 0, "moved": 0, "taken_off": 0, "carried": 0, "read_again": 0, "skipped": 0,
+              "failed": 0}
+    would = {"MOVE": "would_move", "TAKE_OFF": "would_take_off", "CARRY": "would_carry",
+             "READ_AGAIN": "would_read_again"}
+    did = {"MOVED": "moved", "TAKEN_OFF": "taken_off", "CARRIED": "carried", "READ_AGAIN": "read_again"}
+    looked_again: set[str] = set()   # holders whose files this run already looked at again
     done: set[str] = set()
     for row in rows:
         try:
             with engine.begin() as connection:
                 set_tenant_context(connection, tenant_id)
                 planned = plan(connection, tenant_id=tenant_id, journey_id=UUID(str(row["journey_id"])))
-        except Exception:
+        except Exception as exc:
             totals["failed"] += 1
+            items.append({"booking": row["journey_reference"], "outcome": "FAILED", "step": "plan",
+                          "why": f"{type(exc).__name__}: {exc}"[:300]})
             logger.warning("vehicle_paper_move_plan_failed", tag=tag, reference=row["journey_reference"],
                            exc_info=True)
             continue
@@ -640,22 +689,32 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
                     outcome = _carry_out(engine, tenant_id, item, tag=tag, now=now)
                     totals[did[outcome]] += 1
                     items.append(_shown(item, outcome))
+                    if outcome in ("MOVED", "TAKEN_OFF"):
+                        looked_again.add(str(item["holder"]["journey_reference"]))
                 except Exception as exc:  # one paper never stops the others
                     totals["failed"] += 1
                     items.append({**_shown(item, "FAILED"), "why": f"{type(exc).__name__}: {exc}"[:300]})
                     logger.warning("vehicle_paper_move_failed", tag=tag, **_shown(item, "FAILED"), exc_info=True)
     if commit:
         # Each booking looked at has its files looked at again: a "more than one vehicle" flag
-        # left by a page that is no longer on it comes off.
+        # left by a page that is no longer on it comes off. Not a holder whose page this run just
+        # moved or took off: its files were looked at with the move, and its own recompute is
+        # queued -- live 3 Dec 2026, a second look here waited on that recompute of
+        # UTK-JP-261031-005 until the statement timeout and was counted as a failure with no
+        # reason on the job row.
         from audit_core.uc03_p2_file_identity import apply_file_identity
 
         for row in rows:
+            if str(row["journey_reference"]) in looked_again:
+                continue
             try:
                 with engine.begin() as connection:
                     set_tenant_context(connection, tenant_id)
                     apply_file_identity(connection, tenant_id=tenant_id, journey_id=UUID(str(row["journey_id"])))
-            except Exception:
+            except Exception as exc:
                 totals["failed"] += 1
+                items.append({"booking": row["journey_reference"], "outcome": "FAILED", "step": "look again",
+                              "why": f"{type(exc).__name__}: {exc}"[:300]})
                 logger.warning("vehicle_paper_move_recompute_failed", tag=tag, reference=row["journey_reference"],
                                exc_info=True)
     found = {str(r["journey_reference"]) for r in rows}
