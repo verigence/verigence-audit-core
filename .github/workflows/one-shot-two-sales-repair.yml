@@ -48,8 +48,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      RUN: '14'
-      MODE: papers-dry-run
+      RUN: '15'
+      MODE: papers
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
@@ -61,7 +61,7 @@ jobs:
       REPAIR_UNDO: ADI-RD-261103-005<ADI-BO-261202-025,ADI-RD-261026-018<ADI-BO-261202-037
       REPAIR_RERUN_REFERENCES: ADI-BO-261203-009,ADI-BO-261203-010
       # Empty for the dry run: every booking whose files show more than one vehicle.
-      REPAIR_PAPER_REFERENCES: UTK-RM-261103-005,ADI-RD-261112-017,UTK-JP-261031-005,UTK-SB-261128-004,ADI-BM-261128-029,ADI-BO-261203-010,UTK-BP-261117-007
+      REPAIR_PAPER_REFERENCES: UTK-RM-261103-005
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
