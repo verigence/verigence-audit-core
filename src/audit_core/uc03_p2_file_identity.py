@@ -316,6 +316,10 @@ class DocumentFacts:
     document_id: str
     doc_type: str
     fields: dict[str, list[Any]] = field(default_factory=dict)
+    # Taken off the booking (its evidence VOIDED: a page removed, or moved to another booking):
+    # it still says whose file it was, but it names no car of this booking (3 Dec 2026: the RTO
+    # receipt moved from ADI-BO-261203-010 kept that booking flagged "more than one vehicle").
+    removed: bool = False
 
 
 @dataclass
@@ -853,7 +857,7 @@ def _sale_facts(file: FileFacts) -> _SaleFacts:
                 found = _otf_key(value)
                 if found:
                     out.otfs.setdefault(*found)
-        if doc.doc_type in _SALE_VEHICLE_DOCUMENTS:
+        if doc.doc_type in _SALE_VEHICLE_DOCUMENTS and not doc.removed:
             for value in _strings(doc.fields.get("chassis_number", []) + doc.fields.get("vin_number", [])):
                 key = _vehicle_key(value)
                 if key:
@@ -1020,7 +1024,7 @@ def _unit_vehicles(files: list[FileFacts]) -> list[str]:
     out: list[str] = []
     for f in files:
         for doc in f.documents:
-            if doc.doc_type in _VEHICLE_DOCUMENTS:
+            if doc.doc_type in _VEHICLE_DOCUMENTS and not doc.removed:
                 for value in _strings(doc.fields.get("chassis_number", []) + doc.fields.get("vin_number", [])):
                     key = _vehicle_key(value)
                     if key and not any(_same_vehicle(key, v) for v in out):
@@ -1071,7 +1075,8 @@ def load_files(connection: Connection, *, tenant_id: str, journey_id: UUID) -> t
     facts = connection.execute(
         text(
             """
-            SELECT DISTINCT q.batch_id, e.di_document_id, e.document_type_key, f.field_key, f.effective_value
+            SELECT DISTINCT q.batch_id, e.di_document_id, e.document_type_key, f.field_key, f.effective_value,
+                   (e.association_status = 'VOIDED') AS removed
             FROM auditcore.p2_document_queue q
             JOIN auditcore.evidence e
               ON e.tenant_id=q.tenant_id AND e.journey_id=q.journey_id AND e.di_document_id=q.di_document_id
@@ -1091,7 +1096,8 @@ def load_files(connection: Connection, *, tenant_id: str, journey_id: UUID) -> t
         key = (batch_id, str(r["di_document_id"]))
         doc = documents.get(key)
         if doc is None:
-            doc = documents[key] = DocumentFacts(str(r["di_document_id"]), str(r["document_type_key"] or ""))
+            doc = documents[key] = DocumentFacts(str(r["di_document_id"]), str(r["document_type_key"] or ""),
+                                                 removed=bool(r["removed"]))
             files[batch_id].documents.append(doc)
         doc.fields.setdefault(str(r["field_key"]), []).append(r["effective_value"])
     return list(files.values()), recorded
@@ -1670,6 +1676,14 @@ def apply_file_identity(connection: Connection, *, tenant_id: str, journey_id: U
         logger.info("p2_file_identity_decided", tenant_id=tenant_id, journey_id=str(journey_id), batch_id=batch_id,
                     status=d.status, reason_code=d.reason_code, person=d.person_name, masked_pan=d.masked_pan,
                     customer=decision.customer_name, enforce=enforce)
+    if enforce and any(c.get("check") == "MULTIPLE_VEHICLES" for c in decision.checks):
+        # A paper of another booking's vehicle among this booking's files goes to that booking
+        # by itself (3 Dec 2026, uc03_vehicle_paper_move): asked for here when the files show
+        # more than one vehicle. A misread chassis is on no other booking: nothing is asked for.
+        from audit_core.uc03_vehicle_paper_move import request_move
+
+        summary["vehicle_paper_move_asked"] = request_move(
+            connection, tenant_id=tenant_id, holder_journey_id=journey_id)
     target = decision.foreign() if enforce else []
     if not target and not _applied_before(connection, tenant_id=tenant_id, journey_id=journey_id):
         return summary

@@ -136,6 +136,116 @@ def test_when_more_of_the_holders_papers_print_the_other_chassis_the_team_lead_d
     assert _documents(s, case["holder"])["rto_challan"] == ["ACTIVE"] and not _carried(s, case["owner"])
 
 
+def _customer(s, journey: P2Journey, name: str) -> None:  # noqa: F811
+    _sql(s, "INSERT INTO auditcore.p2_journey_file_identity (tenant_id, journey_id, customer_name) "
+            "VALUES (:t, :j, :n) ON CONFLICT (tenant_id, journey_id) DO UPDATE SET customer_name=EXCLUDED.customer_name",
+         j=journey.journey_id, n=name)
+
+
+def _named(s, journey: P2Journey, kind: str, chassis: str, field: str, name: str) -> None:  # noqa: F811
+    from p2_support import add_extracted_field
+
+    unit = _paper(s, journey, kind, chassis)
+    document = _sql(s, "SELECT di_document_id FROM auditcore.p2_document_queue WHERE tenant_id=:t AND queue_id=:q",
+                    q=unit)[0]["di_document_id"]
+    add_extracted_field(journey, di_document_id=document, field_key=field, value=name, document_type=kind)
+
+
+def _named_insurance(s, journey: P2Journey, chassis: str, insured: str) -> None:  # noqa: F811
+    _named(s, journey, "insurance_cover", chassis, "insured_name", insured)
+
+
+def test_a_paper_in_the_holders_customers_name_for_another_customers_vehicle_is_not_moved(s):  # noqa: F811
+    """An insurance cover naming this booking's customer for a vehicle invoiced to another
+    customer is not a filing slip: the Team Lead looks at it."""
+    case = _two_vehicles(s, paper_chassis=SECOND)  # the RTO receipt is the holder's own this time
+    _customer(s, case["holder"], "ASHA DAS")
+    _customer(s, case["owner"], "RAVI KUMAR NAYAK")
+    _named_insurance(s, case["holder"], FIRST, "MRS ASHA DAS")
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["skipped"]) == (0, 1) and "not a filing slip" in out["items"][0]["why"]
+    assert _documents(s, case["holder"])["insurance_cover"] == ["ACTIVE"] and not _carried(s, case["owner"])
+
+
+def test_a_paper_in_the_owners_name_filed_with_another_customer_is_moved(s):  # noqa: F811
+    case = _two_vehicles(s, paper_chassis=SECOND)
+    _customer(s, case["holder"], "ASHA DAS")
+    _customer(s, case["owner"], "RAVI KUMAR NAYAK")
+    _named_insurance(s, case["holder"], FIRST, "RAVI KUMAR NAYAK")
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["skipped"]) == (1, 0)
+    assert _documents(s, case["holder"])["insurance_cover"] == ["VOIDED"] and len(_carried(s, case["owner"])) == 1
+
+
+def test_every_kind_of_vehicle_paper_is_handled_and_a_misread_is_left_alone(s):  # noqa: F811
+    """Live 3 Dec 2026: a neighbour's gate pass the neighbour also holds (ADI-RD-261112-017), an
+    accessory invoice in the other customer's name (UTK-JP-261031-005), a bank approval letter in
+    this customer's own name for another customer's vehicle (UTK-SA-261031-005) -- and 176 of 182
+    odd chassis readings that are on no other booking: misreads."""
+    case = _two_vehicles(s, paper_chassis=SECOND)       # its RTO receipt is its own
+    holder, owner = case["holder"], case["owner"]
+    _customer(s, holder, "ASHA DAS")
+    _customer(s, owner, "RAVI KUMAR NAYAK")
+    for kind in ("insurance_cover", "vehicle_rc"):        # most of its papers are its own vehicle's
+        _paper(s, holder, kind, SECOND)
+    _paper(s, owner, "gate_pass", FIRST)
+    _paper(s, holder, "gate_pass", FIRST)                                             # the owner holds its own
+    _named(s, holder, "accessory_invoice_dms", FIRST, "buyer_name", "RAVI KUMAR NAYAK")  # the owner's, a stray page
+    _named(s, holder, "bank_approval_letter", FIRST, "finance_applicant_name", "ASHA DAS")  # not a filing slip
+    _paper(s, holder, "form_21", "MA1ZZ2ZXT6K2289S")                                  # its own, one character misread
+    _paper(s, holder, "delivery_order_cover", "MA1ZZ2ZXT6Q90417")                     # on no other booking
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert {(i["paper"], i["outcome"]) for i in out["items"]} == {
+        ("gate_pass", "TAKEN_OFF"), ("accessory_invoice_dms", "MOVED"), ("bank_approval_letter", "SKIPPED")}
+    assert (out["moved"], out["taken_off"], out["skipped"], out["failed"]) == (1, 1, 1, 0)
+    after = _documents(s, holder)
+    assert after["gate_pass"] == ["VOIDED"] and after["accessory_invoice_dms"] == ["VOIDED"]
+    assert after["bank_approval_letter"] == ["ACTIVE"]
+    assert after["form_21"] == ["ACTIVE"] and after["delivery_order_cover"] == ["ACTIVE"]
+    assert after["customer_invoice_dms"] == ["ACTIVE"] and after["rto_challan"] == ["ACTIVE"]
+    assert after["insurance_cover"] == ["ACTIVE"] and after["vehicle_rc"] == ["ACTIVE"]
+    assert [u["original_filename"].split(" from ")[0] for u in _carried(s, owner)] == ["accessory_invoice_dms"]
+
+
+def test_a_booking_with_no_invoice_of_its_own_is_never_a_holder_or_an_owner(s):  # noqa: F811
+    """Whose vehicle a booking is, only its invoice says."""
+    owner = s.journey
+    _paper(s, owner, "insurance_cover", FIRST)           # no invoice on it yet
+    bulk_id = bu._drop(s, {"ASHA TRAVELS-3695.pdf": b"%PDF second vehicle"})
+    bu._run_upload(s, bulk_id)
+    holder = P2Journey(**{**owner.__dict__, "journey_id": bu._files(s, bulk_id)[0]["journey_id"]})
+    _paper(s, holder, "customer_invoice_dms", SECOND)
+    _paper(s, holder, "rto_challan", FIRST)
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit",
+                                 [_reference(s, holder.journey_id), _reference(s, owner.journey_id)])
+    assert out["items"] == [] and _documents(s, holder)["rto_challan"] == ["ACTIVE"]
+
+
+def test_the_holders_own_recompute_asks_for_the_move_when_its_files_show_two_vehicles(s, monkeypatch):  # noqa: F811
+    from audit_core.uc03_p2_file_identity import apply_file_identity
+
+    monkeypatch.setenv("P2_FILE_IDENTITY_ENFORCE", "1")
+    case = _two_vehicles(s, paper_chassis=SECOND)
+    _paper(s, case["holder"], "gate_pass", FIRST)        # a kind the duplicate check does not look at
+    bu._identity(case["holder"])                         # its customer is known: its files are judged
+    tenant = s.journey.tenant_id
+    for _ in range(2):
+        with s.journey.engine.begin() as c:
+            set_tenant_context(c, tenant)
+            summary = apply_file_identity(c, tenant_id=tenant, journey_id=case["holder"].journey_id)
+    jobs = _sql(s, "SELECT tag, reports, requested_by FROM auditcore.p2_worker_jobs WHERE job_kind=:k "
+                   "AND tag LIKE :p", k=JOB, p=f"{tenant}:%")
+    assert [(j["tag"], list(j["reports"]), j["requested_by"]) for j in jobs] == [
+        (move_tag(tenant, case["holder_ref"]), [case["holder_ref"]], PLANNER)]   # asked once
+    assert summary["vehicle_paper_move_asked"] is False                          # not again within the half hour
+    checks = "SELECT checks FROM auditcore.p2_journey_file_identity WHERE tenant_id=:t AND journey_id=:j"
+    assert [c["check"] for c in _sql(s, checks, j=case["holder"].journey_id)[0]["checks"]] == ["MULTIPLE_VEHICLES"]
+    out = run_vehicle_paper_move(s.journey.engine, jobs[0]["tag"], list(jobs[0]["reports"]))
+    assert [(i["paper"], i["outcome"]) for i in out["items"]] == [("gate_pass", "MOVED")]
+    # The page is off the booking: its files show one vehicle again.
+    assert _sql(s, checks, j=case["holder"].journey_id)[0]["checks"] == []
+
+
 def test_when_the_owner_already_holds_that_paper_it_is_only_taken_off_the_holder(s):  # noqa: F811
     case = _two_vehicles(s)
     _paper(s, case["owner"], "rto_challan", FIRST)

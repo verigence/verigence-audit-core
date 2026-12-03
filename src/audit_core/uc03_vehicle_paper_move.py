@@ -9,20 +9,26 @@ it -- the system is (and 2026-11-17: PCs' filing can't be relied on; it is for t
 handle).
 
 What is moved
-A paper is moved only when all of this holds (``uc03_duplicate_booking_detection.other_vehicle_paper``
-finds the pair; the rest is checked here):
+A paper is moved only when all of this holds:
 - the booking holding it (the holder) has its own vehicle: its vehicle invoice prints one chassis;
-- the paper -- an insurance cover, an RC or an RTO receipt, in use on the holder -- prints another
-  chassis, which is the one chassis on the vehicle invoice of one other booking of the same
-  dealership (the owner);
+- the paper -- an insurance cover, RC, RTO receipt, gate pass, accessory invoice, Form 21,
+  delivery order or bank approval letter in use on the holder (never an invoice, never the
+  ledger, which can list several cars) -- prints another chassis, which is the one chassis on
+  the vehicle invoice of one other booking of the same dealership (the owner);
 - the two chassis are clearly two vehicles: more than ``_MISREAD_EDITS`` characters apart. Stock
   of one dealership runs in near-consecutive chassis numbers, so a chassis one or two characters
-  from the holder's own can be the holder's own paper misread: that stays with the Team Lead
-  (the finding says which paper);
-- the holder's own chassis is on at least as many of its vehicle papers (invoice, insurance, RC,
-  RTO receipt) as the other chassis is: when more of its papers print the other chassis, it is
-  not clear which paper is the stray one, and the Team Lead decides;
+  from the holder's own can be the holder's own paper misread. Measured on the live Project,
+  3 Dec 2026: of 182 chassis readings that differ from their booking's invoice, 176 are on no
+  other booking at all -- misreads -- and are never touched;
+- the holder's own chassis is on at least as many of its vehicle papers as the other chassis is:
+  when more of its papers print the other chassis, it is not clear which paper is the stray one;
+- the paper is not in the holder's customer's name while the owner is another customer. Live:
+  UTK-SA-261031-005 holds a bank approval letter in its own customer's name for a chassis
+  invoiced to another customer -- not a page in the wrong file but a paper for the wrong
+  vehicle, which the Team Lead must see; and UTK-JP-261031-005 holds an accessory invoice in the
+  owner's customer's name -- a stray page, moved;
 - neither booking is cancelled, a duplicate or review-complete, and the paper's page is read.
+Whatever is not moved stays as it is, with the reason on the job row.
 
 How
 - The stored page goes to the owner as an upload of its own, byte for byte, and is read there
@@ -41,9 +47,13 @@ How
 Worker job ``VEHICLE_PAPER_MOVE``: tag ``<tenant_id>:<label>``; reports the references of the
 bookings to look at (as holder or as owner), or none for every booking whose files show more than
 one vehicle. A DRY RUN (what it would move, nothing changed) unless the label ends with
-"-commit". The duplicate check asks for it by itself for the booking it has just found holding
-such a paper (``request_move``); that job runs with no dry run before it
+"-commit". The system asks for it by itself (``request_move``) for the booking holding such a
+paper: from the duplicate check, which sees an insurance cover, RC or RTO receipt from either
+booking's side, and from the holder's own file identity recompute when its files show more than
+one vehicle (every kind of paper above). That job runs with no dry run before it
 (uc03_p2_worker.dry_run_missing): nobody is there to read one, and what it may do is fixed above.
+A paper of another kind whose owner's invoice arrives after the holder was last looked at waits
+for the holder's next recompute.
 """
 from __future__ import annotations
 
@@ -66,7 +76,14 @@ _LABEL = "vehicle-paper-"
 # A chassis this close to the holder's own can be the holder's own paper misread.
 _MISREAD_EDITS = 2
 _REASK_MINUTES = 30
-_PAPER_NAMES = {"rto_challan": "RTO receipt", "insurance_cover": "insurance cover", "vehicle_rc": "RC"}
+_PAPER_NAMES = {"rto_challan": "RTO receipt", "insurance_cover": "insurance cover", "vehicle_rc": "RC",
+                "gate_pass": "gate pass", "accessory_invoice_dms": "accessory invoice",
+                "accessory_invoice_tally": "accessory invoice", "form_21": "Form 21",
+                "delivery_order_cover": "delivery order", "bank_approval_letter": "bank approval letter"}
+# The papers of a sold vehicle that can be moved: never an invoice (it says whose vehicle it is)
+# and never the ledger (it can list several cars).
+PAPERS = tuple(_PAPER_NAMES)
+_INVOICES = ("customer_invoice_dms", "tax_invoice_tally")
 
 _HOLDER_UNITS_SQL = """
     SELECT DISTINCT ON (q.queue_id) e.evidence_id, e.document_type_key, q.queue_id, q.batch_id, q.unit_kind,
@@ -94,9 +111,20 @@ _SUPPORT_SQL = """
      AND f.field_key IN ('chassis_number', 'vin_number')
      AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
     WHERE e.tenant_id = :t AND e.journey_id = :j AND e.association_status = 'ACTIVE'
-      AND e.document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally', 'insurance_cover', 'vehicle_rc',
-                                  'rto_challan')
+      AND e.document_type_key = ANY(:kinds)
     GROUP BY 1
+"""
+# The person a paper names (an RTO receipt names none that is read).
+_PAPER_NAME_SQL = """
+    SELECT f.effective_value #>> '{}'
+    FROM auditcore.journey_document_extracted_fields f
+    WHERE f.tenant_id = :t AND f.journey_id = :j AND f.di_document_id = :d
+      AND f.field_key IN ('insured_name', 'owner_name', 'finance_applicant_name', 'buyer_name', 'customer_name')
+      AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
+    LIMIT 1
+"""
+_CUSTOMER_SQL = """
+    SELECT customer_name FROM auditcore.p2_journey_file_identity WHERE tenant_id = :t AND journey_id = :j
 """
 _OWNER_HOLDS_SQL = """
     SELECT EXISTS (
@@ -144,87 +172,134 @@ def _journey(connection: Connection, tenant_id: str, *, journey_id: UUID | None 
     return dict(row) if row else None
 
 
-def _pairs(connection: Connection, tenant_id: str, journey_id: UUID) -> list[tuple[UUID, str]]:
-    """The other bookings of the dealership that carry one of this booking's chassis, each with
-    that chassis (its last characters, as the duplicate check compares them)."""
+_TAILS_SQL = """
+    SELECT DISTINCT e.document_type_key AS kind,
+           right(upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')), :tail) AS chassis
+    FROM auditcore.evidence e
+    JOIN auditcore.journey_document_extracted_fields f
+      ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
+     AND f.field_key IN ('chassis_number', 'vin_number')
+     AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
+    WHERE e.tenant_id = :t AND e.journey_id = :j AND e.association_status = 'ACTIVE'
+      AND e.document_type_key = ANY(:kinds)
+"""
+
+
+def _tails(connection: Connection, tenant_id: str, journey_id: UUID) -> tuple[set[str], set[str]]:
+    """(the chassis on the booking's vehicle invoices, the chassis on its other vehicle papers),
+    by their last characters as the duplicate check compares them."""
     from audit_core.uc03_duplicate_booking_detection import (
         _CHASSIS_TAIL,
-        _SHARED_NUMBERS_SQL,
-        _booking_numbers,
         _usable_number,
     )
 
-    own = _booking_numbers(connection, tenant_id=tenant_id, journey_id=journey_id)
-    if not own["C"]:
-        return []
+    invoices: set[str] = set()
+    papers: set[str] = set()
+    for row in connection.execute(
+            text(_TAILS_SQL), {"t": tenant_id, "j": journey_id, "tail": _CHASSIS_TAIL,
+                               "kinds": [*_INVOICES, *PAPERS]}).mappings().all():
+        chassis = str(row["chassis"] or "")
+        if len(chassis) == _CHASSIS_TAIL and _usable_number("C", chassis):
+            (invoices if row["kind"] in _INVOICES else papers).add(chassis)
+    return invoices, papers
+
+
+def _pairs(connection: Connection, tenant_id: str, journey_id: UUID) -> list[tuple[UUID, UUID, str]]:
+    """(holder, owner, chassis) for this booking with each other booking of the dealership that
+    carries one of its chassis on a vehicle invoice, insurance cover, RC or RTO receipt (the
+    indexed lookup of the duplicate check, migration 0270): this booking as the holder of a
+    paper of that booking's vehicle, or as the owner of a paper that booking holds."""
+    from audit_core.uc03_duplicate_booking_detection import (
+        _CHASSIS_TAIL,
+        _SHARED_NUMBERS_SQL,
+    )
+
+    invoices, papers = _tails(connection, tenant_id, journey_id)
+    if len(invoices) != 1:
+        return []  # no vehicle of its own by its invoice: nothing can be told
+    own = next(iter(invoices))
     dealer_id = connection.execute(
         text("SELECT dealer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
         {"t": tenant_id, "j": journey_id},
     ).scalar_one_or_none()
     rows = connection.execute(
         text(_SHARED_NUMBERS_SQL),
-        {"tenant_id": tenant_id, "journey_id": journey_id, "dealer_id": dealer_id, "chassis": sorted(own["C"]),
-         "bookings": [], "receipts": []},
+        {"tenant_id": tenant_id, "journey_id": journey_id, "dealer_id": dealer_id,
+         "chassis": sorted({own} | papers), "bookings": [], "receipts": []},
     ).mappings().all()
-    out: set[tuple[UUID, str]] = set()
+    out: set[tuple[UUID, UUID, str]] = set()
     for row in rows:
-        number = str(row["number"] or "")
-        if row["kind"] == "C" and _usable_number("C", number):
-            out.add((UUID(str(row["journey_id"])), number[-_CHASSIS_TAIL:]))
-    return sorted(out, key=lambda p: (str(p[0]), p[1]))
+        chassis = str(row["number"] or "")[-_CHASSIS_TAIL:]
+        other = UUID(str(row["journey_id"]))
+        if row["kind"] != "C":
+            continue
+        if chassis == own:
+            out.add((other, journey_id, chassis))      # that booking may hold a paper of this vehicle
+        elif chassis in papers:
+            out.add((journey_id, other, chassis))      # this booking holds a paper of that chassis
+    return sorted(out, key=lambda p: (str(p[0]), str(p[1]), p[2]))
 
 
 def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[dict[str, Any]]:
     """The papers to move for this booking, as holder or as owner: each with its holder, its
     owner, the chassis, the page and what to do -- MOVE, TAKE_OFF (the owner already holds that
     paper of that chassis) or SKIP with why. Nothing is changed."""
-    from audit_core.uc03_duplicate_booking_detection import (
-        _CHASSIS_TAIL,
-        other_vehicle_paper,
-    )
-    from audit_core.uc03_p2_file_identity import _edits
+    from audit_core.uc03_duplicate_booking_detection import _CHASSIS_TAIL
+    from audit_core.uc03_p2_file_identity import _edits, names_match
 
     items: list[dict[str, Any]] = []
     seen: set[UUID] = set()
-    for other_id, chassis in _pairs(connection, tenant_id, journey_id):
-        found = other_vehicle_paper(connection, tenant_id=tenant_id, journey_id=journey_id,
-                                    other_journey_id=other_id, chassis=chassis)
-        if not found:
+    for holder_id, owner_id, chassis in _pairs(connection, tenant_id, UUID(str(journey_id))):
+        holder_invoices, _ = _tails(connection, tenant_id, holder_id)
+        owner_invoices, _ = _tails(connection, tenant_id, owner_id)
+        # Each has one vehicle of its own by its invoice, the two differ, and the chassis is the owner's.
+        if len(holder_invoices) != 1 or owner_invoices != {chassis} or holder_invoices == owner_invoices:
             continue
-        holder = _journey(connection, tenant_id, journey_id=found["holder"])
-        owner = _journey(connection, tenant_id, journey_id=found["owner"])
-        if holder is None or owner is None:
+        holder_chassis = next(iter(holder_invoices))
+        holder = _journey(connection, tenant_id, journey_id=holder_id)
+        owner = _journey(connection, tenant_id, journey_id=owner_id)
+        if holder is None or owner is None or holder["dealer_id"] != owner["dealer_id"]:
+            continue
+        units = connection.execute(
+            text(_HOLDER_UNITS_SQL),
+            {"t": tenant_id, "j": holder_id, "kinds": list(PAPERS), "tail": _CHASSIS_TAIL, "chassis": chassis},
+        ).mappings().all()
+        if not units:
             continue
         why = None
         if holder["settled"] or owner["settled"]:
             why = "a booking of the two is cancelled, a duplicate or review-complete"
-        elif _edits(chassis, str(found["holderChassis"]), _MISREAD_EDITS + 1) <= _MISREAD_EDITS:
+        elif _edits(chassis, holder_chassis, _MISREAD_EDITS + 1) <= _MISREAD_EDITS:
             why = (f"chassis ...{chassis} is {_MISREAD_EDITS} characters or fewer from the holder's own "
-                   f"(...{found['holderChassis']}): it can be the holder's own paper misread")
+                   f"(...{holder_chassis}): it can be the holder's own paper misread")
         else:
             support = {str(r["chassis"]): int(r["papers"]) for r in connection.execute(
-                text(_SUPPORT_SQL), {"t": tenant_id, "j": holder["journey_id"], "tail": _CHASSIS_TAIL},
-            ).mappings().all()}
-            if support.get(chassis, 0) > support.get(str(found["holderChassis"]), 0):
+                text(_SUPPORT_SQL), {"t": tenant_id, "j": holder_id, "tail": _CHASSIS_TAIL,
+                                     "kinds": [*_INVOICES, *PAPERS]}).mappings().all()}
+            if support.get(chassis, 0) > support.get(holder_chassis, 0):
                 why = (f"more of the holder's vehicle papers print ...{chassis} ({support.get(chassis, 0)}) than "
-                       f"its own ...{found['holderChassis']} ({support.get(str(found['holderChassis']), 0)}): "
+                       f"its own ...{holder_chassis} ({support.get(holder_chassis, 0)}): "
                        "not clear which paper is the stray one")
-        units = connection.execute(
-            text(_HOLDER_UNITS_SQL),
-            {"t": tenant_id, "j": holder["journey_id"], "kinds": list(found["papers"]), "tail": _CHASSIS_TAIL,
-             "chassis": chassis},
-        ).mappings().all()
+        customers = [connection.execute(text(_CUSTOMER_SQL), {"t": tenant_id, "j": j}).scalar_one_or_none()
+                     for j in (holder_id, owner_id)]
         for unit in units:
             if unit["queue_id"] in seen:
                 continue
             seen.add(unit["queue_id"])
-            item = {"holder": holder, "owner": owner, "chassis": chassis, "holderChassis": found["holderChassis"],
+            item = {"holder": holder, "owner": owner, "chassis": chassis, "holderChassis": holder_chassis,
                     "unit": dict(unit), "kind": str(unit["document_type_key"]),
                     "pages": [int(p) for p in (unit["page_numbers"] or [unit["page_number"]])]}
-            if why:
+            named = None if why else connection.execute(
+                text(_PAPER_NAME_SQL), {"t": tenant_id, "j": holder_id, "d": unit["di_document_id"]},
+            ).scalar_one_or_none()
+            if (named and customers[0] and not names_match(customers[0], customers[1])
+                    and names_match(named, customers[0]) and not names_match(named, customers[1])):
+                item.update(action="SKIP", why="the paper is in the holder's customer's name and the vehicle is "
+                                               "another customer's: not a filing slip")
+            elif why:
                 item.update(action="SKIP", why=why)
             elif connection.execute(
-                    text(_OWNER_HOLDS_SQL), {"t": tenant_id, "j": owner["journey_id"], "tail": _CHASSIS_TAIL,
+                    text(_OWNER_HOLDS_SQL), {"t": tenant_id, "j": owner_id, "tail": _CHASSIS_TAIL,
                                              "chassis": chassis, "kind": unit["document_type_key"]}).scalar_one():
                 item.update(action="TAKE_OFF", why="the owner already holds that paper of that chassis")
             else:
@@ -273,6 +348,11 @@ def _carry_out(engine: Engine, tenant_id: str, item: dict[str, Any], *, tag: str
         )
         for journey in (holder, owner):
             note_facts_changed(connection, tenant_id=tenant_id, journey_id=journey["journey_id"], reason=EVENT)
+        # The holder's files are looked at again now, so "more than one vehicle" comes off it
+        # (the owner's are when the page is read there).
+        from audit_core.uc03_p2_file_identity import apply_file_identity
+
+        apply_file_identity(connection, tenant_id=tenant_id, journey_id=holder["journey_id"])
     logger.info("p2_vehicle_paper_moved", tenant_id=tenant_id, tag=tag, **_shown(item, outcome))
     return outcome
 
@@ -369,6 +449,20 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
                     totals["failed"] += 1
                     items.append({**_shown(item, "FAILED"), "why": f"{type(exc).__name__}: {exc}"[:300]})
                     logger.warning("vehicle_paper_move_failed", tag=tag, **_shown(item, "FAILED"), exc_info=True)
+    if commit:
+        # Each booking looked at has its files looked at again: a "more than one vehicle" flag
+        # left by a page that is no longer on it comes off.
+        from audit_core.uc03_p2_file_identity import apply_file_identity
+
+        for row in rows:
+            try:
+                with engine.begin() as connection:
+                    set_tenant_context(connection, tenant_id)
+                    apply_file_identity(connection, tenant_id=tenant_id, journey_id=UUID(str(row["journey_id"])))
+            except Exception:
+                totals["failed"] += 1
+                logger.warning("vehicle_paper_move_recompute_failed", tag=tag, reference=row["journey_reference"],
+                               exc_info=True)
     found = {str(r["journey_reference"]) for r in rows}
     result = {"commit": commit, **totals, "notFound": [r for r in references if r not in found], "items": items}
     logger.info("vehicle_paper_move_finished", tag=tag, tenant_id=tenant_id, commit=commit, **totals)
