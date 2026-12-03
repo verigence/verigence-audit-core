@@ -17,7 +17,7 @@ from sqlalchemy import create_engine, event, text
 from audit_core import uc03_duplicate_booking_detection as dbd
 from audit_core import uc03_p2_journey_views as views
 from audit_core.db import set_tenant_context
-from audit_core.task_manager import _known_names
+from audit_core.task_manager import known_names
 from audit_core.uc03_p2_upload_kind import upload_days
 
 SCAN = re.compile(r"(Seq Scan|Index Only Scan|Index Scan|Bitmap Index Scan|Bitmap Heap Scan|CTE Scan|Function Scan)"
@@ -94,7 +94,7 @@ def main() -> None:
 
             # 3. the names of people
             seen.clear()
-            _known_names(c, tenant_id=tenant)
+            known_names(c, tenant_id=tenant)
             for statement, params in list(seen)[:1]:
                 plan_of(c, "names of people", statement, params)
 
