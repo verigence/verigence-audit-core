@@ -35,14 +35,27 @@ How
   like any upload (uc03_duplicate_merge._copy_unit). It is read once more, on purpose: a
   document's reading belongs to one booking only (evidence is unique per Document Intelligence
   document), and the holder keeps its record of the page, voided -- so the reading cannot be
-  moved as it is when a whole duplicate booking is deleted. When the owner already holds that
-  kind of paper printing the same chassis, nothing is added there.
+  moved as it is when a whole duplicate booking is deleted.
+- Nothing is added to the owner only when it already holds that very paper: the same page (its
+  fingerprint), or a paper of the same kind and chassis carrying the same number of its own --
+  what tells one paper of a kind from another of the same vehicle (``_PAPER_IDENTITY``: the
+  invoice, policy, receipt, delivery order or sanction letter number, a gate pass's delivery
+  date) -- and none that differs. The same kind and chassis alone is not the same paper:
+  a vehicle has several accessory invoices and several RTO receipts. Found 3 Dec 2026 on the
+  dry run for UTK-JP-261031-005 (an accessory invoice of another number and amount than the one
+  its owner holds), and checking back, UTK-RM-261103-005: its RTO receipt had been taken off
+  that afternoon as "the owner already holds it", while the owner held another receipt of that
+  vehicle (another number, date and amount). Where nothing tells, the paper is moved: moving is
+  never a loss, taking off can be.
+- A page this job took off a booking without adding it to the owner, which the owner does not
+  hold, is carried to the owner (CARRY): the wrong take-off above is put right by the same job.
 - The page is then taken off the holder (uc03_p2_page_removal.take_page_off_journey): its
   document is voided there, never deleted; the stored file is not touched.
 - Both bookings' histories say what moved, from where, to where and why; both bookings' checks
   run again, so the finding closes by itself and the holder shows the paper it now lacks.
-- Idempotent: the upload on the owner is fixed per page, and a page already off the holder is
-  not found again.
+- Idempotent: the upload on the owner is fixed per page (a page carried once is not carried
+  again, also not after someone removes it there), and a page already off the holder is not
+  taken off again.
 
 Worker job ``VEHICLE_PAPER_MOVE``: tag ``<tenant_id>:<label>``; reports the references of the
 bookings to look at (as holder or as owner), or none for every booking whose files show more than
@@ -57,6 +70,7 @@ for the holder's next recompute.
 """
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -87,7 +101,7 @@ _INVOICES = ("customer_invoice_dms", "tax_invoice_tally")
 
 _HOLDER_UNITS_SQL = """
     SELECT DISTINCT ON (q.queue_id) e.evidence_id, e.document_type_key, q.queue_id, q.batch_id, q.unit_kind,
-           q.page_number, q.page_numbers, q.page_object_key, q.di_document_id, b.original_filename,
+           q.page_number, q.page_numbers, q.page_object_key, q.page_sha256, q.di_document_id, b.original_filename,
            b.content_type, b.uploaded_by_actor_id
     FROM auditcore.evidence e
     JOIN auditcore.journey_document_extracted_fields f
@@ -126,15 +140,66 @@ _PAPER_NAME_SQL = """
 _CUSTOMER_SQL = """
     SELECT customer_name FROM auditcore.p2_journey_file_identity WHERE tenant_id = :t AND journey_id = :j
 """
-_OWNER_HOLDS_SQL = """
-    SELECT EXISTS (
-        SELECT 1 FROM auditcore.evidence e
-        JOIN auditcore.journey_document_extracted_fields f
-          ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
-         AND f.field_key IN ('chassis_number', 'vin_number')
-         AND right(upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')), :tail) = :chassis
-        WHERE e.tenant_id = :t AND e.journey_id = :j AND e.association_status = 'ACTIVE'
-          AND e.document_type_key = :kind)
+# What tells one paper of a kind from another of the same vehicle (the field keys read on the
+# live Project's papers, 3 Dec 2026). Never the registration number on a paper that a vehicle
+# has several of: it names the vehicle, as the chassis does, not the paper.
+_PAPER_IDENTITY: dict[str, tuple[str, ...]] = {
+    "accessory_invoice_dms": ("invoice_number",),
+    "accessory_invoice_tally": ("invoice_number",),
+    "insurance_cover": ("policy_number",),
+    "rto_challan": ("receipt_number",),
+    "gate_pass": ("delivery_date", "receipt_number"),
+    "delivery_order_cover": ("delivery_order_number",),
+    "form_21": ("certificate_number", "invoice_number"),
+    "vehicle_rc": ("vehicle_registration_number", "registration_date"),
+    "bank_approval_letter": ("finance_sanction_letter_number", "finance_application_number"),
+}
+# Two numbers printed as one ("OR2D.../OR2611...", an RTO receipt): each part long enough to
+# be a number of its own. A policy number's own strokes ("2311/1234/00") are not parts.
+_PART_LENGTH = 10
+# Letters a reading takes for digits and back. Live: one accessory invoice of UTK-JP-261101-001 is
+# read "C1R27A00000154" on one reading and "CIR27A00000154" on another. Numbers that run in
+# sequence differ in their digits, never only in these.
+_LOOK_ALIKE = str.maketrans("OIL", "011")
+# The owner's papers -- in use, or (:ever) any it has or had: each with its page's fingerprint and
+# whether it prints the chassis.
+_OWNER_PAPERS_SQL = """
+    SELECT e.di_document_id, e.document_type_key,
+           (SELECT q.page_sha256 FROM auditcore.p2_document_queue q
+            WHERE q.tenant_id = e.tenant_id AND q.journey_id = e.journey_id
+              AND q.di_document_id = e.di_document_id
+            ORDER BY q.updated_at_utc DESC LIMIT 1) AS page_sha256,
+           EXISTS (SELECT 1 FROM auditcore.journey_document_extracted_fields f
+                   WHERE f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id
+                     AND f.di_document_id = e.di_document_id AND f.field_key IN ('chassis_number', 'vin_number')
+                     AND right(upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')), :tail)
+                         = :chassis) AS same_chassis
+    FROM auditcore.evidence e
+    WHERE e.tenant_id = :t AND e.journey_id = :j AND (:ever OR e.association_status = 'ACTIVE')
+"""
+_FIELDS_SQL = """
+    SELECT f.di_document_id, f.field_key, f.effective_value #>> '{}' AS value
+    FROM auditcore.journey_document_extracted_fields f
+    WHERE f.tenant_id = :t AND f.journey_id = :j AND f.di_document_id = ANY(:documents)
+      AND f.field_key = ANY(:keys)
+"""
+# The pages this job took off a booking without adding them to the owner: by the last thing
+# this job did with each page.
+_TAKEN_OFF_SQL = """
+    SELECT * FROM (
+        SELECT DISTINCT ON (q.queue_id) q.queue_id, q.batch_id, q.unit_kind, q.page_number, q.page_numbers,
+               q.page_object_key, q.page_sha256, q.di_document_id, b.original_filename, b.content_type,
+               b.uploaded_by_actor_id, a.details ->> 'documentType' AS document_type_key,
+               a.details ->> 'to' AS owner_reference, a.details ->> 'chassis' AS chassis,
+               a.details ->> 'addedToOwner' AS added
+        FROM auditcore.p2_activity_events a
+        JOIN auditcore.p2_document_queue q
+          ON q.tenant_id = a.tenant_id AND q.journey_id = a.journey_id AND q.queue_id::text = a.subject_id
+         AND q.queue_status = 'CANCELLED' AND q.page_object_key IS NOT NULL
+        JOIN auditcore.p2_upload_batches b ON b.tenant_id = q.tenant_id AND b.batch_id = q.batch_id
+        WHERE a.tenant_id = :t AND a.journey_id = :j AND a.event_type = :event
+        ORDER BY q.queue_id, a.event_id DESC
+    ) last WHERE last.added = 'false'
 """
 _JOURNEY_SQL = """
     SELECT j.journey_id, j.journey_reference, j.created_by_actor_id, j.dealer_id,
@@ -240,10 +305,119 @@ def _pairs(connection: Connection, tenant_id: str, journey_id: UUID) -> list[tup
     return sorted(out, key=lambda p: (str(p[0]), str(p[1]), p[2]))
 
 
+def _number(value: Any) -> frozenset[str]:
+    """A printed number as compared: letters and digits only, look-alike letters as their digits;
+    two long numbers printed as one are two numbers."""
+    parts = [re.sub(r"[^A-Za-z0-9]", "", part).upper().translate(_LOOK_ALIKE)
+             for part in re.split(r"[/,;|]", str(value or ""))]
+    parts = [part for part in parts if part]
+    if len(parts) > 1 and all(len(part) >= _PART_LENGTH for part in parts):
+        return frozenset(parts)
+    whole = "".join(parts)
+    return frozenset({whole}) if whole else frozenset()
+
+
+def _value(key: str, value: Any) -> frozenset[str]:
+    """A date as its day whatever way it is printed ("13-Nov-2026", "2026-11-13"); a number as
+    ``_number``."""
+    if key.endswith("_date"):
+        from audit_core.uc03_p2_dms_dumps import parse_date
+
+        day = parse_date(value)
+        if day is not None:
+            return frozenset({day.isoformat()})
+    return _number(value)
+
+
+def same_paper(kind: str, one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Two readings of one paper: of what tells a paper of this kind from another of the same
+    vehicle (``_PAPER_IDENTITY``), something is read on both and the same, and nothing read on
+    both differs. With nothing read on both, not known to be the same paper."""
+    same = False
+    for key in _PAPER_IDENTITY.get(kind, ()):
+        left, right = _value(key, one.get(key)), _value(key, other.get(key))
+        if not left or not right:
+            continue
+        if not left & right:
+            return False
+        same = True
+    return same
+
+
+def _fields(connection: Connection, tenant_id: str, journey_id: UUID, documents: list[Any],
+            kind: str) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {str(d): {} for d in documents}
+    keys = list(_PAPER_IDENTITY.get(kind, ()))
+    if not documents or not keys:
+        return out
+    for row in connection.execute(
+            text(_FIELDS_SQL), {"t": tenant_id, "j": journey_id, "documents": documents, "keys": keys}).mappings().all():
+        if row["value"]:
+            out[str(row["di_document_id"])][str(row["field_key"])] = row["value"]
+    return out
+
+
+def owner_holds(connection: Connection, *, tenant_id: str, holder_id: UUID, owner_id: UUID, chassis: str,
+                unit: dict[str, Any], ever: bool = False) -> bool:
+    """Whether the owner has this very paper in use (``ever``: has or had it, so a paper someone
+    removed there is not brought back): the same page, or a paper of its kind and chassis that
+    reads as the same paper (``same_paper``)."""
+    from audit_core.uc03_duplicate_booking_detection import _CHASSIS_TAIL
+
+    kind = str(unit["document_type_key"])
+    papers = connection.execute(
+        text(_OWNER_PAPERS_SQL),
+        {"t": tenant_id, "j": owner_id, "tail": _CHASSIS_TAIL, "chassis": chassis, "ever": ever},
+    ).mappings().all()
+    if unit.get("page_sha256") and any(p["page_sha256"] == unit["page_sha256"] for p in papers):
+        return True
+    candidates = [p["di_document_id"] for p in papers if p["document_type_key"] == kind and p["same_chassis"]]
+    if not candidates or unit.get("di_document_id") is None:
+        return False
+    mine = _fields(connection, tenant_id, holder_id, [unit["di_document_id"]], kind)[str(unit["di_document_id"])]
+    theirs = _fields(connection, tenant_id, owner_id, candidates, kind)
+    return any(same_paper(kind, mine, fields) for fields in theirs.values())
+
+
+def _taken_off(connection: Connection, tenant_id: str, holder: dict[str, Any]) -> list[dict[str, Any]]:
+    """CARRY items: the pages this job took off ``holder`` without adding them to the owner,
+    which the owner does not hold and which were never carried to it."""
+    from audit_core.uc03_duplicate_booking_detection import _CHASSIS_TAIL
+    from audit_core.uc03_duplicate_merge import new_batch_id
+
+    items: list[dict[str, Any]] = []
+    for row in connection.execute(
+            text(_TAKEN_OFF_SQL), {"t": tenant_id, "j": holder["journey_id"], "event": EVENT}).mappings().all():
+        unit = dict(row)
+        unit.pop("added")
+        chassis = str(unit.pop("chassis") or "").lstrip(".")[-_CHASSIS_TAIL:]
+        owner = _journey(connection, tenant_id, reference=unit.pop("owner_reference"))
+        if owner is None or owner["settled"] or owner["dealer_id"] != holder["dealer_id"]:
+            continue
+        if _tails(connection, tenant_id, owner["journey_id"])[0] != {chassis}:
+            continue  # the vehicle is no longer the owner's by its invoice
+        carried = connection.execute(
+            text("SELECT 1 FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND batch_id=:b"),
+            {"t": tenant_id, "b": new_batch_id(unit["queue_id"], owner["journey_id"])},
+        ).scalar_one_or_none()
+        if carried or owner_holds(connection, tenant_id=tenant_id, holder_id=holder["journey_id"],
+                                  owner_id=owner["journey_id"], chassis=chassis, unit=unit, ever=True):
+            continue
+        holder_invoices, _ = _tails(connection, tenant_id, holder["journey_id"])
+        items.append({"holder": holder, "owner": owner, "chassis": chassis,
+                      "holderChassis": next(iter(holder_invoices)) if len(holder_invoices) == 1 else "",
+                      "unit": unit, "kind": str(unit["document_type_key"]), "action": "CARRY",
+                      "why": "taken off this booking earlier without being added to the owner, "
+                             "which does not hold this paper",
+                      "pages": [int(n) for n in (unit["page_numbers"] or [unit["page_number"]])]})
+    return items
+
+
 def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[dict[str, Any]]:
     """The papers to move for this booking, as holder or as owner: each with its holder, its
-    owner, the chassis, the page and what to do -- MOVE, TAKE_OFF (the owner already holds that
-    paper of that chassis) or SKIP with why. Nothing is changed."""
+    owner, the chassis, the page and what to do -- MOVE, TAKE_OFF (the owner already holds this
+    very paper), CARRY (taken off this booking earlier, the owner does not hold it) or SKIP with
+    why. Nothing is changed."""
     from audit_core.uc03_duplicate_booking_detection import _CHASSIS_TAIL
     from audit_core.uc03_p2_file_identity import _edits, names_match
 
@@ -298,13 +472,15 @@ def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[di
                                                "another customer's: not a filing slip")
             elif why:
                 item.update(action="SKIP", why=why)
-            elif connection.execute(
-                    text(_OWNER_HOLDS_SQL), {"t": tenant_id, "j": owner_id, "tail": _CHASSIS_TAIL,
-                                             "chassis": chassis, "kind": unit["document_type_key"]}).scalar_one():
-                item.update(action="TAKE_OFF", why="the owner already holds that paper of that chassis")
+            elif owner_holds(connection, tenant_id=tenant_id, holder_id=holder_id, owner_id=owner_id,
+                             chassis=chassis, unit=dict(unit)):
+                item.update(action="TAKE_OFF", why="the owner already holds this very paper")
             else:
                 item.update(action="MOVE")
             items.append(item)
+    me = _journey(connection, tenant_id, journey_id=UUID(str(journey_id)))
+    if me is not None and not me["settled"]:
+        items.extend(i for i in _taken_off(connection, tenant_id, me) if i["unit"]["queue_id"] not in seen)
     return items
 
 
@@ -312,7 +488,7 @@ def _shown(item: dict[str, Any], outcome: str) -> dict[str, Any]:
     """References, the paper's kind, pages and chassis ends only: never a name or a file's name."""
     return {"holder": item["holder"]["journey_reference"], "owner": item["owner"]["journey_reference"],
             "paper": item["kind"], "pages": item["pages"], "chassis": f"...{item['chassis']}",
-            "holderChassis": f"...{item['holderChassis']}", "outcome": outcome,
+            "holderChassis": f"...{item['holderChassis']}" if item["holderChassis"] else None, "outcome": outcome,
             **({"why": item["why"]} if item.get("why") else {})}
 
 
@@ -320,19 +496,36 @@ def _carry_out(engine: Engine, tenant_id: str, item: dict[str, Any], *, tag: str
     """Move one paper (or only take it off the holder). MOVED or TAKEN_OFF."""
     from audit_core.uc03_duplicate_merge import _copy_unit
     from audit_core.uc03_p2_page_removal import take_page_off_journey
-    from audit_core.uc03_p2_runtime import note_facts_changed
+    from audit_core.uc03_p2_runtime import note_facts_changed, record_activity
 
     holder, owner, unit = item["holder"], item["owner"], item["unit"]
     paper = _PAPER_NAMES.get(item["kind"], item["kind"].replace("_", " "))
-    why = (f"The {paper} of chassis ...{item['chassis']} was filed on {holder['journey_reference']}, whose own "
-           f"vehicle is ...{item['holderChassis']}: moved to the booking of that vehicle")
+    own = f", whose own vehicle is ...{item['holderChassis']}" if item["holderChassis"] else ""
+    why = (f"The {paper} of chassis ...{item['chassis']} was filed on {holder['journey_reference']}{own}: "
+           "moved to the booking of that vehicle")
     outcome = "TAKEN_OFF"
-    if item["action"] == "MOVE":
+    if item["action"] in ("MOVE", "CARRY"):
         # Under the person who put the page in (product owner 2026-11-24), as a carried page is.
         target = {**owner, "created_by_actor_id": unit.get("uploaded_by_actor_id") or owner["created_by_actor_id"]}
         source = {"journey_id": holder["journey_id"], "journey_reference": holder["journey_reference"]}
         _copy_unit(engine, tenant_id, target, source, unit, tag=tag, now=now, why=why)  # the same upload on a retry
         outcome = "MOVED"
+    if item["action"] == "CARRY":
+        # Already off the holder: only the owner's facts change.
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            record_activity(
+                connection, tenant_id=tenant_id, journey_id=holder["journey_id"], event_type=EVENT,
+                subject_type="DOCUMENT_PAGE", subject_id=str(unit["queue_id"]),
+                details={"documentType": item["kind"], "pages": item["pages"], "from": holder["journey_reference"],
+                         "to": owner["journey_reference"], "chassis": f"...{item['chassis']}", "by": "Verigence",
+                         "why": f"{why}. It was taken off this booking earlier; the owner did not hold it",
+                         "job": tag, "addedToOwner": True},
+                correlation_id=f"p2-vehicle-paper:{unit['queue_id']}",
+            )
+            note_facts_changed(connection, tenant_id=tenant_id, journey_id=owner["journey_id"], reason=EVENT)
+        logger.info("p2_vehicle_paper_moved", tenant_id=tenant_id, tag=tag, **_shown(item, "CARRIED"))
+        return "CARRIED"
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
         take_page_off_journey(
@@ -416,8 +609,10 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
             ).mappings().all()
     now = datetime.now(UTC)
     items: list[dict[str, Any]] = []
-    totals = {"bookings": len(rows), "would_move": 0, "would_take_off": 0, "moved": 0, "taken_off": 0,
-              "skipped": 0, "failed": 0}
+    totals = {"bookings": len(rows), "would_move": 0, "would_take_off": 0, "would_carry": 0, "moved": 0,
+              "taken_off": 0, "carried": 0, "skipped": 0, "failed": 0}
+    would = {"MOVE": "would_move", "TAKE_OFF": "would_take_off", "CARRY": "would_carry"}
+    did = {"MOVED": "moved", "TAKEN_OFF": "taken_off", "CARRIED": "carried"}
     done: set[str] = set()
     for row in rows:
         try:
@@ -438,12 +633,12 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
                 totals["skipped"] += 1
                 items.append(_shown(item, "SKIPPED"))
             elif not commit:
-                totals["would_move" if item["action"] == "MOVE" else "would_take_off"] += 1
-                items.append(_shown(item, "WOULD_MOVE" if item["action"] == "MOVE" else "WOULD_TAKE_OFF"))
+                totals[would[item["action"]]] += 1
+                items.append(_shown(item, would[item["action"]].upper()))
             else:
                 try:
                     outcome = _carry_out(engine, tenant_id, item, tag=tag, now=now)
-                    totals["taken_off" if outcome == "TAKEN_OFF" else "moved"] += 1
+                    totals[did[outcome]] += 1
                     items.append(_shown(item, outcome))
                 except Exception as exc:  # one paper never stops the others
                     totals["failed"] += 1
@@ -469,4 +664,5 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
     return result
 
 
-__all__ = ["JOB", "PLANNER", "is_system_move_tag", "move_tag", "plan", "request_move", "run_vehicle_paper_move"]
+__all__ = ["JOB", "PLANNER", "is_system_move_tag", "move_tag", "owner_holds", "plan", "request_move",
+           "run_vehicle_paper_move", "same_paper"]
