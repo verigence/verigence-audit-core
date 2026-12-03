@@ -350,7 +350,7 @@ def part_ten() -> None:
                    s.calls, round(s.total_exec_time / 1000) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
                    round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
-            WHERE s.query ~ 'FROM auditcore\\.people_names WHERE actor_id IN' OR s.query ~ '^\\s*WITH up AS'
+            WHERE s.query ~ 'FROM auditcore\\.people_names\\s+WHERE actor_id IN' OR s.query ~ '^\\s*WITH up AS'
                OR (s.query ~ 'DISTINCT ON \\(f\\.journey_id, f\\.di_document_id' AND s.query ~ 'source_canonical_field_id, f\\.source_fact_version')
                OR s.query ~ 'SELECT DISTINCT CAST\\(r\\.journey_id AS text\\) AS journey_id\\s+FROM auditcore\\.p2_dms_dump_rows'
             ORDER BY 2, 1, 3 DESC""")
