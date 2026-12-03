@@ -896,19 +896,15 @@ def _still_reading(connection: Connection, tenant_id: str, journey_id: UUID) -> 
     ).scalar_one())
 
 
-def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
-    """The open booking of the same outlet with the same customer as the journey read for the
-    drop -- PAN and/or Aadhaar (one read on both and never different), and the same model
-    when both are known; None when there is none or the journey has no PAN / Aadhaar read.
-    When the customer has several such bookings, the one this file is known to be of (the same
-    booking number, receipt or VIN: ``booking_identified``), else the earliest. 2026-12-02:
-    the customer of ADI-BO-261202-015 had three open bookings at the outlet; the delivery file
-    of the latest was held next to the earliest, "no OTF in common", and never reached its
-    own."""
+def _open_bookings_of_customer(connection: Connection, *, tenant_id: str,
+                               journey_id: UUID) -> tuple[Any | None, list[Any]]:
+    """The journey read for the drop, and the open bookings of the same outlet with the same
+    customer -- PAN and/or Aadhaar (one read on both and never different), and the same model
+    when both are known -- earliest first. None and nothing when the journey has no PAN /
+    Aadhaar read."""
     from audit_core.uc03_p2_same_file import (
         _SAME_CUSTOMER_SQL,
         _identities,
-        booking_identified,
         same_customer,
         same_model,
         same_outlet,
@@ -916,7 +912,7 @@ def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
 
     me = _identities(connection, tenant_id=tenant_id, journey_ids=[journey_id]).get(journey_id)
     if me is None or not (me.pan or me.aadhaar):
-        return None
+        return me, []
     ids = [UUID(str(v)) for v in connection.execute(
         text(_SAME_CUSTOMER_SQL), {"tenant_id": tenant_id, "journey_id": journey_id, "pan": me.pan,
                                    "aadhaar": me.aadhaar, "mobile": None, "gstin": None, "dealer_id": None},
@@ -930,8 +926,34 @@ def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
         # Another file of the drop still being read is joined only when it came first.
         and (o.journey_id not in busy or o.order_key < me.order_key)
     ]
-    ordered = sorted(candidates, key=lambda o: o.order_key)
+    return me, sorted(candidates, key=lambda o: o.order_key)
+
+
+def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
+    """The open booking of the customer at the outlet that the journey read for the drop may be
+    of (``_open_bookings_of_customer``); None when there is none.
+    When the customer has several such bookings, the one this file is known to be of (the same
+    booking number, receipt or VIN: ``booking_identified``), else the earliest. 2026-12-02:
+    the customer of ADI-BO-261202-015 had three open bookings at the outlet; the delivery file
+    of the latest was held next to the earliest, "no OTF in common", and never reached its
+    own.
+    2026-12-03: never a booking that is the customer's other booking (``two_bookings``: another
+    booking number on each, nothing in common). UTK-SB-261203-002 and -003, two of one
+    customer's three Drive folders, each under its own OTF, were "kept for review next to"
+    the first."""
+    from audit_core.uc03_p2_same_file import booking_identified, two_bookings
+
+    me, ordered = _open_bookings_of_customer(connection, tenant_id=tenant_id, journey_id=journey_id)
+    ordered = [o for o in ordered if not two_bookings(me, o)]
     return next((o for o in ordered if booking_identified(me, o)), ordered[0]) if ordered else None
+
+
+def other_bookings_of_customer(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[str]:
+    """The references of the customer's other open bookings at the outlet (``two_bookings``)."""
+    from audit_core.uc03_p2_same_file import two_bookings
+
+    me, ordered = _open_bookings_of_customer(connection, tenant_id=tenant_id, journey_id=journey_id)
+    return [str(o.reference) for o in ordered if two_bookings(me, o)]
 
 
 def find_booking_by_number(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
@@ -1138,6 +1160,11 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
             if target is not None and me is not None and not unsure and not (
                     booking_identified(me, target)
                     or _folder_numbers(connection, tenant_id, journey_id) & target.booking_refs):
+                # 2026-12-03: not judged against a booking whose booking number is not read yet
+                # while its own pages are still being read: decided at the next settle.
+                if (not overdue and not target.booking_refs
+                        and _still_reading(connection, tenant_id, target.journey_id)):
+                    continue
                 unsure = "no booking reference number (OTF) in common"
             # A read journey that may not be deleted (already closed, or its documents marked
             # reviewed) is not joined: asked before anything is carried, so its pages are not
@@ -1153,6 +1180,13 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
         if target is None or me is None:
             outcome, placed, ref = "NEW_BOOKING", journey_id, me.reference if me else None
             detail = "No open booking of this customer at the outlet: a new booking"
+            if me is not None and not unread:
+                with engine.begin() as connection:
+                    set_tenant_context(connection, tenant_id)
+                    apart = other_bookings_of_customer(connection, tenant_id=tenant_id, journey_id=journey_id)
+                if apart:
+                    detail = (f"A new booking: the customer's other booking{'s' if len(apart) > 1 else ''} "
+                              f"({', '.join(apart)}) {'have' if len(apart) > 1 else 'has'} another booking number")
         elif unsure:
             outcome, placed, ref = "KEPT_FOR_REVIEW", journey_id, me.reference
             detail = f"Kept for review next to {target.reference}: {unsure}"

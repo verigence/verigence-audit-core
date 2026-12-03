@@ -398,8 +398,78 @@ def test_a_file_of_the_customer_with_another_otf_is_not_joined(s):
     _identity(read_on, otf="B-13324999")
     _settle(s, bulk_id)
     [file] = _files(s, bulk_id)
+    # 2026-12-03: another booking number, clearly apart, and nothing in common: the customer's
+    # other booking, a new booking -- not "kept for review" (product owner 2026-11-01).
+    assert file["outcome"] == "NEW_BOOKING" and file["placed_journey_id"] == read_on.journey_id
+    assert "another booking number" in file["detail"]
+    assert _exists(s, file["journey_id"]) and _exists(s, booking.journey_id)
+
+
+def test_a_file_whose_otf_is_one_digit_from_the_bookings_is_kept_for_review(s):
+    """One digit apart and nothing filed under two numbers can be one form read twice: the
+    Team Lead decides, nothing is joined and nothing deleted."""
+    booking = s.journey
+    _identity(booking, otf="B-13324474")
+    bulk_id = _drop(s, {"Asha Das second.pdf": b"%PDF second booking"})
+    _run_upload(s, bulk_id)
+    [file] = _files(s, bulk_id)
+    read_on = _read(s, file["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(read_on, otf="B-13324475")
+    _settle(s, bulk_id)
+    [file] = _files(s, bulk_id)
     assert file["outcome"] == "KEPT_FOR_REVIEW" and "OTF" in file["detail"]
     assert _exists(s, file["journey_id"]) and _exists(s, booking.journey_id)
+
+
+def _same_file_alerts(s) -> list[dict]:
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        return [dict(r) for r in c.execute(
+            text("SELECT *, expires_at_utc > now() AS showing FROM auditcore.p2_tenant_alerts "
+                 "WHERE tenant_id=:t AND alert_kind='SAME_FILE_UPLOADED'"), {"t": s.journey.tenant_id}).mappings().all()]
+
+
+def test_three_files_of_one_customer_each_under_its_own_otf_are_three_new_bookings(s):
+    """3 Dec 2026, UTK-SB-261203-001, -002, -003: three Drive folders of one customer, each
+    named with its own OTF, two of the numbers one digit apart. Two were recorded "kept for
+    review" and every screen showed "Same file being uploaded ... the OTF differs"."""
+    from audit_core.uc03_p2_same_file import sync_same_file_detection
+
+    names = {"ASHA TRAVELS-3598.pdf": "27M003598", "ASHA TRAVELS-3631.pdf": "27M003631",
+             "ASHA TRAVELS-3632.pdf": "27M003632"}
+    bulk_id = _drop(s, {name: f"%PDF booking {otf}".encode() for name, otf in names.items()})
+    _run_upload(s, bulk_id)
+    read = {}
+    for file in _files(s, bulk_id):
+        read[file["original_filename"]] = _read(s, file["journey_id"], shas=[uuid4().hex], kinds=["pan_card"])
+        _identity(read[file["original_filename"]], otf=names[file["original_filename"]])
+    assert len({j.journey_id for j in read.values()}) == 3
+    assert _settle(s, bulk_id)["settled"] == {"NEW_BOOKING": 3}
+    files = {f["original_filename"]: f for f in _files(s, bulk_id)}
+    assert all(f["placed_journey_id"] == read[name].journey_id for name, f in files.items())
+    # Each is told of the customer's other bookings it was read after (at least the last two).
+    assert sum("another booking number" in f["detail"] for f in files.values()) >= 2
+    assert not any("review" in f["detail"] for f in files.values())
+    # An alert raised before this rule, between the two whose numbers are one digit apart.
+    one, other = read["ASHA TRAVELS-3631.pdf"], read["ASHA TRAVELS-3632.pdf"]
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text(
+            "INSERT INTO auditcore.p2_tenant_alerts (tenant_id, alert_kind, subject_journey_id, "
+            "subject_journey_reference, related_journey_id, alert_status, outcome, title, body, payload, "
+            "published_at_utc, expires_at_utc) VALUES (:t, 'SAME_FILE_UPLOADED', :j, 'R', :o, 'PUBLISHED', "
+            "'KEPT_NO_BOOKING_REFERENCE', 'Same file being uploaded', 'b', '{}'::jsonb, now(), "
+            "now() + interval '1 day')"), {"t": s.journey.tenant_id, "j": one.journey_id, "o": other.journey_id})
+    assert [a["showing"] for a in _same_file_alerts(s)] == [True]
+    for journey in read.values():
+        with s.journey.engine.begin() as c:
+            set_tenant_context(c, s.journey.tenant_id)
+            found = sync_same_file_detection(c, tenant_id=s.journey.tenant_id, journey_id=journey.journey_id,
+                                             correlation_id="test")
+        assert found["raised"] == 0, found
+    [alert] = _same_file_alerts(s)  # none raised, and the earlier one is off the screens
+    assert not alert["showing"] and "two bookings" in alert["payload"]["retiredReason"]
+    assert all(_exists(s, j.journey_id) for j in read.values())
 
 
 def test_a_file_joins_the_booking_it_is_of_when_the_customer_has_several(s):
@@ -413,7 +483,7 @@ def test_a_file_joins_the_booking_it_is_of_when_the_customer_has_several(s):
     [booked] = _files(s, one)
     second = _read(s, booked["journey_id"], shas=[uuid4().hex], kinds=["pan_card"])
     _identity(second, otf="B-13000222")
-    assert _settle(s, one)["settled"] == {"KEPT_FOR_REVIEW": 1}  # another OTF than the first: its own booking
+    assert _settle(s, one)["settled"] == {"NEW_BOOKING": 1}  # another OTF than the first: its own booking
     two = _drop(s, {"Asha Travels delivery.pdf": b"%PDF the delivery file of the second"})
     _run_upload(s, two)
     [delivery] = _files(s, two)

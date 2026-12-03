@@ -388,6 +388,12 @@ _IDENTITY_SQL = f"""
             OR EXISTS (SELECT 1 FROM auditcore.p2_file_moves m
                         WHERE m.tenant_id = j.tenant_id AND m.target_journey_id = j.journey_id
                           AND m.action = 'NEW_BOOKING' AND m.planned_by = '{_OTHER_BOOKING_PLANNER}')) AS one_of_several,
+           -- 2026-12-03: the numbers the PC filed its files under -- the Drive folder's booking
+           -- number, or the sale's number in a dropped file's name (group_key "stem:<name>#<number>").
+           ARRAY(SELECT DISTINCT COALESCE(bf.booking_number, substring(bf.group_key from '#([^#]+)$'))
+                   FROM auditcore.p2_bulk_files bf
+                  WHERE bf.tenant_id = j.tenant_id AND bf.journey_id = j.journey_id
+                    AND (bf.booking_number IS NOT NULL OR bf.group_key LIKE 'stem:%#%')) AS filed_numbers,
            {_CLOSED_SQL} AS is_closed
     FROM auditcore.journeys j
     JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
@@ -508,6 +514,9 @@ class FileIdentity:
     # 2026-12-03: one of several sales of its customer, by the PC's own files (see _IDENTITY_SQL):
     # a receipt number then names no one booking (booking_identified).
     one_of_several: bool = False
+    # 2026-12-03: the numbers the PC filed this journey's files under (see _IDENTITY_SQL),
+    # normalised: two journeys filed under two numbers are told apart by the PC (two_bookings).
+    filed_numbers: frozenset[str] = frozenset()
 
     @property
     def nameless(self) -> bool:
@@ -631,6 +640,8 @@ def _identities(connection: Connection, *, tenant_id: str, journey_ids: Iterable
             identity_documents=frozenset(str(k) for k in row["identity_documents"] or [] if k),
             booking_days=frozenset(d for d in (row["form_date"], row["first_receipt"]) if d is not None),
             one_of_several=bool(row["one_of_several"]),
+            filed_numbers=frozenset(code for raw in row["filed_numbers"] or []
+                                    if (code := normalize_booking_reference(raw))),
         )
     return out
 
@@ -1123,6 +1134,50 @@ def _booking_numbers_differ(new: FileIdentity, existing: FileIdentity) -> bool:
         return False
     return not any(a == b or (min(len(a), len(b)) >= 5 and (a in b or b in a)) or _edits(a, b, 2) <= 2
                    for a in left for b in right)
+
+
+def _same_kind_of_number(left: str, right: str) -> bool:
+    """Two booking numbers written the same way -- "27-M-3598" and "27-M-3631", "44" and "47",
+    "B-13412393" and "B-1340993": the same letters, each run of digits the same length give or
+    take one. Not a dealership's docket number against the OEM's order number, which can be one
+    booking's two numbers ("109" on the booking form, "B-13277475" on the delivery papers:
+    ADI-RA-261119-001 and ADI-BO-261202-055)."""
+    a, b = _otf_core(left).split("-"), _otf_core(right).split("-")
+    return len(a) == len(b) and all(
+        (abs(len(x) - len(y)) <= 1) if (x.isdigit() and y.isdigit()) else x == y for x, y in zip(a, b, strict=True))
+
+
+def two_bookings(new: FileIdentity, existing: FileIdentity) -> bool:
+    """The customer's two bookings, not one booking uploaded twice: a booking number read on
+    both, written the same way (``_same_kind_of_number``) and none in common; no receipt and no
+    chassis in common; and the numbers are known to be two -- the PC filed the two under two
+    numbers (two Drive folders, or two numbered files of a drop), or the numbers read are
+    clearly apart (``_booking_numbers_differ``: not a digit or two misread). Two numbers one
+    digit apart with nothing filed, or a docket number against an order number, stay for the
+    Team Lead: that can be one booking.
+
+    Product owner 2026-11-01: "two bookings of the same customer that share no booking number,
+    receipt or chassis, and have different booking numbers or vehicles, are the customer's
+    separate bookings, not a duplicate"; 2026-11-14: one customer can have several bookings and
+    then only the OTF differs. The duplicate-booking check has followed that since 1 Nov
+    (uc03_duplicate_booking_detection.different_bookings); this check did not. 3 Dec 2026:
+    three Drive folders of one customer, each named with its own OTF and each form printing
+    that OTF (UTK-SB-261203-001, -002, -003): the duplicate-booking check closed its finding,
+    while this check put "Same file being uploaded ... the OTF differs ... the Team Lead
+    decides" on every screen and the drop recorded two of the three as kept for review."""
+    if not (new.booking_refs and existing.booking_refs) or booking_reference_shared(new, existing):
+        return False
+    if (new.receipt_numbers & existing.receipt_numbers or _shares_receipt(new.receipt_keys, existing.receipt_keys)
+            or new.chassis & existing.chassis or (new.vin and new.vin == existing.vin)):
+        return False
+    if not any(_same_kind_of_number(a, b) for a in new.booking_refs for b in existing.booking_refs):
+        return False
+    # Filed by the PC under the other one's booking number: the PC says it is that booking.
+    if new.filed_numbers & existing.booking_refs or existing.filed_numbers & new.booking_refs:
+        return False
+    filed_apart = bool(new.filed_numbers and existing.filed_numbers
+                       and not new.filed_numbers & existing.filed_numbers)
+    return filed_apart or _booking_numbers_differ(new, existing)
 
 
 def two_sales_on_paper(new: FileIdentity, existing: FileIdentity) -> bool:
@@ -1781,6 +1836,31 @@ def _raise_cross_outlet(connection: Connection, *, tenant_id: str, new: FileIden
     return alert_id is not None
 
 
+def _retire_two_bookings_alerts(connection: Connection, *, tenant_id: str, me: FileIdentity,
+                                others: list[FileIdentity]) -> int:
+    """Take down the "kept for review" alerts still showing between this journey and the
+    customer's other bookings (two_bookings): there is nothing for the Team Lead to decide.
+    The alert row stays (one per journey), expired, with why."""
+    if not others:
+        return 0
+    return int(connection.execute(
+        text(
+            """
+            UPDATE auditcore.p2_tenant_alerts
+            SET expires_at_utc = now(), updated_at_utc = now(),
+                payload = payload || jsonb_build_object('retiredReason', CAST(:why AS text))
+            WHERE tenant_id = :t AND alert_kind = :k AND alert_status = 'PUBLISHED' AND outcome = :outcome
+              AND expires_at_utc > now()
+              AND ((subject_journey_id = :me AND related_journey_id = ANY(:others))
+                   OR (related_journey_id = :me AND subject_journey_id = ANY(:others)))
+            """
+        ),
+        {"t": tenant_id, "k": ALERT_KIND, "outcome": KEPT_NO_BOOKING_REFERENCE, "me": me.journey_id,
+         "others": [o.journey_id for o in others],
+         "why": "two bookings of the customer: a different booking number on each, nothing in common"},
+    ).rowcount or 0)
+
+
 def _detect(connection: Connection, *, tenant_id: str, journey_id: UUID, correlation_id: str) -> dict[str, Any]:
     me = _identities(connection, tenant_id=tenant_id, journey_ids=[journey_id]).get(journey_id)
     # The customer, mobile and model are enough to look (a duplicate across outlets needs no
@@ -1846,9 +1926,15 @@ def _detect(connection: Connection, *, tenant_id: str, journey_id: UUID, correla
             if _raise_cross_outlet(connection, tenant_id=tenant_id, new=newer, existing=earliest, fields=fields,
                                    same_dealership=same_dealer):
                 flagged += 1
-    matches = [o for o in others.values() if not o.closed and same_file_fields(me, o) is not None]
+    # 2026-12-03: the customer's other bookings are not copies of this one (two_bookings): no
+    # alert, and one raised before the numbers were read, or before this rule, comes down.
+    apart = [o for o in others.values() if not o.closed and two_bookings(me, o)]
+    retired = _retire_two_bookings_alerts(connection, tenant_id=tenant_id, me=me, others=apart)
+    matches = [o for o in others.values() if not o.closed and o not in apart
+               and same_file_fields(me, o) is not None]
     if not matches:
-        return {"examined": len(others), "raised": 0, "acrossOutlets": flagged}
+        return {"examined": len(others), "raised": 0, "acrossOutlets": flagged,
+                **({"twoBookings": retired} if retired else {})}
     group = [me, *matches]
     # Product owner 2026-11-14: the journey with more pages is kept (the newer on a tie); every
     # other one is the copy, deleted once what only it holds is copied over.
@@ -1858,13 +1944,14 @@ def _detect(connection: Connection, *, tenant_id: str, journey_id: UUID, correla
         if new is original:
             continue
         fields = same_file_fields(new, original)
-        if fields is None:  # matched this journey, not the oldest one
+        if fields is None or two_bookings(new, original):  # matched this journey, not the one kept
             continue
         outcome = _raise(connection, tenant_id=tenant_id, new=new, existing=original, fields=fields,
                          correlation_id=correlation_id)
         if outcome is not None:
             outcomes.append(outcome)
-    return {"examined": len(others), "raised": len(outcomes), "outcomes": outcomes, "acrossOutlets": flagged}
+    return {"examined": len(others), "raised": len(outcomes), "outcomes": outcomes, "acrossOutlets": flagged,
+            **({"twoBookings": retired} if retired else {})}
 
 
 def sync_same_file_detection(
