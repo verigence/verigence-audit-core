@@ -43,7 +43,7 @@ def main() -> None:
         tenant = c.execute(text("SELECT tenant_id FROM auditcore.journeys GROUP BY 1 ORDER BY count(*) DESC LIMIT 1")).scalar_one()
         c.commit()
 
-    for role in ("audit_core_runtime", None):
+    for role in ("audit_core_runtime",):
         print(f"\n\n########## as {role or 'the connecting role (row security bypassed)'}")
         with engine.connect() as c:
             c.execute(text("SET TRANSACTION READ ONLY"))
@@ -67,7 +67,7 @@ def main() -> None:
                 for statement, params in list(seen)[:1]:
                     print(f"\n{title}: {len(rows)} rows")
                     plan_of(c, title, statement, params)
-            if role is None:
+            if role is None or os.environ.get("UPLOAD_ONLY", "yes") == "yes":
                 continue
 
             # 2. the bookings list's counts, for a Team Lead / PM (whole Project) and for a PC
@@ -163,6 +163,9 @@ def report(title: str, plan: list[str]) -> None:
         by[key][1] += rows * loops
         by[key][2] += loops
     print(f"\n===== {title}: {ms:.0f} ms, {top * 8 / 1024:.0f} MB of pages touched")
+    if title == "upload summary, 35 days" and os.environ.get("FULL_PLAN", "yes") == "yes":
+        for line in plan:  # the plan itself, every literal masked
+            print("    " + re.sub(r"'[^']*'", "<v>", line)[:230])
     for key, (pages, rows, loops) in sorted(by.items(), key=lambda kv: -kv[1][0])[:12]:
         if pages * 8 / 1024 >= 1 or rows >= 5000:
             print(f"  {pages * 8 / 1024:7.0f} MB | rows={rows:.0f} | times={loops:.0f} | {key}")
