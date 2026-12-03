@@ -1,6 +1,7 @@
-"""A booking's duplicate check finds the matching values through an index (migration 0269,
-3 Dec 2026): the two lookups return what the statements before them returned, and each part
-of them is answered from its index, not by reading the Project."""
+"""A booking's duplicate check finds the matching values through an index (migrations 0269 and
+0270, 3 Dec 2026): the two lookups return what the statements before them returned, each part
+of them is answered from its index -- for the application's own role too, which row security
+would otherwise send back to reading the Project -- and neither answers for another Project."""
 from __future__ import annotations
 
 import json
@@ -158,66 +159,151 @@ def test_the_same_number_lookup_returns_what_it_returned(project) -> None:
     assert found_some  # the bookings do share numbers: the comparison is not of two empty answers
 
 
-def test_each_part_of_the_lookups_is_answered_from_its_index(project) -> None:
-    """With a Project's worth of values on file, Postgres goes to the matching ones: every part
-    of both lookups uses the index built for it (migration 0269), none reads the values table."""
-    c, tenant, journeys = project
-    journey, dealer = journeys[0]
-    # A Project's worth: 6,000 papers on file, each with eighteen values (the ones compared and others).
+def _a_projects_worth_of_values(c, tenant: str, journeys) -> None:
+    """6,000 more papers on file, spread over the Project's bookings, each with eighteen values
+    (the ones the lookups compare, and others): enough for the way they are read to matter."""
+    c.execute(text("""
+        CREATE TEMP TABLE dli_papers ON COMMIT DROP AS
+        SELECT g, CAST(md5('doc' || g) AS uuid) AS document, b.journey_id, b.customer_id
+        FROM generate_series(1, 6000) g
+        JOIN (SELECT journey_id, customer_id, row_number() OVER (ORDER BY journey_id) - 1 AS n,
+                     count(*) OVER () AS of FROM auditcore.journeys WHERE tenant_id = :t) b ON b.n = g % b.of
+    """), {"t": tenant})
     c.execute(text("""
         INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id, di_document_id,
             document_type_key, evidence_purpose, process_area, association_status)
-        SELECT :t, j.journey_id, j.customer_id, gen_random_uuid(), CAST(md5('doc' || g) AS uuid),
+        SELECT :t, p.journey_id, p.customer_id, gen_random_uuid(), p.document,
                (ARRAY['booking_form', 'booking_docket', 'dealer_receipt', 'payment_receipt', 'customer_invoice_dms',
-                      'vehicle_rc', 'pan_card', 'aadhaar_card'])[1 + g % 8],
+                      'vehicle_rc', 'pan_card', 'aadhaar_card'])[1 + p.g % 8],
                'JOURNEY_DOCUMENT', 'BOOKING', 'ACTIVE'
-        FROM generate_series(1, 6000) g
-        JOIN auditcore.journeys j ON j.tenant_id = :t AND j.journey_id = CAST(:j AS uuid)
-    """), {"t": tenant, "j": journeys[1][0]})
+        FROM dli_papers p
+    """), {"t": tenant})
     c.execute(text("""
         INSERT INTO auditcore.journey_document_extracted_fields (tenant_id, journey_id, di_document_id,
             source_fact_version, field_key, stage_code, source_canonical_field_id, source_document_type_key,
             extracted_value, effective_value, confidence_score, confidence_scale)
-        SELECT :t, CAST(:j AS uuid), CAST(md5('doc' || g) AS uuid), 1, k.key, 'BOOKING', 'cf-' || k.key, 'booking_form',
-               to_jsonb(md5(g::text || k.key)), to_jsonb(CASE WHEN k.key LIKE '%name%' THEN upper(md5(g::text || k.key))
-                                                              ELSE translate(md5(g::text || k.key), 'abcdef', '123456') END),
+        SELECT :t, p.journey_id, p.document, 1, k.key, 'BOOKING', 'cf-' || k.key, 'booking_form',
+               to_jsonb(md5(p.g::text || k.key)),
+               to_jsonb(CASE WHEN k.key LIKE '%name%' THEN upper(md5(p.g::text || k.key))
+                             ELSE translate(md5(p.g::text || k.key), 'abcdef', '123456') END),
                95, 'PERCENT'
-        FROM generate_series(1, 6000) g
+        FROM dli_papers p
         CROSS JOIN (VALUES ('pan_number'), ('aadhaar_number'), ('address_pincode'), ('customer_phone'), ('customer_name'),
                            ('aadhaar_name'), ('pan_relationship_name'), ('booking_reference_number'), ('receipt_number'),
                            ('chassis_number'), ('vin_number'), ('invoice_amount'), ('model_name'), ('insurer_name'),
                            ('delivery_date'), ('engine_number'), ('colour'), ('variant')) AS k(key)
-    """), {"t": tenant, "j": journeys[1][0]})
+    """), {"t": tenant})
     c.execute(text("ANALYZE auditcore.journey_document_extracted_fields"))
     c.execute(text("ANALYZE auditcore.evidence"))
 
-    def plan(sql: str, params: dict) -> str:
-        return "\n".join(str(r[0]) for r in c.execute(text("EXPLAIN " + sql), params).all())
 
-    sharing = plan(dbd._SHARING_JOURNEYS_SQL, {
-        "tenant_id": tenant, "journey_id": journey, "pan_digits": "1234", "aadhaar": "234567890123",
-        "mobile": "9876543210", "pincode": "751001", "surname_like": "%SAHOO%", "relative_surname_like": "%MOHANTY%"})
-    for index in ("ix_jdef_identity_digits", "ix_jdef_phone_tail", "ix_jdef_person_names_trgm",
-                  "ix_jdef_identity_odd_values"):
-        assert index in sharing, f"{index} is not used:\n{sharing}"
-    assert "Seq Scan on journey_document_extracted_fields" not in sharing, sharing
-
-    numbers = plan(dbd._SHARED_NUMBERS_SQL, {
-        "tenant_id": tenant, "journey_id": journey, "dealer_id": dealer, "chassis": ["12345678"],
-        "bookings": ["B1348698"], "receipts": ["RCPT001"]})
-    for index in ("ix_jdef_booking_receipt_number", "ix_jdef_chassis_tail"):
-        assert index in numbers, f"{index} is not used:\n{numbers}"
-    assert "Seq Scan on journey_document_extracted_fields" not in numbers, numbers
+_SHARING_PARAMS = {"pan_digits": "1234", "aadhaar": "234567890123", "mobile": "9876543210", "pincode": "751001",
+                   "surname_like": "%SAHOO%", "relative_surname_like": "%MOHANTY%"}
+_NUMBER_PARAMS = {"chassis": ["12345678"], "bookings": ["B1348698"], "receipts": ["RCPT001"]}
+_INDEXES = ("ix_jdef_identity_digits", "ix_jdef_phone_tail", "ix_jdef_person_names_trgm", "ix_jdef_identity_odd_values",
+            "ix_jdef_booking_receipt_number", "ix_jdef_chassis_tail")
 
 
-def test_the_indexes_hold_the_fields_and_the_chassis_length_the_lookups_use(project) -> None:
-    """The statement and the index must name the same fields, or Postgres cannot use the index."""
+def _scans(c) -> dict[str, int]:
+    """How often each index was used in this transaction."""
+    return {name: int(c.execute(text("SELECT pg_stat_get_xact_numscans(CAST(:n AS regclass))"),
+                                {"n": f"auditcore.{name}"}).scalar_one()) for name in _INDEXES}
+
+
+def _pages(c, sql: str, params: dict) -> int:
+    """The pages of the database a statement touches when run."""
+    import re
+
+    plan = [str(r[0]) for r in c.execute(text("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) " + sql), params).all()]
+    top = next(line for line in plan if line.strip().startswith("Buffers"))
+    return sum(int(n) for n in re.findall(r"(?:hit|read)=(\d+)", top))
+
+
+def test_each_part_of_the_lookups_is_answered_from_its_index(project) -> None:
+    """With a Project's worth of values on file, every kind of match goes to the index built for it."""
+    c, tenant, journeys = project
+    journey, dealer = journeys[0]
+    _a_projects_worth_of_values(c, tenant, journeys)
+    before = _scans(c)
+    c.execute(text(dbd._SHARING_JOURNEYS_SQL), {"tenant_id": tenant, "journey_id": journey, **_SHARING_PARAMS}).all()
+    c.execute(text(dbd._SHARED_NUMBERS_SQL), {"tenant_id": tenant, "journey_id": journey, "dealer_id": dealer,
+                                              **_NUMBER_PARAMS}).all()
+    after = _scans(c)
+    for name in _INDEXES:
+        assert after[name] > before[name], f"{name} was not used"
+
+
+def test_the_applications_own_role_reaches_the_indexes_too(project) -> None:
+    """Found live 3 Dec 2026: the indexes of 0269 answered in 4 ms for the owning role and not at
+    all for the application's. Under row security Postgres applies the Project filter first and
+    will not use a comparison made with regexp_replace, upper or LIKE as an index condition, so
+    audit_core_runtime read every name, mobile and number of the Project as before (130 ms).
+    The functions of 0270 keep the Project themselves and are free to use the indexes."""
+    c, tenant, journeys = project
+    journey, dealer = journeys[0]
+    _a_projects_worth_of_values(c, tenant, journeys)
+    c.execute(text("SET LOCAL ROLE audit_core_runtime"))
+    sharing = {"tenant_id": tenant, "journey_id": journey, **_SHARING_PARAMS}
+    numbers = {"tenant_id": tenant, "journey_id": journey, "dealer_id": dealer, **_NUMBER_PARAMS}
+    as_statement = (_pages(c, _OLD_SHARING_SQL, {**sharing, **_OLD_LISTS}),
+                    _pages(c, _OLD_NUMBERS_SQL, {**numbers, "tail": dbd._CHASSIS_TAIL}))
+    as_function = (_pages(c, dbd._SHARING_JOURNEYS_SQL, sharing), _pages(c, dbd._SHARED_NUMBERS_SQL, numbers))
+    # A third of the pages at most (on the live Project it is a hundredth; this one is small).
+    assert as_function[0] * 3 < as_statement[0], (as_function, as_statement)
+    assert as_function[1] * 3 < as_statement[1], (as_function, as_statement)
+    # ...and returns to that role what the statement returned to it.
+    assert (set(c.execute(text(dbd._SHARING_JOURNEYS_SQL), sharing).scalars().all())
+            == set(c.execute(text(_OLD_SHARING_SQL), {**sharing, **_OLD_LISTS}).scalars().all()))
+
+
+def test_a_lookup_answers_only_for_the_project_the_session_is_in(project) -> None:
+    """The functions run with their owner's rights, so they keep the Project themselves: for the
+    application's role, another Project than the session's -- or none set -- gets no rows, as
+    row security gave it none. The owning role, which row security never held back, reads as
+    it always could (the read-only tools, tests that set no Project)."""
+    c, tenant, journeys = project
+    journey, dealer = journeys[0]
+    sharing = {"journey_id": journey, "pan_digits": "1234", "aadhaar": "234567890123", "mobile": "9876543210",
+               "pincode": "751001", "surname_like": "%SAHOO%", "relative_surname_like": "%SAHOO%"}
+    numbers = {"journey_id": journey, "dealer_id": dealer, "chassis": ["12345678"], "bookings": ["B1348698"],
+               "receipts": ["RCPT001"]}
+    in_project = (c.execute(text(dbd._SHARING_JOURNEYS_SQL), {"tenant_id": tenant, **sharing}).all(),
+                  c.execute(text(dbd._SHARED_NUMBERS_SQL), {"tenant_id": tenant, **numbers}).all())
+    assert in_project[0] and in_project[1]  # there is something to keep back
+    # The owning role with another Project set in the session: as before, row security does not hold it back.
+    point = c.begin_nested()
+    c.execute(text("SELECT set_config('app.tenant_id', 'another-project', true)"))
+    assert c.execute(text(dbd._SHARING_JOURNEYS_SQL), {"tenant_id": tenant, **sharing}).all() == in_project[0]
+    point.rollback()
+    # The application's role.
+    c.execute(text("SET LOCAL ROLE audit_core_runtime"))
+    assert c.execute(text(dbd._SHARING_JOURNEYS_SQL), {"tenant_id": tenant, **sharing}).all()
+    for asked in ("another-project", None):
+        assert c.execute(text(dbd._SHARING_JOURNEYS_SQL), {"tenant_id": asked, **sharing}).all() == []
+        assert c.execute(text(dbd._SHARED_NUMBERS_SQL), {"tenant_id": asked, **numbers}).all() == []
+    for session_project in ("another-project", ""):
+        point = c.begin_nested()
+        c.execute(text("SELECT set_config('app.tenant_id', :p, true)"), {"p": session_project})
+        assert c.execute(text(dbd._SHARING_JOURNEYS_SQL), {"tenant_id": tenant, **sharing}).all() == []
+        assert c.execute(text(dbd._SHARED_NUMBERS_SQL), {"tenant_id": tenant, **numbers}).all() == []
+        point.rollback()
+
+
+def test_the_indexes_and_the_functions_name_the_fields_the_module_names(project) -> None:
+    """The functions and the indexes must name the same fields, or Postgres cannot use the indexes;
+    and both must be the fields this module reads the booking's own values from."""
     c, _tenant, _journeys = project
     definitions = dict(c.execute(text("SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'auditcore' "
                                       "AND indexname LIKE 'ix_jdef_%'")).all())
-    assert len(definitions) == 6
+    assert set(definitions) == set(_INDEXES)
+    sharing = c.execute(text("SELECT pg_get_functiondef('auditcore.duplicate_sharing_journeys'::regproc)")).scalar_one()
+    numbers = c.execute(text("SELECT pg_get_functiondef('auditcore.duplicate_shared_numbers'::regproc)")).scalar_one()
     for key in (*dbd._NAME_FIELDS.values(), *dbd._RELATIONSHIP_NAME_FIELDS):
-        assert f"'{key}'" in definitions["ix_jdef_person_names_trgm"], key
+        assert f"'{key}'" in definitions["ix_jdef_person_names_trgm"] and f"'{key}'" in sharing, key
     for key in dbd._NUMBER_FIELDS:
-        assert f"'{key}'" in definitions["ix_jdef_identity_odd_values"], key
+        assert f"'{key}'" in definitions["ix_jdef_identity_odd_values"] and f"'{key}'" in sharing, key
     assert f", {dbd._CHASSIS_TAIL})" in definitions["ix_jdef_chassis_tail"]
+    assert f", {dbd._CHASSIS_TAIL}) = ANY" in numbers
+    for definition in (sharing, numbers):
+        assert "SECURITY DEFINER" in definition and "current_tenant_id()" in definition
+        assert "search_path" in definition

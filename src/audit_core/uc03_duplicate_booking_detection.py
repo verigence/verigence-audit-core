@@ -547,45 +547,25 @@ def _buyer_gstin(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
 _NUMBER_FIELDS: list[str] = ["pan_number", "aadhaar_number", "customer_phone", "address_pincode"]
 _NOT_ASCII_DIGIT = re.compile(r"[^0-9]")
 
-_FIELD_TEXT = "(k.effective_value #>> '{}')"
-_FIELD_DIGITS = f"regexp_replace({_FIELD_TEXT}, '[^0-9]', '', 'g')"
-# COLLATE "C": only A-Z / a-z change case, exactly the letters a surname is made of.
-_FIELD_UPPER = f"upper({_FIELD_TEXT} COLLATE \"C\")"
+# In the function a name is compared in capitals under COLLATE "C": only A-Z / a-z change case,
+# exactly the letters a surname is made of.
 
-# Each way of sharing is its own SELECT, written so that Postgres goes to the matching values
-# through an index (migration 0269, 3 Dec 2026) instead of fetching every name, mobile and
-# number of the Project to compare them: 60,000 rows over most of the table's pages, 0.3 s a
-# booking checked. What is compared and with what is unchanged -- the field lists stand in
-# the statement as they stand in the indexes, which is how Postgres knows an index holds
-# every row a SELECT could want (tests/test_duplicate_lookup_indexes.py holds both to it).
-def _sql_list(keys: Any) -> str:
-    """Field keys and paper kinds of this module, as a SQL list (never a value read from outside)."""
-    return ", ".join(f"'{key}'" for key in keys)
-
-
-_SHARING_ROWS = """
-    SELECT k.journey_id
-    FROM auditcore.journey_document_extracted_fields k
-    WHERE k.tenant_id = :tenant_id AND k.journey_id <> :journey_id
-      AND k.effective_value IS NOT NULL
-      AND """
-_FIELD_ODD = (f"(jsonb_typeof(k.effective_value) IN ('object', 'array') "
-              f"OR (jsonb_typeof(k.effective_value) = 'number' AND strpos({_FIELD_TEXT}, '.') > 0) "
-              f"OR octet_length({_FIELD_TEXT}) <> char_length({_FIELD_TEXT}))")
-_SHARING_JOURNEYS_SQL = "\n    UNION\n".join(_SHARING_ROWS + arm for arm in (
-    f"k.field_key = 'pan_number' AND {_FIELD_DIGITS} = CAST(:pan_digits AS text)",
-    f"k.field_key = 'aadhaar_number' AND {_FIELD_DIGITS} = CAST(:aadhaar AS text)",
-    f"k.field_key = 'customer_phone' AND right({_FIELD_DIGITS}, 10) = CAST(:mobile AS text)",
-    f"k.field_key IN ({_sql_list(_RELATIONSHIP_NAME_FIELDS)}) AND {_FIELD_UPPER} LIKE CAST(:surname_like AS text)",
-    f"k.field_key IN ({_sql_list(_NAME_FIELDS.values())}) AND {_FIELD_UPPER} LIKE CAST(:relative_surname_like AS text)",
-    f"""k.field_key = 'address_pincode' AND {_FIELD_DIGITS} = CAST(:pincode AS text)
-      AND EXISTS (
-          SELECT 1 FROM auditcore.journey_document_extracted_fields n
-          WHERE n.tenant_id = k.tenant_id AND n.journey_id = k.journey_id
-            AND n.field_key IN ({_sql_list(_NAME_FIELDS.values())}) AND n.effective_value IS NOT NULL
-            AND upper((n.effective_value #>> '{{}}') COLLATE "C") LIKE CAST(:surname_like AS text))""",
-    f"k.field_key IN ({_sql_list(_NUMBER_FIELDS)}) AND {_FIELD_ODD}",
-))
+# The other bookings sharing a PAN, Aadhaar, mobile, surname or pincode with this one are found
+# by auditcore.duplicate_sharing_journeys (migration 0270), each kind of match through its own
+# index (0269). It is a database function because of row security: under it Postgres will not
+# use a comparison made with regexp_replace, upper or LIKE as an index condition, so the same
+# statement run by the application's role fetched every name, mobile and number row of the
+# Project (130 ms a booking on live, 3 Dec 2026) where the function takes 4 ms. The function
+# keeps the Project itself and refuses any other than the session's. What is compared, and
+# with what, is described above and is unchanged; to change it, replace the function in a new
+# migration (tests/test_duplicate_lookup_indexes.py holds it to these field lists).
+_SHARING_JOURNEYS_SQL = """
+    SELECT journey_id
+    FROM auditcore.duplicate_sharing_journeys(
+        CAST(:tenant_id AS text), CAST(:journey_id AS uuid), CAST(:pan_digits AS text), CAST(:aadhaar AS text),
+        CAST(:mobile AS text), CAST(:pincode AS text), CAST(:surname_like AS text),
+        CAST(:relative_surname_like AS text)) AS shared(journey_id)
+"""
 
 
 # How many journeys are read at a time when only "is there anyone to compare
@@ -1096,42 +1076,17 @@ def two_vehicles(left: dict[str, set[str]], right: dict[str, set[str]]) -> bool:
 # booking or receipt number is a dealership's own series: matched within the
 # dealership; a VIN anywhere in the Project.
 _NUMBER_BASES = (("C", "VIN"), ("B", "OTF"), ("R", "RECEIPT"))
-# One SELECT a kind of number, each going to this booking's own numbers through an index
-# (migration 0269, 3 Dec 2026). Until then every booking, receipt and chassis number of the
-# Project was read with its paper and its booking to find the ones equal to these: 0.55 s a
-# booking checked on the live database. The same rows come out.
-_ALNUM = "upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g'))"
-
-
-def _numbers_arm(kind: str, papers: tuple[str, ...], fields: tuple[str, ...], equal_to: str) -> str:
-    return f"""
-        SELECT f.journey_id, j.dealer_id, '{kind}' AS kind, {_ALNUM} AS number,
-               """ + _RECEIPT_AMOUNT_DATE + f"""
-        FROM auditcore.journey_document_extracted_fields f
-        JOIN auditcore.evidence e
-          ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id AND e.di_document_id = f.di_document_id
-         AND e.association_status = 'ACTIVE'
-        JOIN auditcore.journeys j ON j.tenant_id = f.tenant_id AND j.journey_id = f.journey_id
-        WHERE f.tenant_id = :tenant_id AND f.journey_id <> :journey_id
-          AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
-          AND f.field_key IN ({_sql_list(fields)}) AND {equal_to}
-          AND e.document_type_key IN ({_sql_list(papers)})
-          AND """ + _NOT_TAKEN_OUT
-
-
-_SHARED_NUMBERS_SQL = (
-    "SELECT DISTINCT v.journey_id, v.kind, v.number, v.amount, v.payer\n    FROM ("
-    + "\n        UNION ALL".join((
-        _numbers_arm("B", ("booking_docket", "booking_form"), ("booking_reference_number",),
-                     f"{_ALNUM} = ANY(:bookings)"),
-        _numbers_arm("R", ("dealer_receipt", "payment_receipt"), ("receipt_number",),
-                     f"{_ALNUM} = ANY(:receipts)"),
-        _numbers_arm("C", ("customer_invoice_dms", "tax_invoice_tally", "insurance_cover", "vehicle_rc",
-                           "rto_challan"), ("chassis_number", "vin_number"),
-                     f"right({_ALNUM}, {_CHASSIS_TAIL}) = ANY(:chassis)"),
-    ))
-    + "\n    ) v\n    WHERE v.kind = 'C' OR v.dealer_id IS NOT DISTINCT FROM :dealer_id\n"
-)
+# The other bookings carrying one of this booking's own numbers are found by
+# auditcore.duplicate_shared_numbers (migration 0270): one SELECT a kind of number, each going
+# to these numbers through an index (0269) -- a function for the same reason as
+# duplicate_sharing_journeys above. Until 3 Dec 2026 every booking, receipt and chassis number
+# of the Project was read with its paper and its booking to find the ones equal to these.
+_SHARED_NUMBERS_SQL = """
+    SELECT o_journey_id AS journey_id, o_kind AS kind, o_number AS number, o_amount AS amount, o_payer AS payer
+    FROM auditcore.duplicate_shared_numbers(
+        CAST(:tenant_id AS text), CAST(:journey_id AS uuid), CAST(:dealer_id AS uuid),
+        CAST(:bookings AS text[]), CAST(:receipts AS text[]), CAST(:chassis AS text[]))
+"""
 
 
 def shared_numbers(connection: Connection, *, tenant_id: str, journey_id: UUID,
