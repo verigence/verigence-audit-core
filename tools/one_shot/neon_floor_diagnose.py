@@ -42,11 +42,29 @@ def main() -> None:
                    count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '5 minutes') AS idle_over_5_min
             FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
             GROUP BY 1, 2 ORDER BY n DESC LIMIT 20""")
-        show(conn, "working set the autoscaler sizes for (MB)", """
-            SELECT round(neon.approximate_working_set_size_seconds(60) * 8 / 1024.0) AS last_1_min,
-                   round(neon.approximate_working_set_size_seconds(300) * 8 / 1024.0) AS last_5_min,
-                   round(neon.approximate_working_set_size_seconds(3600) * 8 / 1024.0) AS last_60_min""")
-        show(conn, "local file cache", "SELECT * FROM neon.neon_lfc_stats")
+        show(conn, "where the neon functions live", """
+            SELECT n.nspname AS schema, p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE p.proname LIKE 'approximate_working_set%' OR p.proname LIKE '%lfc%' OR p.proname LIKE 'local_cache%'
+            ORDER BY 1, 2""")
+        schema = None
+        try:
+            row = conn.execute("SELECT n.nspname AS s FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                               "WHERE p.proname = 'approximate_working_set_size_seconds' LIMIT 1").fetchone()
+            schema = row["s"] if row else None
+        except Exception:  # noqa: BLE001
+            schema = None
+        if schema:
+            show(conn, "working set the autoscaler sizes for (MB)", f"""
+                SELECT round({schema}.approximate_working_set_size_seconds(60) * 8 / 1024.0) AS last_1_min,
+                       round({schema}.approximate_working_set_size_seconds(300) * 8 / 1024.0) AS last_5_min,
+                       round({schema}.approximate_working_set_size_seconds(900) * 8 / 1024.0) AS last_15_min,
+                       round({schema}.approximate_working_set_size_seconds(3600) * 8 / 1024.0) AS last_60_min""")
+            show(conn, "local file cache", f"SELECT * FROM {schema}.neon_lfc_stats")
+        show(conn, "tables read most from outside the buffer cache", """
+            SELECT relname, pg_size_pretty(pg_total_relation_size(relid)) AS size, seq_scan, idx_scan,
+                   pg_size_pretty(heap_blks_read * 8192) AS heap_read, pg_size_pretty(idx_blks_read * 8192) AS index_read
+            FROM pg_statio_user_tables JOIN pg_stat_user_tables USING (relid, relname, schemaname)
+            ORDER BY heap_blks_read + idx_blks_read DESC LIMIT 12""")
         show(conn, "installed extensions", "SELECT extname, extversion FROM pg_extension ORDER BY 1")
         show(conn, "database size and cache hit", """
             SELECT pg_size_pretty(pg_database_size(current_database())) AS size,
