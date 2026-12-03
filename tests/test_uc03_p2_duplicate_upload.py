@@ -401,3 +401,44 @@ def test_two_re_uploads_at_once_queue_a_failed_page_once(journey, monkeypatch):
     assert errors == []
     statuses = [p["queue_status"] for p in _pages(journey, one)] + [_pages(journey, two)[0]["queue_status"]]
     assert sorted(statuses) == ["CANCELLED", "QUEUED"]  # page A sent once, the other copy a duplicate
+
+
+def test_a_page_carried_from_another_booking_keeps_a_persons_scan_confirmation(journey, monkeypatch):
+    """Live 3 Dec 2026: a page read on one booking only after a person confirmed its scan was
+    carried to its vehicle's booking by the system and refused there as blurred. The person's
+    word is about the page: the carried upload's pages are split as confirmed."""
+    storage = MemoryStorage()
+    monkeypatch.setattr(worker, "get_p2_document_storage", lambda: storage)
+    monkeypatch.setattr(worker, "_owned", lambda *args, **kwargs: None)
+
+    def units(batch_id):
+        with journey.engine.begin() as connection:
+            set_tenant_context(connection, journey.tenant_id)
+            return [dict(r) for r in connection.execute(
+                text("SELECT queue_id, quality_confirmed FROM auditcore.p2_document_queue "
+                     "WHERE tenant_id=:t AND batch_id=:b"), {"t": journey.tenant_id, "b": batch_id}).mappings().all()]
+
+    def carried_from(source_queue_id, payload):
+        batch_id = _batch(journey, storage, "rto_challan from ANOTHER-BOOKING - file page 16.pdf", payload)
+        with journey.engine.begin() as connection:
+            set_tenant_context(connection, journey.tenant_id)
+            connection.execute(
+                text("UPDATE auditcore.p2_upload_batches SET client_upload_id=:c WHERE tenant_id=:t AND batch_id=:b"),
+                {"c": f"dup-merge-{source_queue_id}", "t": journey.tenant_id, "b": batch_id})
+        _split(journey, batch_id)
+        return units(batch_id)
+
+    sources = []
+    for name, width in (("file.pdf", 200), ("other file.pdf", 220)):
+        batch_id = _batch(journey, storage, name, one_page_pdf(width=width))
+        _split(journey, batch_id)
+        sources.append(units(batch_id)[0]["queue_id"])
+
+    # Nobody confirmed the source page's scan: the carried page is checked as any upload is.
+    assert [u["quality_confirmed"] for u in carried_from(sources[0], one_page_pdf(width=300))] == [False]
+
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        connection.execute(text("UPDATE auditcore.p2_document_queue SET quality_confirmed=true "
+                                "WHERE tenant_id=:t AND queue_id=:q"), {"t": journey.tenant_id, "q": sources[1]})
+    assert [u["quality_confirmed"] for u in carried_from(sources[1], one_page_pdf(width=320))] == [True]

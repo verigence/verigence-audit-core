@@ -405,3 +405,67 @@ def test_a_page_rightly_taken_off_is_not_carried_also_after_the_owners_copy_is_r
             "AND document_type_key='rto_challan'", j=case["owner"].journey_id)             # someone removed it there
     out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
     assert (out["carried"], out["moved"]) == (0, 0) and not _carried(s, case["owner"])
+
+
+def _refuse_on(s, journey: P2Journey, batch_id) -> UUID:  # noqa: F811
+    """The carried upload's page, split and refused by the reader for its scan."""
+    queue_id = uuid4()
+    _sql(s, "INSERT INTO auditcore.p2_document_queue (tenant_id, queue_id, batch_id, journey_id, page_number, "
+            "page_numbers, page_sha256, page_object_key, client_upload_id, queue_status, last_error, unit_kind) "
+            "VALUES (:t, :q, :b, :j, 1, ARRAY[1], :sha, :key, :client, 'FAILED', 'DI_QUALITY_IMAGE_BLUR_SCORE', 'PAGE')",
+         q=queue_id, b=batch_id, j=journey.journey_id, sha=uuid4().hex, key=f"p2/{batch_id}/page-1.pdf",
+         client=f"p2-{batch_id}-1")
+    return queue_id
+
+
+def test_a_carried_page_refused_for_a_scan_a_person_confirmed_is_read_again_as_confirmed(s):  # noqa: F811
+    """Live 3 Dec 2026: the RTO receipt carried to UTK-RM-261125-002 was refused as blurred -- the
+    bytes a person had confirmed, and the reader had read, on UTK-RM-261103-005 that morning."""
+    case = _two_vehicles(s)
+    engine, tenant = s.journey.engine, s.journey.tenant_id
+    _sql(s, "UPDATE auditcore.p2_document_queue SET quality_confirmed=true WHERE tenant_id=:t AND queue_id=:q",
+         q=case["unit"])
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert out["moved"] == 1
+    carried = _carried(s, case["owner"])[0]["batch_id"]
+    refused = _refuse_on(s, case["owner"], carried)
+
+    look = run_vehicle_paper_move(engine, f"{tenant}:look", [case["holder_ref"]])
+    assert (look["would_read_again"], look["would_move"], look["would_carry"]) == (1, 0, 0)
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (out["read_again"], out["failed"]) == (1, 0), out
+    units = {str(u["queue_id"]): u for u in _sql(
+        s, "SELECT queue_id, queue_status, last_error, quality_confirmed, unit_kind FROM auditcore.p2_document_queue "
+           "WHERE tenant_id=:t AND batch_id=:b", b=carried)}
+    assert (units[str(refused)]["queue_status"], units[str(refused)]["last_error"]) == ("CANCELLED", "SUPERSEDED_PAGE")
+    again = [u for q, u in units.items() if q != str(refused)]
+    assert len(again) == 1 and again[0]["queue_status"] == "QUEUED" and again[0]["quality_confirmed"] is True
+    # Once: nothing more to do.
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (out["read_again"], out["would_read_again"], out["failed"]) == (0, 0, 0)
+
+
+def test_a_carried_page_refused_for_its_scan_stays_with_the_pc_when_no_one_confirmed_it(s):  # noqa: F811
+    case = _two_vehicles(s)
+    engine, tenant = s.journey.engine, s.journey.tenant_id
+    assert run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])["moved"] == 1
+    _refuse_on(s, case["owner"], _carried(s, case["owner"])[0]["batch_id"])
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert (out["read_again"], out["would_read_again"]) == (0, 0)
+
+
+def test_a_failure_is_named_on_the_job_row(s, monkeypatch):  # noqa: F811
+    """Live 3 Dec 2026: the job row said "failed: 1" and nothing else."""
+    from audit_core import uc03_p2_file_identity
+
+    case = _two_vehicles(s, paper_chassis=SECOND)          # nothing to move: only the look again
+    engine, tenant = s.journey.engine, s.journey.tenant_id
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(uc03_p2_file_identity, "apply_file_identity", boom)
+    out = run_vehicle_paper_move(engine, f"{tenant}:look-commit", [case["holder_ref"]])
+    assert out["failed"] == 1
+    assert out["items"] == [{"booking": case["holder_ref"], "outcome": "FAILED", "step": "look again",
+                             "why": "RuntimeError: canceling statement due to statement timeout"}]
