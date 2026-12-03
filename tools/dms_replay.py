@@ -21,6 +21,7 @@ side is the outcome stored at the dump's last match, and the report says so.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
@@ -54,7 +55,7 @@ def _read_only(engine, tenant_id: str):
 
 _DUMPS_SQL = """
     SELECT CAST(u.dump_id AS text) AS dump_id, u.dump_kind, u.business_date, u.uploaded_at_utc,
-           COALESCE(d.dealer_name, CAST(u.dealer_id AS text)) AS dealer
+           COALESCE(d.dealer_name, CAST(u.dealer_id AS text)) AS dealer, CAST(u.dealer_id AS text) AS dealer_id
     FROM auditcore.p2_dms_dumps u
     LEFT JOIN auditcore.dealers d ON d.tenant_id = u.tenant_id AND d.dealer_id = u.dealer_id
     WHERE u.tenant_id = :t AND u.status = 'ACTIVE'
@@ -69,6 +70,14 @@ def capture(args) -> None:
 
     engine = _engine()
     planned = hasattr(m, "plan_dump")
+    # One read of a dealership for all its dumps (3 Dec 2026). Each dump read the dealership's
+    # every Journey and value again: about 95 such reads a pull request (both sides), 2.8 GB of
+    # pages each on the live database -- with 12 to 20 pull requests a day, a large part of
+    # what the database did all day. Nothing is written in this run, so what the first dump of
+    # a dealership read is what its other dumps would read. A code version whose plan_dump
+    # takes no index reads per dump as before.
+    shares = planned and "index" in inspect.signature(m.plan_dump).parameters
+    indexes: dict[str, Any] = {}
     out: dict[str, Any] = {"mode": "replayed" if planned else "stored", "dumps": {}}
     connection, transaction = _read_only(engine, args.tenant)
     try:
@@ -81,7 +90,14 @@ def capture(args) -> None:
             rows: dict[str, list[Any]] = {}
             dates = models = fields = 0
             if planned:
-                plan = m.plan_dump(connection, tenant_id=args.tenant, dump_id=dump["dump_id"])
+                if shares:
+                    dealer_id = str(dump["dealer_id"])
+                    if dealer_id not in indexes:
+                        indexes[dealer_id] = m.build_index(connection, tenant_id=args.tenant, dealer_id=dealer_id)
+                    plan = m.plan_dump(connection, tenant_id=args.tenant, dump_id=dump["dump_id"],
+                                       index=indexes[dealer_id])
+                else:
+                    plan = m.plan_dump(connection, tenant_id=args.tenant, dump_id=dump["dump_id"])
                 for u in plan.updates:
                     rows[str(u["n"])] = [u["o"], u["b"], refs.get(u["j"] or "", u["j"]), u["dt"]]
                 # What the change would write (2026-11-21): DMS dates onto papers, models listed.
