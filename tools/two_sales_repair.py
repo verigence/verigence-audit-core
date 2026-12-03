@@ -26,12 +26,22 @@ Two more bookings had the pages of several sales *carried* into them by the drop
                    row and in the worker's log) and changes nothing.
     undo           asks for the job with "-commit".
 
+The same-file check raised "Same file being uploaded ... the OTF differs ... the Team Lead
+decides" between a customer's two bookings (3 Dec 2026: UTK-SB-261203-001, -002, -003). The
+check no longer does (uc03_p2_same_file.two_bookings) and takes such an alert down the next
+time it looks at either booking:
+
+    alerts-dry-run  asks for the existing SAME_SALE_SETTLE job, as a dry run, on the bookings
+                    of the alerts of that kind still showing (or REPAIR_ALERT_REFERENCES): the
+                    job row says which alerts would come down and whether anything else moves.
+    alerts          the same with "-commit".
+
 The log carries journey references, file positions, page counts, decisions and reason codes
 only: never a customer's name, a file's name, a PAN or a number read off a paper.
 
     DATABASE_URL, REPAIR_TENANT_ID, REPAIR_REFERENCES (comma separated),
     REPAIR_UNDO (comma separated <BOOKING_REF><<READ_REF>)
-    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo
+    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo|alerts-dry-run|alerts
 """
 from __future__ import annotations
 
@@ -109,10 +119,42 @@ def _ask_undo(connection, tenant_id: str, *, commit: bool) -> None:
           if job_id else "That job already waits or runs; not asked again.")
 
 
+def _ask_alerts(connection, tenant_id: str, *, commit: bool) -> None:
+    references = [r.strip() for r in os.environ.get("REPAIR_ALERT_REFERENCES", "").split(",") if r.strip()]
+    if not references:
+        references = sorted({ref for row in connection.execute(
+            text("SELECT a.subject_journey_reference, r.journey_reference FROM auditcore.p2_tenant_alerts a "
+                 "LEFT JOIN auditcore.journeys r ON r.tenant_id=a.tenant_id AND r.journey_id=a.related_journey_id "
+                 "WHERE a.tenant_id=:t AND a.alert_kind='SAME_FILE_UPLOADED' AND a.alert_status='PUBLISHED' "
+                 "AND a.outcome='KEPT_NO_BOOKING_REFERENCE' AND a.expires_at_utc > now() "
+                 "AND a.payload->>'keptReason' LIKE 'the OTF differs%'"), {"t": tenant_id}).all()
+            for ref in row if ref})
+    if not references:
+        print("No alert of that kind is showing: nothing asked for.")
+        return
+    tag = f"{tenant_id}:two-bookings-2026-12-03{'-commit' if commit else ''}"
+    job_id = connection.execute(
+        text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+             "SELECT 'SAME_SALE_SETTLE', CAST(:tag AS varchar), CAST(:refs AS text[]), 'two-sales-repair' "
+             "WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind='SAME_SALE_SETTLE' "
+             "                  AND tag = CAST(:tag AS varchar) AND status IN ('PENDING', 'RUNNING')) "
+             "RETURNING job_id"),
+        {"tag": tag, "refs": references},
+    ).scalar_one_or_none()
+    print(f"Asked for: SAME_SALE_SETTLE job {job_id} ({'commit' if commit else 'dry run'}) on "
+          f"{len(references)} booking(s): {', '.join(references)}"
+          if job_id else "That job already waits or runs; not asked again.")
+
+
 def main(mode: str) -> int:
     tenant_id = os.environ["REPAIR_TENANT_ID"].strip()
     references = [r.strip() for r in os.environ["REPAIR_REFERENCES"].split(",") if r.strip()]
     engine = create_engine(os.environ["DATABASE_URL"])
+    if mode in ("alerts-dry-run", "alerts"):
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            _ask_alerts(connection, tenant_id, commit=mode == "alerts")
+        return 0
     if mode in ("undo-dry-run", "undo"):
         with engine.begin() as connection:
             set_tenant_context(connection, tenant_id)

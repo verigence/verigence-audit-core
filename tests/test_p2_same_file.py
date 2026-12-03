@@ -1722,6 +1722,46 @@ def test_a_shared_receipt_number_does_not_join_two_sales_that_the_papers_tell_ap
     assert booking_identified(firm, _identity(name="Asha Kumari Das", booking_refs=frozenset({"B-13348112"}), **shared))
 
 
+def test_two_bookings_of_one_customer_are_told_apart_by_their_numbers():
+    """Product owner 2026-11-01 and 2026-11-14: the customer's other booking has another booking
+    number and nothing in common. One digit apart is two bookings only when the PC filed the
+    two under two numbers; otherwise it can be one form read twice."""
+    from audit_core.uc03_p2_same_file import two_bookings
+
+    outlet, dealer = uuid4(), uuid4()
+    place = {"outlet_id": outlet, "dealer_id": dealer}
+
+    def booking(number: str | None, **more) -> FileIdentity:
+        return _identity(booking_refs=frozenset({number} if number else ()), **place, **more)
+
+    assert two_bookings(booking("27-M-3598"), booking("27-M-3631"))           # clearly apart
+    assert not two_bookings(booking("27-M-3631"), booking("27-M-3632"))       # one digit: may be a misread
+    assert two_bookings(booking("27-M-3631", filed_numbers=frozenset({"27-MO-3631"})),
+                        booking("27-M-3632", filed_numbers=frozenset({"27-MO-3632"})))
+    assert two_bookings(booking("44", filed_numbers=frozenset({"3932"})),
+                        booking("47", filed_numbers=frozenset({"3935"})))
+    # Filed under one number, or only one of them filed: not told apart by the filing.
+    assert not two_bookings(booking("27-M-3631", filed_numbers=frozenset({"27-MO-3631"})),
+                            booking("27-M-3632", filed_numbers=frozenset({"27-MO-3631"})))
+    assert not two_bookings(booking("27-M-3631", filed_numbers=frozenset({"27-MO-3631"})), booking("27-M-3632"))
+    assert two_bookings(booking("B-13412393"), booking("B-13102270"))
+    # A docket number against an order number can be one booking's two numbers: never told
+    # apart by them, whatever the files were filed under.
+    assert not two_bookings(booking("109"), booking("B-13277475"))
+    assert not two_bookings(booking("767", filed_numbers=frozenset({"767"})),
+                            booking("B-13465018", filed_numbers=frozenset({"B-13465018"})))
+    assert not two_bookings(booking("4675"), booking("1-F-27-B-23695"))
+    # Never when a number is not read on one, or something is in common.
+    assert not two_bookings(booking(None), booking("27-M-3631"))
+    assert not two_bookings(booking("27-M-3598"), booking("27-M-3598"))
+    receipt = {"receipt_numbers": frozenset({"M262700332"})}
+    assert not two_bookings(booking("27-M-3598", **receipt), booking("27-M-3631", **receipt))
+    vin = {"vin": "MA1ZZ2ZXT6K11844"}
+    assert not two_bookings(booking("27-M-3598", **vin), booking("27-M-3631", **vin))
+    chassis = {"chassis": frozenset({"K11844"})}
+    assert not two_bookings(booking("27-M-3598", **chassis), booking("27-M-3631", **chassis))
+
+
 def test_one_of_several_sales_of_a_customer_is_not_joined_on_a_shared_receipt():
     """2026-12-03: four vehicles of one customer, one model, each file under its own docket
     number, and the same receipt number in more than one file. The settle took the file of
