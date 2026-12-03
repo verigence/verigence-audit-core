@@ -92,6 +92,8 @@ def main() -> None:
                         f"ORDER BY {order} LIMIT 50 OFFSET 0) SELECT count(*) FROM page")
                 plan_named(c, f"list page (the scoped set only), {role_code}", page, base)
 
+            if os.environ.get("ONLY_FIRST_TWO", "yes") == "yes":
+                continue
             # 3. the names of people
             seen.clear()
             known_names(c, tenant_id=tenant)
@@ -150,8 +152,12 @@ def report(title: str, plan: list[str]) -> None:
             continue
         kind, index, relation, rows, loops = m.group(1), m.group(2), m.group(3), float(m.group(4)), int(m.group(5))
         pages = 0
-        if n + 1 < len(plan) and plan[n + 1].strip().startswith("Buffers"):
-            pages = sum(int(x) for x in PAGES.findall(plan[n + 1].split("temp")[0]))
+        for later in plan[n + 1:n + 12]:  # the node's own lines, up to the next node
+            if "->" in later or later.strip().startswith(("SubPlan", "InitPlan", "CTE ", "Planning", "Execution")):
+                break
+            if later.strip().startswith("Buffers"):
+                pages = sum(int(x) for x in PAGES.findall(later.split("temp")[0]))
+                break
         key = f"{kind} {index or relation or '?'}" + (f" on {relation}" if index and relation else "")
         by[key][0] += pages
         by[key][1] += rows * loops
