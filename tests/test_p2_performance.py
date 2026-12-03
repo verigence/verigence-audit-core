@@ -924,3 +924,15 @@ def test_the_upload_summary_finds_a_bulk_file_through_its_indexes(setup):
         # row; now the upload is what the index is asked for.
         assert not by_its_upload(as_before)
         assert by_its_upload(uk._SQL)
+
+        # The copy event of a carried page is found by its Journey and upload (migration 0271),
+        # not by reading every activity event of the Journey: with a busy Journey's worth of
+        # other events on file, the lookup goes to the index that holds copy events only.
+        connection.execute(text("""
+            INSERT INTO auditcore.p2_activity_events (tenant_id, journey_id, event_type, subject_type, subject_id, details)
+            SELECT CAST(:t AS varchar), CAST(:j AS uuid), 'PAGE_READ', 'PAGE', 'page-' || g, '{}'::jsonb
+            FROM generate_series(1, 4000) g"""), {"t": s.journey.tenant_id, "j": carried})
+        connection.execute(text("ANALYZE auditcore.p2_activity_events"))
+        assert "ix_p2_activity_events_copied" in "\n".join(
+            str(r[0]) for r in connection.execute(text("EXPLAIN " + uk._SQL), window).all())
+        assert rows(uk._SQL) == answer
