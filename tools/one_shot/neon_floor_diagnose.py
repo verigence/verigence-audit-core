@@ -161,5 +161,27 @@ def part_three() -> None:
             print(f"not available: {type(exc).__name__}: {str(exc)[:200]}")
 
 
+def part_four() -> None:
+    """What the application itself asks the database again and again (3 Dec 2026)."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "statistics cover", "SELECT now() AS now_utc, (SELECT min(backend_start) FROM pg_stat_activity) AS oldest_backend")
+        base = """
+            SELECT s.calls, round(s.total_exec_time / 1000) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   s.rows / GREATEST(s.calls, 1) AS rows_per_call,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 230) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'audit_core_runtime'
+              AND s.query !~* '^(begin|commit|rollback|set |select set_config|show )'
+        """
+        show(conn, "application: statements taking most database time", base + " ORDER BY s.total_exec_time DESC LIMIT 28")
+        show(conn, "application: statements called most", base + " ORDER BY s.calls DESC LIMIT 28")
+        show(conn, "application: totals", """
+            SELECT sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s,
+                   sum(s.calls) FILTER (WHERE s.query ~* '^(begin|commit|rollback|select set_config)') AS wrapper_calls
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'audit_core_runtime'""")
+
+
 if __name__ == "__main__":
-    part_three()
+    part_four()
