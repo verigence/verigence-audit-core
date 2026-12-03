@@ -157,6 +157,10 @@ _PAPER_IDENTITY: dict[str, tuple[str, ...]] = {
 # Two numbers printed as one ("OR2D.../OR2611...", an RTO receipt): each part long enough to
 # be a number of its own. A policy number's own strokes ("2311/1234/00") are not parts.
 _PART_LENGTH = 10
+# Letters a reading takes for digits and back. Live: one accessory invoice of UTK-JP-261101-001 is
+# read "C1R27A00000154" on one reading and "CIR27A00000154" on another. Numbers that run in
+# sequence differ in their digits, never only in these.
+_LOOK_ALIKE = str.maketrans("OIL", "011")
 # The owner's papers -- in use, or (:ever) any it has or had: each with its page's fingerprint and
 # whether it prints the chassis.
 _OWNER_PAPERS_SQL = """
@@ -302,9 +306,10 @@ def _pairs(connection: Connection, tenant_id: str, journey_id: UUID) -> list[tup
 
 
 def _number(value: Any) -> frozenset[str]:
-    """A printed number as compared: letters and digits only; two long numbers printed as one are
-    two numbers."""
-    parts = [re.sub(r"[^A-Za-z0-9]", "", part).upper() for part in re.split(r"[/,;|]", str(value or ""))]
+    """A printed number as compared: letters and digits only, look-alike letters as their digits;
+    two long numbers printed as one are two numbers."""
+    parts = [re.sub(r"[^A-Za-z0-9]", "", part).upper().translate(_LOOK_ALIKE)
+             for part in re.split(r"[/,;|]", str(value or ""))]
     parts = [part for part in parts if part]
     if len(parts) > 1 and all(len(part) >= _PART_LENGTH for part in parts):
         return frozenset(parts)

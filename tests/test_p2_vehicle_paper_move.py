@@ -359,6 +359,11 @@ def test_the_same_paper_is_told_by_its_own_number_or_date_not_by_its_kind():
     assert not same_paper("form_21", {"certificate_number": "C1", "invoice_number": "INV7"},
                           {"certificate_number": "C2", "invoice_number": "INV7"})
     assert not same_paper("accessory_invoice_dms", {}, {"invoice_number": "C1R27A00000154"})
+    # One invoice read with a letter for a digit is the same invoice; the next invoice is not.
+    assert same_paper("accessory_invoice_dms", {"invoice_number": "CIR27A00000154"},
+                      {"invoice_number": "C1R27A00000154"})
+    assert not same_paper("accessory_invoice_dms", {"invoice_number": "C1R27A00000154"},
+                          {"invoice_number": "C1R27A00000155"})
 
 
 def test_a_page_taken_off_while_the_owner_held_another_paper_is_carried_to_the_owner(s):  # noqa: F811
