@@ -238,8 +238,12 @@ def test_the_holders_own_recompute_asks_for_the_move_when_its_files_show_two_veh
     assert [(j["tag"], list(j["reports"]), j["requested_by"]) for j in jobs] == [
         (move_tag(tenant, case["holder_ref"]), [case["holder_ref"]], PLANNER)]   # asked once
     assert summary["vehicle_paper_move_asked"] is False                          # not again within the half hour
+    checks = "SELECT checks FROM auditcore.p2_journey_file_identity WHERE tenant_id=:t AND journey_id=:j"
+    assert [c["check"] for c in _sql(s, checks, j=case["holder"].journey_id)[0]["checks"]] == ["MULTIPLE_VEHICLES"]
     out = run_vehicle_paper_move(s.journey.engine, jobs[0]["tag"], list(jobs[0]["reports"]))
     assert [(i["paper"], i["outcome"]) for i in out["items"]] == [("gate_pass", "MOVED")]
+    # The page is off the booking: its files show one vehicle again.
+    assert _sql(s, checks, j=case["holder"].journey_id)[0]["checks"] == []
 
 
 def test_when_the_owner_already_holds_that_paper_it_is_only_taken_off_the_holder(s):  # noqa: F811

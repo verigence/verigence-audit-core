@@ -348,6 +348,11 @@ def _carry_out(engine: Engine, tenant_id: str, item: dict[str, Any], *, tag: str
         )
         for journey in (holder, owner):
             note_facts_changed(connection, tenant_id=tenant_id, journey_id=journey["journey_id"], reason=EVENT)
+        # The holder's files are looked at again now, so "more than one vehicle" comes off it
+        # (the owner's are when the page is read there).
+        from audit_core.uc03_p2_file_identity import apply_file_identity
+
+        apply_file_identity(connection, tenant_id=tenant_id, journey_id=holder["journey_id"])
     logger.info("p2_vehicle_paper_moved", tenant_id=tenant_id, tag=tag, **_shown(item, outcome))
     return outcome
 
@@ -444,6 +449,20 @@ def run_vehicle_paper_move(engine: Engine, tag: str, reports: list[str]) -> dict
                     totals["failed"] += 1
                     items.append({**_shown(item, "FAILED"), "why": f"{type(exc).__name__}: {exc}"[:300]})
                     logger.warning("vehicle_paper_move_failed", tag=tag, **_shown(item, "FAILED"), exc_info=True)
+    if commit:
+        # Each booking looked at has its files looked at again: a "more than one vehicle" flag
+        # left by a page that is no longer on it comes off.
+        from audit_core.uc03_p2_file_identity import apply_file_identity
+
+        for row in rows:
+            try:
+                with engine.begin() as connection:
+                    set_tenant_context(connection, tenant_id)
+                    apply_file_identity(connection, tenant_id=tenant_id, journey_id=UUID(str(row["journey_id"])))
+            except Exception:
+                totals["failed"] += 1
+                logger.warning("vehicle_paper_move_recompute_failed", tag=tag, reference=row["journey_reference"],
+                               exc_info=True)
     found = {str(r["journey_reference"]) for r in rows}
     result = {"commit": commit, **totals, "notFound": [r for r in references if r not in found], "items": items}
     logger.info("vehicle_paper_move_finished", tag=tag, tenant_id=tenant_id, commit=commit, **totals)
