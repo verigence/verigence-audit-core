@@ -50,14 +50,30 @@ def main() -> None:
         c.execute(text("SELECT set_config('app.platform_super_admin', 'true', false)"))
         tenant = c.execute(text("SELECT tenant_id FROM auditcore.journeys GROUP BY 1 ORDER BY count(*) DESC LIMIT 1")).scalar_one()
         c.commit()
+    with engine.connect() as c:
+        print("roles:", [dict(r._mapping) for r in c.execute(text(
+            "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname IN ('neondb_owner', 'audit_core_runtime', "
+            "'di_runtime') OR rolname = current_user"))])
+        print("values table:", dict(c.execute(text(
+            "SELECT relrowsecurity, relforcerowsecurity, pg_get_userbyid(relowner) AS owner FROM pg_class "
+            "WHERE oid = 'auditcore.journey_document_extracted_fields'::regclass")).one()._mapping))
+        c.commit()
+    for role in (None, "audit_core_runtime"):
+        measure(engine, seen, tenant, role)
+
+
+def measure(engine, seen, tenant, role) -> None:
+    print(f"\n===== as {role or 'the connecting role'}")
     totals = {"customer": [], "number": []}
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
+        if role:
+            c.execute(text(f"SET LOCAL ROLE {role}"))
         set_tenant_context(c, tenant)
         journeys = c.execute(text("""
             SELECT journey_id FROM auditcore.rule_executions
             WHERE tenant_id = :t AND evaluated_at_utc > now() - interval '4 hours'
-            GROUP BY journey_id ORDER BY max(evaluated_at_utc) DESC LIMIT 40"""), {"t": tenant}).scalars().all()
+            GROUP BY journey_id ORDER BY max(evaluated_at_utc) DESC LIMIT 14"""), {"t": tenant}).scalars().all()
         print(f"{len(journeys)} bookings checked most recently")
         for n, journey in enumerate(journeys, start=1):
             seen.clear()
@@ -80,7 +96,7 @@ def main() -> None:
                 busy = []
                 for line in plan:
                     m = re.search(r"(Seq Scan|Index Scan|Index Only Scan|Bitmap Index Scan|Bitmap Heap Scan)[^(]*?(?:using |on )(\S+).*actual rows=([\d.]+) loops=(\d+)", line)
-                    if m and float(m.group(3)) * int(m.group(4)) >= 300:
+                    if m and float(m.group(3)) * int(m.group(4)) >= 1000:
                         busy.append(f"{m.group(1)} {m.group(2)} rows={float(m.group(3)) * int(m.group(4)):.0f}")
                 print(f"booking {n} {kind}: {ms:.1f} ms, {pages * 8 / 1024:.0f} MB touched | {shape(params)}"
                       + (" | " + "; ".join(QUOTED.sub("<v>", b) for b in busy[:5]) if busy else ""))
