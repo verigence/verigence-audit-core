@@ -175,7 +175,7 @@ def part_four() -> None:
             WHERE r.rolname = 'audit_core_runtime'
               AND s.query !~* '^(begin|commit|rollback|set |select set_config|show )'
         """
-        show(conn, "application: statements taking most database time", base + " ORDER BY s.total_exec_time DESC LIMIT 28")
+        show(conn, "application: statements taking most database time", base + " ORDER BY s.total_exec_time DESC LIMIT 40")
         show(conn, "application: statements called most", base + " ORDER BY s.calls DESC LIMIT 28")
         show(conn, "application: totals", """
             SELECT sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s,

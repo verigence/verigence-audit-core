@@ -114,7 +114,7 @@ def http(label: str, path: str) -> None:
     for key, (count, tx, biggest, _rx) in sorted(by.items(), key=lambda kv: -kv[1][1])[:30]:
         print(f"{tx / 1e6:9.1f} MB {100 * tx / total:5.1f}%  {count:7d} calls  avg {tx / count / 1e3:8.1f} KB  max {biggest / 1e3:9.1f} KB  {key}")
     print("-- most calls")
-    for key, (count, tx, _b, _rx) in sorted(by.items(), key=lambda kv: -kv[1][0])[:25]:
+    for key, (count, tx, _b, _rx) in sorted(by.items(), key=lambda kv: -kv[1][0])[:40]:
         print(f"{count:7d} calls  {tx / 1e6:9.1f} MB  {key}")
     spent: dict[str, list[float]] = defaultdict(lambda: [0, 0.0, 0.0])
     for r in data:
@@ -125,7 +125,7 @@ def http(label: str, path: str) -> None:
         entry[1] += ms
         entry[2] = max(entry[2], ms)
     print("-- most time spent answering")
-    for key, (count, ms, worst) in sorted(spent.items(), key=lambda kv: -kv[1][1])[:25]:
+    for key, (count, ms, worst) in sorted(spent.items(), key=lambda kv: -kv[1][1])[:40]:
         print(f"{ms / 1000:8.0f} s total  {int(count):6d} calls  avg {ms / count:7.0f} ms  max {worst:7.0f} ms  {key}")
     agents = Counter(str(r.get("clientUa") or "")[:40] for r in data)
     print("-- callers:", agents.most_common(8))
