@@ -190,7 +190,7 @@ def part_five() -> None:
         show(conn, "duplicate lookups as the application ran them (old and new statements)", """
             SELECT CASE WHEN s.query ~ 'UNION' THEN 'new' ELSE 'old' END AS statement,
                    CASE WHEN s.query ~ 'AS kind|v\\.kind' THEN 'same number' ELSE 'same customer' END AS lookup,
-                   s.calls, round(s.total_exec_time / 1000, 1) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   s.calls, round((s.total_exec_time / 1000)::numeric, 1) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
                    round(s.max_exec_time::numeric) AS worst_ms,
                    round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
                    s.rows / GREATEST(s.calls, 1) AS rows_per_call
