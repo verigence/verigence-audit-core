@@ -136,6 +136,44 @@ def test_when_more_of_the_holders_papers_print_the_other_chassis_the_team_lead_d
     assert _documents(s, case["holder"])["rto_challan"] == ["ACTIVE"] and not _carried(s, case["owner"])
 
 
+def _customer(s, journey: P2Journey, name: str) -> None:  # noqa: F811
+    _sql(s, "INSERT INTO auditcore.p2_journey_file_identity (tenant_id, journey_id, customer_name) "
+            "VALUES (:t, :j, :n) ON CONFLICT (tenant_id, journey_id) DO UPDATE SET customer_name=EXCLUDED.customer_name",
+         j=journey.journey_id, n=name)
+
+
+def _named_insurance(s, journey: P2Journey, chassis: str, insured: str) -> None:  # noqa: F811
+    from p2_support import add_extracted_field
+
+    unit = _paper(s, journey, "insurance_cover", chassis)
+    document = _sql(s, "SELECT di_document_id FROM auditcore.p2_document_queue WHERE tenant_id=:t AND queue_id=:q",
+                    q=unit)[0]["di_document_id"]
+    add_extracted_field(journey, di_document_id=document, field_key="insured_name", value=insured,
+                        document_type="insurance_cover")
+
+
+def test_a_paper_in_the_holders_customers_name_for_another_customers_vehicle_is_not_moved(s):  # noqa: F811
+    """An insurance cover naming this booking's customer for a vehicle invoiced to another
+    customer is not a filing slip: the Team Lead looks at it."""
+    case = _two_vehicles(s, paper_chassis=SECOND)  # the RTO receipt is the holder's own this time
+    _customer(s, case["holder"], "ASHA DAS")
+    _customer(s, case["owner"], "RAVI KUMAR NAYAK")
+    _named_insurance(s, case["holder"], FIRST, "MRS ASHA DAS")
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["skipped"]) == (0, 1) and "not a filing slip" in out["items"][0]["why"]
+    assert _documents(s, case["holder"])["insurance_cover"] == ["ACTIVE"] and not _carried(s, case["owner"])
+
+
+def test_a_paper_in_the_owners_name_filed_with_another_customer_is_moved(s):  # noqa: F811
+    case = _two_vehicles(s, paper_chassis=SECOND)
+    _customer(s, case["holder"], "ASHA DAS")
+    _customer(s, case["owner"], "RAVI KUMAR NAYAK")
+    _named_insurance(s, case["holder"], FIRST, "RAVI KUMAR NAYAK")
+    out = run_vehicle_paper_move(s.journey.engine, f"{s.journey.tenant_id}:look-commit", [case["holder_ref"]])
+    assert (out["moved"], out["skipped"]) == (1, 0)
+    assert _documents(s, case["holder"])["insurance_cover"] == ["VOIDED"] and len(_carried(s, case["owner"])) == 1
+
+
 def test_when_the_owner_already_holds_that_paper_it_is_only_taken_off_the_holder(s):  # noqa: F811
     case = _two_vehicles(s)
     _paper(s, case["owner"], "rto_challan", FIRST)

@@ -22,6 +22,9 @@ finds the pair; the rest is checked here):
 - the holder's own chassis is on at least as many of its vehicle papers (invoice, insurance, RC,
   RTO receipt) as the other chassis is: when more of its papers print the other chassis, it is
   not clear which paper is the stray one, and the Team Lead decides;
+- the paper is not in the holder's customer's name while the owner is another customer: an
+  insurance cover or RC naming this booking's customer for another customer's invoiced vehicle
+  is not a filing slip but something for the Team Lead to look at (the finding stays);
 - neither booking is cancelled, a duplicate or review-complete, and the paper's page is read.
 
 How
@@ -97,6 +100,18 @@ _SUPPORT_SQL = """
       AND e.document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally', 'insurance_cover', 'vehicle_rc',
                                   'rto_challan')
     GROUP BY 1
+"""
+# The person a paper names (an RTO receipt names none that is read).
+_PAPER_NAME_SQL = """
+    SELECT f.effective_value #>> '{}'
+    FROM auditcore.journey_document_extracted_fields f
+    WHERE f.tenant_id = :t AND f.journey_id = :j AND f.di_document_id = :d
+      AND f.field_key IN ('insured_name', 'owner_name')
+      AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
+    LIMIT 1
+"""
+_CUSTOMER_SQL = """
+    SELECT customer_name FROM auditcore.p2_journey_file_identity WHERE tenant_id = :t AND journey_id = :j
 """
 _OWNER_HOLDS_SQL = """
     SELECT EXISTS (
@@ -182,7 +197,7 @@ def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[di
         _CHASSIS_TAIL,
         other_vehicle_paper,
     )
-    from audit_core.uc03_p2_file_identity import _edits
+    from audit_core.uc03_p2_file_identity import _edits, names_match
 
     items: list[dict[str, Any]] = []
     seen: set[UUID] = set()
@@ -214,6 +229,8 @@ def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[di
             {"t": tenant_id, "j": holder["journey_id"], "kinds": list(found["papers"]), "tail": _CHASSIS_TAIL,
              "chassis": chassis},
         ).mappings().all()
+        customers = [connection.execute(text(_CUSTOMER_SQL), {"t": tenant_id, "j": j["journey_id"]}).scalar_one_or_none()
+                     for j in (holder, owner)]
         for unit in units:
             if unit["queue_id"] in seen:
                 continue
@@ -221,7 +238,14 @@ def plan(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[di
             item = {"holder": holder, "owner": owner, "chassis": chassis, "holderChassis": found["holderChassis"],
                     "unit": dict(unit), "kind": str(unit["document_type_key"]),
                     "pages": [int(p) for p in (unit["page_numbers"] or [unit["page_number"]])]}
-            if why:
+            named = None if why else connection.execute(
+                text(_PAPER_NAME_SQL), {"t": tenant_id, "j": holder["journey_id"], "d": unit["di_document_id"]},
+            ).scalar_one_or_none()
+            if (named and customers[0] and not names_match(customers[0], customers[1])
+                    and names_match(named, customers[0]) and not names_match(named, customers[1])):
+                item.update(action="SKIP", why="the paper is in the holder's customer's name and the vehicle is "
+                                               "another customer's: not a filing slip")
+            elif why:
                 item.update(action="SKIP", why=why)
             elif connection.execute(
                     text(_OWNER_HOLDS_SQL), {"t": tenant_id, "j": owner["journey_id"], "tail": _CHASSIS_TAIL,
