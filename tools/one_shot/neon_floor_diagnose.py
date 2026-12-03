@@ -5,6 +5,7 @@ Counts and sizes only; no customer data. Never writes.
 from __future__ import annotations
 
 import os
+import time
 
 import psycopg
 from psycopg.rows import dict_row
@@ -19,6 +20,40 @@ def show(conn, title: str, sql: str) -> None:
                 print(" | ".join(f"{k}={v}" for k, v in row.items()))
     except Exception as exc:  # noqa: BLE001 - one section failing must not hide the others
         print(f"not available: {type(exc).__name__}: {str(exc)[:200]}")
+
+
+TABLES = ('journey_document_extracted_fields', 'document_field_values', 'p2_tasks', 'p2_activity_events',
+          'extracted_facts', 'p2_document_queue', 'p2_work_queue', 'evidence', 'invoice_review_values',
+          'p2_dms_dump_rows', 'p2_upload_batches', 'rule_executions')
+
+
+def scans(conn) -> dict[str, dict]:
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        return {r["relname"]: r for r in conn.execute("""
+            SELECT s.relname, s.seq_scan, s.seq_tup_read, s.idx_scan, io.heap_blks_read, io.heap_blks_hit,
+                   pg_relation_size(s.relid) AS heap_bytes
+            FROM pg_stat_user_tables s JOIN pg_statio_user_tables io USING (relid)
+            WHERE s.schemaname = 'auditcore'""").fetchall()}
+
+
+def scan_sample(conn, seconds: int) -> None:
+    before = scans(conn)
+    time.sleep(seconds)
+    after = scans(conn)
+    rows = []
+    for name, b in after.items():
+        a = before.get(name)
+        if not a:
+            continue
+        d = {k: (b[k] or 0) - (a[k] or 0) for k in ("seq_scan", "seq_tup_read", "idx_scan", "heap_blks_read", "heap_blks_hit")}
+        if d["seq_scan"] or d["heap_blks_read"]:
+            rows.append((name, d, b["heap_bytes"]))
+    print(f"\n===== {seconds} second sample: full-table reads and reads from outside the buffer cache")
+    for name, d, size in sorted(rows, key=lambda r: -(r[1]["seq_scan"] * r[2] + r[1]["heap_blks_read"] * 8192))[:22]:
+        print(f"{name}: table={size / 1e6:.0f}MB full_scans={d['seq_scan']} rows_read_by_them={d['seq_tup_read']} "
+              f"index_scans={d['idx_scan']} read_outside_buffers={d['heap_blks_read'] * 8192 / 1e6:.0f}MB "
+              f"read_in_buffers={d['heap_blks_hit'] * 8192 / 1e6:.0f}MB")
 
 
 def main() -> None:
@@ -72,5 +107,29 @@ def main() -> None:
                    blks_read, blks_hit, stats_reset FROM pg_stat_database WHERE datname = current_database()""")
 
 
+def part_two() -> None:
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        scan_sample(conn, int(os.environ.get("SAMPLE_SECONDS", "150")))
+        show(conn, "since 27 Nov: statements that read most from outside the buffer cache", """
+            SELECT calls, round(total_exec_time / 1000) AS total_s, round(mean_exec_time::numeric, 1) AS mean_ms,
+                   pg_size_pretty(shared_blks_read * 8192) AS read_outside, pg_size_pretty(shared_blks_hit * 8192) AS read_in_buffers,
+                   round((shared_blks_read + shared_blks_hit) * 8.0 / 1024 / GREATEST(calls, 1), 1) AS mb_per_call, rows,
+                   left(regexp_replace(query, '\\s+', ' ', 'g'), 330) AS statement
+            FROM public.pg_stat_statements
+            ORDER BY shared_blks_read DESC LIMIT 14""")
+        show(conn, "since 27 Nov: statements that take most database time", """
+            SELECT calls, round(total_exec_time / 1000) AS total_s, round(mean_exec_time::numeric, 1) AS mean_ms,
+                   round((shared_blks_read + shared_blks_hit) * 8.0 / 1024 / GREATEST(calls, 1), 1) AS mb_per_call, rows,
+                   left(regexp_replace(query, '\\s+', ' ', 'g'), 330) AS statement
+            FROM public.pg_stat_statements
+            ORDER BY total_exec_time DESC LIMIT 14""")
+        show(conn, "indexes on the most-read tables", f"""
+            SELECT tablename, indexname, regexp_replace(indexdef, '^.* USING ', '') AS definition
+            FROM pg_indexes WHERE schemaname = 'auditcore' AND tablename IN {TABLES[:5]!r}
+            ORDER BY 1, 2""")
+
+
 if __name__ == "__main__":
     main()
+    part_two()
