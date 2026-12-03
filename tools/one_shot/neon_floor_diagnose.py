@@ -305,4 +305,5 @@ def part_eight() -> None:
 
 
 if __name__ == "__main__":
-    part_eight()
+    part_five()
+    part_six()
