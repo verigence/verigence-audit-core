@@ -304,6 +304,38 @@ def part_eight() -> None:
             WHERE n.nspname = 'docintel' AND c.relkind = 'r' AND c.relname IN ('extracted_facts', 'document_field_values', 'documents')""")
 
 
+def part_nine() -> None:
+    """The work queue the worker polls: how many rows by state, and its indexes (counts only)."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        try:
+            with conn.transaction():
+                conn.execute("SET TRANSACTION READ ONLY")
+                conn.execute("SELECT set_config('app.platform_super_admin', 'true', true)")
+                print("\n===== work queue rows by state")
+                for r in conn.execute("""
+                        SELECT work_status, count(*) AS n,
+                               count(*) FILTER (WHERE next_attempt_at_utc > now()) AS not_before_later,
+                               count(*) FILTER (WHERE next_attempt_at_utc > now() + interval '1 hour') AS later_than_an_hour,
+                               count(DISTINCT work_type) AS kinds, min(queued_at_utc)::date AS oldest
+                        FROM auditcore.p2_work_queue GROUP BY 1 ORDER BY 2 DESC""").fetchall():
+                    print(" | ".join(f"{k}={v}" for k, v in r.items()))
+                print("\n===== waiting or running work by kind")
+                for r in conn.execute("""
+                        SELECT work_type, work_status, count(*) AS n,
+                               count(*) FILTER (WHERE next_attempt_at_utc > now()) AS not_before_later
+                        FROM auditcore.p2_work_queue WHERE work_status IN ('PENDING', 'RETRY_WAIT', 'CLAIMED', 'PROCESSING')
+                        GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 14""").fetchall():
+                    print(" | ".join(f"{k}={v}" for k, v in r.items()))
+        except Exception as exc:  # noqa: BLE001
+            print(f"not available: {type(exc).__name__}: {str(exc)[:200]}")
+        show(conn, "indexes on the work queue", """
+            SELECT indexname, regexp_replace(indexdef, '^.* USING ', '') AS definition,
+                   pg_size_pretty(pg_relation_size((schemaname || '.' || indexname)::regclass)) AS size
+            FROM pg_indexes WHERE schemaname = 'auditcore' AND tablename = 'p2_work_queue' ORDER BY 1""")
+
+
 if __name__ == "__main__":
     part_five()
     part_six()
+    part_nine()
