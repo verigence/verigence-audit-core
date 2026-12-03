@@ -1448,6 +1448,59 @@ def _the_finding(c) -> dict:
     return findings[0]
 
 
+def _title(c, finding: dict) -> str:
+    return c.execute(text("SELECT title FROM auditcore.audit_findings WHERE audit_finding_id=:f"),
+                     {"f": finding["audit_finding_id"]}).scalar_one()
+
+
+def test_a_paper_of_one_vehicle_filed_on_the_other_vehicles_booking_is_not_one_vehicle(two_journeys) -> None:
+    """Live 3 Dec 2026, ADI-BO-261203-009 and -010: one customer's two vehicles, each booking
+    with its own invoice; the RTO receipt of the first was scanned into the second's file. The
+    finding said "The same vehicle is on another booking ... merge the bookings"."""
+    c = two_journeys
+    _chassis_on(c, c.journey_a, "MA1ZZ2ZXT6K11844")
+    _chassis_on(c, c.journey_b, "MA1ZZ2ZXT6K22895")
+    _document(c, journey_id=c.journey_b, document_type_key="rto_challan", field_key="chassis_number",
+              value="MA1ZZ2ZXT6K11844")
+    _sync_both(c)
+    finding = _the_finding(c)
+    assert finding["severity"] == "MEDIUM"
+    assert _title(c, finding) == "A paper of one vehicle is filed on the booking of another"
+    text_ = finding["description"]
+    assert "RTO receipt" in text_ and "Do not merge the bookings" in text_ and "merge the bookings." in text_
+    assert "...T6K11844" in text_ and "...T6K22895" in text_
+    basis = c.execute(text("SELECT e.safe_payload->>'matchBasis' FROM auditcore.audit_finding_events e "
+                           "WHERE e.audit_finding_id=:f AND e.event_type='RAISED'"),
+                      {"f": finding["audit_finding_id"]}).scalar_one()
+    assert basis == "OTHER_VEHICLE_PAPER"
+
+
+def test_a_same_vehicle_finding_is_replaced_once_both_invoices_show_two_vehicles(two_journeys) -> None:
+    """The finding open on ADI-BO-261203-009 was raised as "the same vehicle": when the check
+    runs again it is replaced by the one that says which paper to move."""
+    c = two_journeys
+    _chassis_on(c, c.journey_a, "MA1ZZ2ZXT6K11844")
+    _document(c, journey_id=c.journey_b, document_type_key="rto_challan", field_key="chassis_number",
+              value="MA1ZZ2ZXT6K11844")
+    _sync_both(c)
+    assert _title(c, _the_finding(c)) == "The same vehicle is on another booking"  # no invoice on the second yet
+    _chassis_on(c, c.journey_b, "MA1ZZ2ZXT6K22895")
+    _sync_both(c)
+    finding = _the_finding(c)
+    assert _title(c, finding) == "A paper of one vehicle is filed on the booking of another"
+    assert "Do not merge the bookings" in finding["description"]
+
+
+def test_the_same_chassis_on_both_invoices_is_still_one_vehicle_on_two_bookings(two_journeys) -> None:
+    c = two_journeys
+    for j in (c.journey_a, c.journey_b):
+        _chassis_on(c, j, "MA1ZZ2ZXT6K11844")
+    _sync_both(c)
+    finding = _the_finding(c)
+    assert finding["severity"] == "CRITICAL" and _title(c, finding) == "The same vehicle is on another booking"
+    assert "Do not merge" not in finding["description"]
+
+
 def test_the_same_receipt_on_two_vehicles_goes_to_the_team_lead_not_as_a_duplicate(two_journeys) -> None:
     """Live 20 Nov 2026: receipt AMC-B/30809/26-27 (Rs 5,000, Dillip Ray, "towards booking of
     Supro Excel") on Dillip Ray's Scorpio and on Samir Ray's Supro."""
