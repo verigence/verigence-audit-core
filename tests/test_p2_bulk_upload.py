@@ -394,6 +394,39 @@ def test_a_file_joins_the_booking_it_is_of_when_the_customer_has_several(s):
     assert _exists(s, first.journey_id) and _exists(s, second.journey_id) and not _exists(s, read_on.journey_id)
 
 
+def _receipt(journey: P2Journey, number: str) -> None:
+    doc = uuid4()
+    add_evidence(journey, di_document_id=doc, document_type_key="dealer_receipt")
+    add_extracted_field(journey, di_document_id=doc, field_key="receipt_number", value=number,
+                        document_type="dealer_receipt")
+
+
+def test_one_of_several_vehicles_in_a_drop_is_not_joined_to_another_vehicles_booking_on_a_receipt(s):
+    """2026-12-03: one advance receipt for all the customer's vehicles is in each delivery file.
+    The file of docket 044 was taken to be the booking of docket 047 on that receipt."""
+    receipt = "AMC-B/30640/26-27"
+    booking = s.journey                       # the booking of docket 047, made earlier
+    _identity(booking, model="MAXX HD", otf="047")
+    _receipt(booking, receipt)
+    bulk_id = _drop(s, {"ASHA TRAVELS-3932.pdf": b"%PDF vehicle of docket 044",
+                        "ASHA TRAVELS-3935.pdf": b"%PDF vehicle of docket 047"})
+    _run_upload(s, bulk_id)
+    files = {f["original_filename"]: f for f in _files(s, bulk_id)}
+    other = _read(s, files["ASHA TRAVELS-3932.pdf"]["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(other, model="MAXX HD", otf="044")
+    _receipt(other, receipt)
+    own = _read(s, files["ASHA TRAVELS-3935.pdf"]["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(own, model="MAXX HD", otf="047")
+    _receipt(own, receipt)
+    assert _settle(s, bulk_id)["settled"] == {"KEPT_FOR_REVIEW": 1, "ADDED_TO_BOOKING": 1}
+    files = {f["original_filename"]: f for f in _files(s, bulk_id)}
+    kept, joined = files["ASHA TRAVELS-3932.pdf"], files["ASHA TRAVELS-3935.pdf"]
+    assert kept["outcome"] == "KEPT_FOR_REVIEW" and kept["placed_journey_id"] == other.journey_id
+    assert "OTF" in kept["detail"] and _exists(s, other.journey_id)
+    assert joined["outcome"] == "ADDED_TO_BOOKING" and joined["placed_journey_id"] == booking.journey_id
+    assert _exists(s, booking.journey_id) and not _exists(s, own.journey_id)
+
+
 def test_a_file_with_no_booking_of_its_customer_stays_a_new_booking(s):
     bulk_id = _drop(s, {"Bimal Sahu.pdf": b"%PDF bimal"})
     _run_upload(s, bulk_id)
