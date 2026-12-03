@@ -1299,7 +1299,10 @@ _DATE_COPIES_SQL = """
     JOIN auditcore.evidence e
       ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
      AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
-    WHERE f.tenant_id = :t AND CAST(f.journey_id AS text) = ANY(:js) AND f.field_key = :fk
+    -- The Journeys are named as ids, not as text (3 Dec 2026): compared as text the index on the
+    -- Journey could not be used, and each dump read 1.3 GB of the Project's values to find the
+    -- dates of the few hundred Journeys it matched.
+    WHERE f.tenant_id = :t AND f.journey_id = ANY(CAST(:js AS uuid[])) AND f.field_key = :fk
       AND COALESCE(e.document_type_key, f.source_document_type_key) = ANY(:docs)
       AND f.source_canonical_field_id IS NOT NULL AND f.source_fact_version IS NOT NULL
     ORDER BY f.journey_id, f.di_document_id, f.source_fact_version DESC NULLS LAST, f.updated_at_utc DESC
@@ -1317,7 +1320,8 @@ _NEWER_DUMP_DATE_SQL = """
     WHERE r.tenant_id = :t AND u.status = 'ACTIVE' AND u.dump_kind = :k AND u.dump_id <> CAST(:id AS uuid)
       AND (u.business_date > :bd OR (u.business_date = :bd AND u.uploaded_at_utc > :ua))
       AND r.outcome = 'MATCHED' AND r.match_basis = :basis AND r.event_date IS NOT NULL
-      AND CAST(r.journey_id AS text) = ANY(:js)
+      -- By id, and said to be there: the index on the rows' Journey holds only rows that have one.
+      AND r.journey_id IS NOT NULL AND r.journey_id = ANY(CAST(:js AS uuid[]))
 """
 
 
@@ -1532,10 +1536,16 @@ class DumpPlan:
     field_fixes: list[dict[str, Any]] = field(default_factory=list)
 
 
-def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> DumpPlan:
+def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID,
+              index: JourneyIndex | None = None) -> DumpPlan:
     """Match every row of one dump with Verigence as it is now, reading only: the outcome each
     row would get. match_dump stores it; tools/dms_replay.py compares it across code versions
-    on the live dumps before a change is merged (product owner 2026-11-21)."""
+    on the live dumps before a change is merged (product owner 2026-11-21).
+
+    ``index``: the dealership's Journeys as build_index gives them, when the caller has just
+    read them for another dump of the same dealership in this transaction. It is only read
+    here, never changed. Without it the dealership is read (every Journey and every value on
+    its papers: about 2.8 GB of pages on the live database, 3 Dec 2026)."""
     dump = connection.execute(
         text("SELECT dump_id, dump_kind, dealer_id, period_month, business_date, file_name, uploaded_by, "
              "uploaded_by_name, uploaded_at_utc FROM auditcore.p2_dms_dumps WHERE tenant_id = :t AND dump_id = :id"),
@@ -1547,7 +1557,8 @@ def plan_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> DumpP
     connection.execute(text("SET LOCAL idle_in_transaction_session_timeout = '5min'"))
     first, last = dump_window(dump["period_month"], dump["business_date"])
     kind, dealer_id = dump["dump_kind"], dump["dealer_id"]
-    index = build_index(connection, tenant_id=tenant_id, dealer_id=dealer_id)
+    if index is None:
+        index = build_index(connection, tenant_id=tenant_id, dealer_id=dealer_id)
     # The dealership's DMS location names (p2_dms_outlet_map, 2026-11-16), else the outlet names.
     from audit_core.uc03_p2_dms_outlet_report import outlet_map, resolve_outlet
 
@@ -1696,6 +1707,12 @@ def match_dump(connection: Connection, *, tenant_id: str, dump_id: UUID) -> dict
         {"t": tenant_id, "id": str(dump_id), "m": counts[MATCHED], "nt": counts[NOT_IN_TOOL],
          "mi": counts[MISSING], "c": counts[CANCELLED]},
     )
+    # The Journeys found that carry no SKU are queued for the SKU ladder to read this dump
+    # (product owner 2026-11-29: "use DMS dump for model discovery").
+    from audit_core.uc03_dms_sku_discovery import queue_for_dump
+
+    queue_for_dump(connection, tenant_id=tenant_id, dump_id=dump_id,
+                   journey_ids=[str(u["j"]) for u in updates if u.get("j") and u.get("o") in (MATCHED, NOT_IN_TOOL)])
     return counts
 
 

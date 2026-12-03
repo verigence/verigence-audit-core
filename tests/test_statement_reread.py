@@ -311,3 +311,28 @@ def test_a_cost_sheet_whose_rows_do_not_add_up_is_read_again(monkeypatch):
     assert decision(lines=rows, fields_extra={"total_on_road_price": "1102415"}) == ("SKIP_ADDS_UP", "cost_sheet")
     assert decision(lines=rows, fields_extra={"total_on_road_price": "1112415"})[0] == "REREAD"
     assert decision(lines=None, fields_extra={"total_on_road_price": "1112415"})[0] == "SKIP_NOT_JUDGED"
+
+
+def test_with_bookings_named_only_their_statements_are_read_again(monkeypatch):
+    """Product owner 2026-12-02 ("202 bookings pls re-read if it helps"): the job reads again the
+    statements of the bookings it is given, not every statement it would otherwise pick."""
+    connection = _wire(monkeypatch)
+    asked: list = []
+
+    @contextmanager
+    def open_connection():
+        yield connection
+
+    class Engine:
+        begin = staticmethod(open_connection)
+
+    [item] = reread.statement_items(connection, "t1")
+    assert item["decision"] == "REREAD"
+    monkeypatch.setattr(reread, "set_tenant_context", lambda *a, **k: None)
+    monkeypatch.setattr(reread, "account_statement_is_source_of_truth", lambda *a, **k: True)
+    monkeypatch.setattr(reread, "_reread", lambda engine, tenant, items, tag, **k: asked.append(len(items)) or {})
+    summary = reread.run_statement_reread(Engine(), "tag-commit", ["t1"], ["ANOTHER-BOOKING"])
+    assert asked == [0]
+    assert summary["t1"]["decisions"] == {"SKIP_NOT_NAMED": 1}
+    reread.run_statement_reread(Engine(), "tag-commit", ["t1"], [str(item["journeyReference"])])
+    assert asked == [0, 1]

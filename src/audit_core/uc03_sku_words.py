@@ -231,6 +231,11 @@ def read_words(tokens: list[str], *, model_name: str | None) -> Reading:
         if token.replace("+", "") in model_words:
             continue
         trim.add(token)
+    # A CNG vehicle is a petrol engine that also runs on CNG, and the list writes it so:
+    # "AX5 PM CNG MT" (December 2026's first XUV 3XO CNG variants). The CNG word decides:
+    # read as petrol, "AX5 PM MT" named both the petrol and the CNG row (2026-12-01).
+    if "CNG" in fuels and fuels <= {"CNG", "PETROL"}:
+        attrs["fuel"] = "CNG"
     conflicts = frozenset(k for k, values in seen.items() if len(values) > 1 and k != "fuel")
     return Reading(trim=frozenset(trim), attrs=attrs, ev_word=ev_word, fuels=frozenset(fuels),
                    conflicts=conflicts)
@@ -602,6 +607,13 @@ def identify(
         # HD V2" would name the carried 1.6XL SD V2 - LNT (live trial, 1 Nov).
         fallback = _identify_rows(rows=rows, **args)
         if fallback.status == "IDENTIFIED" and (fallback.row or {}).get("carried"):
+            fallback.detail["carried"] = True
+            return fallback
+        # A model the month's list does not print at all (December 2026: the dealer's EV
+        # workbook holds only the XUV 3XO EV tabs, so BE 6, XEV 9E, XEV 9S are carried at
+        # November's figure): its carried rows are all the book has of it, and they answer
+        # as the model did the month before -- a shortlist, an unknown word -- not "no model".
+        if result.status == "NO_MODEL" and fallback.status != "NO_MODEL":
             fallback.detail["carried"] = True
             return fallback
     return result

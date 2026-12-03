@@ -34,7 +34,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from typing import Any
@@ -210,6 +210,13 @@ def bank_from_text(text: str, file_name: str = "") -> tuple[str | None, str | No
             return name, ifsc
     if "OPTRANSACTIONHISTORY" in file_name.upper().replace(" ", ""):
         return "ICICI Bank", ifsc  # ICICI Corporate Internet Banking's export name
+    # a workbook sheet named for its account ("SBI-788", "AXIS-707", "indusind-8130...")
+    short = re.match(r"\s*(SBI|AXIS|HDFC|ICICI|INDUSIND|KOTAK|PNB|BOB|CANARA|UCO|IDFC|YES)\b", file_name.upper())
+    if short:
+        return {"SBI": "State Bank of India", "AXIS": "Axis Bank", "HDFC": "HDFC Bank", "ICICI": "ICICI Bank",
+                "INDUSIND": "IndusInd Bank", "KOTAK": "Kotak Mahindra Bank", "PNB": "Punjab National Bank",
+                "BOB": "Bank of Baroda", "CANARA": "Canara Bank", "UCO": "UCO Bank", "IDFC": "IDFC First Bank",
+                "YES": "Yes Bank"}[short.group(1)], ifsc
     return None, ifsc
 
 
@@ -503,6 +510,23 @@ class _Line:
         return " ".join(w["text"] for w in self.words)
 
 
+# A page's own footer, below its last transaction (HDFC: "Contents of this statement will be
+# considered correct if no error is reported within 30 days of receipt of statement", the
+# branch GSTN, "Registered Office Address: HDFC Bank House, Senapati Bapat Marg, Lower Parel");
+# read as the last transaction's narration until 2026-11-30 -- the remitter's name lost under it.
+_PAGE_FOOTER = re.compile(r"WILL BE CONSIDERED CORRECT|CONTENTS OF THIS STATEMENT|ADDRESS ON THIS STATEMENT|"
+                          r"BRANCH GSTN|GSTIN NUMBER DETAILS|REGISTERED OFFICE|HDFC BANK HOUSE", re.IGNORECASE)
+_BANK_NAME_LINE = re.compile(r"^\W*[A-Z .&]*\bBANK (LTD|LIMITED)\W*$", re.IGNORECASE)
+_STORED_FOOTER = re.compile(r"\s*(\bLIMITED\s+)?\bthis statement will be considered.*$|"
+                            r"\s*(OF)?\s*RECEIPT\s*OF\s*STATEMENT.*$", re.IGNORECASE | re.DOTALL)
+
+
+def without_page_footer(value: Any) -> str:
+    """A narration or reference as read before the page-footer fix, with the footer text cut
+    off (it was always appended after the transaction's own words)."""
+    return _STORED_FOOTER.sub("", str(value or "")).strip()
+
+
 _FOOTER = re.compile(r"TRANSACTION TOTAL|STATEMENT SUMMARY|CLOSING BALANCE|END OF REPORT|END OF STATEMENT|"
                      r"CHEQUE RETURN DETAILS|\*{3,} ?END|TOTAL\s+DR/CR", re.IGNORECASE)
 
@@ -649,9 +673,21 @@ def statement_from_pdf(data: bytes, file_name: str) -> Statement:
             header_pages[line.page] = i
     blocks: list[list[_Line]] = []
     stopped = False
+    footer_page = None
     for i, line in enumerate(lines):
         if stopped:
             break
+        if line.page == footer_page:
+            continue  # the rest of a page below its footer
+        if _PAGE_FOOTER.search(line.text):
+            if not (blocks and blocks[-1][-1].page == line.page):
+                continue  # such words above the page's transactions: that line only
+            footer_page = line.page
+            # the bank's name heading the footer ("HDFC BANK LIMITED")
+            if blocks and len(blocks[-1]) > 1 and blocks[-1][-1].page == line.page \
+                    and _BANK_NAME_LINE.match(blocks[-1][-1].text):
+                blocks[-1].pop()
+            continue
         start = header_pages.get(line.page)
         if start is not None and i <= start + 2 and (i <= start or _is_header_continuation(line)):
             continue
@@ -815,6 +851,155 @@ def _side_by_column(word: dict[str, Any], header: dict[str, tuple[float, float]]
 
 # --------------------------------------------------------------------------- entry point
 
+# --------------------------------------------------------------------------- whole workbooks
+
+MAX_WORKBOOK_ROWS = 400_000
+
+
+def _swapped(value: date) -> date | None:
+    """The date with day and month exchanged, when that is a date (day 12 or less)."""
+    if value.day > 12 or value.day == value.month:
+        return None
+    try:
+        return value.replace(month=value.day, day=value.month)
+    except ValueError:
+        return None
+
+
+def _row_date(row: list[Any]) -> date | None:
+    """The row's date: a date cell, or a date typed as text ("25-05-2023" -- Excel leaves a
+    day-first date it cannot read as a date as text)."""
+    for cell in row[:4]:
+        if isinstance(cell, datetime):
+            return cell.date()
+        if isinstance(cell, date):
+            return cell
+        if isinstance(cell, str) and re.match(r"\s*\d{1,4}[-/.]\w{1,3}[-/.]\d{2,4}\s*$", cell):
+            parsed = parse_date(cell)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def repaired_dates(dates: list[date | None]) -> list[date | None]:
+    """Dates typed day-first but stored by Excel month-first (2026-11-01 for 11 Jan 2026; a
+    dealership's own workbook, 2026-12-01), put right: a date of day 12 or less that falls
+    outside its neighbours, where the exchanged date falls between them, is the exchanged date.
+    The neighbours are the nearest dates whose day is above 12 -- those cannot be exchanged."""
+    out = list(dates)
+    fixed_points = [i for i, d in enumerate(dates) if d is not None and d.day > 12]
+    if not fixed_points:
+        return out
+    k = 0
+    for i, value in enumerate(dates):
+        if value is None or value.day > 12:
+            continue
+        while k < len(fixed_points) and fixed_points[k] < i:
+            k += 1
+        before = dates[fixed_points[k - 1]] if k > 0 else None
+        after = dates[fixed_points[k]] if k < len(fixed_points) else None
+        bounds = [d for d in (before, after) if d is not None]
+        low, high = min(bounds), max(bounds)
+        if before is None or after is None:
+            low, high = low - timedelta(days=40), high + timedelta(days=40)
+        swapped = _swapped(value)
+        if swapped is not None and not low <= value <= high and low <= swapped <= high:
+            out[i] = swapped
+    return out
+
+
+def _since(rows: list[list[Any]], since: date | None) -> list[list[Any]]:
+    """The rows of a sheet from ``since`` on, judged by their dates put right -- and every row
+    without a date (header, preamble, a narration carried to the next line)."""
+    if since is None:
+        return rows
+    dates = repaired_dates([_row_date(r) for r in rows])
+    return [row for row, day in zip(rows, dates) if day is None or day >= since]
+
+
+def repair_swapped_dates(transactions: list[Transaction]) -> int:
+    """repaired_dates on a statement's transactions (the value date with its transaction
+    date). Returns how many were put right."""
+    fixed = repaired_dates([t.txn_date for t in transactions])
+    repaired = 0
+    for t, day in zip(transactions, fixed):
+        if day is None or day == t.txn_date:
+            continue
+        if t.value_date == t.txn_date:
+            t.value_date = day
+        elif t.value_date is not None and (other := _swapped(t.value_date)) is not None \
+                and abs((other - day).days) < abs((t.value_date - day).days):
+            t.value_date = other
+        t.txn_date = day
+        repaired += 1
+    return repaired
+
+
+def _excel_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
+    """Every sheet of an .xlsx workbook that holds a transaction table, read whole."""
+    from openpyxl import load_workbook
+
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as exc:
+        raise StatementUnreadable("The file could not be read as an Excel workbook.") from exc
+    try:
+        out, total = [], 0
+        for sheet in workbook.worksheets:
+            rows = []
+            for row in sheet.iter_rows(values_only=True):
+                rows.append(list(row))
+                total += 1
+                if total > MAX_WORKBOOK_ROWS:
+                    raise StatementUnreadable("The workbook has more than 4 lakh rows; upload the months needed.")
+            if _find_header(rows[:80])[0] is not None:
+                out.append((sheet.title, rows))
+        return out
+    finally:
+        workbook.close()
+
+
+def read_statements(data: bytes, file_name: str, since: date | None = None) -> list[Statement]:
+    """Every account statement in the file. A workbook with a transaction table on several
+    sheets (one sheet an account, as a dealership keeps its accounts) is one statement a sheet,
+    the sheet's name its account when none is printed. With ``since``, rows dated before it are
+    left out (they cannot be any receipt's). Day and month exchanged by Excel are put right."""
+    if data[:5] == b"%PDF-" or file_name.lower().endswith(".pdf") or data[:2] != b"PK":
+        statements = [read_statement(data, file_name)]
+        named = False
+    else:
+        sheets = _excel_sheets(data)
+        if not sheets:
+            raise StatementUnreadable(
+                "No transaction table was found: a bank statement has a header row naming the date, the narration "
+                "(description / particulars) and the amounts (debit / credit, or an amount with Cr/Dr).")
+        named = len(sheets) > 1
+        statements = []
+        for title, rows in sheets:
+            try:
+                statement = statement_from_rows("XLSX", _since(rows, since),
+                                                f"{title} {file_name}" if named else file_name)
+            except StatementUnreadable:
+                if named:
+                    continue
+                raise
+            if named:
+                statement.notes.append(f"Sheet {title}")
+                if not statement.account_number:
+                    statement.account_number = title.strip()[:40]
+            statements.append(statement)
+    for statement in statements:
+        repaired = repair_swapped_dates(statement.transactions)
+        if since is not None:
+            statement.transactions = [t for t in statement.transactions if t.txn_date is None or t.txn_date >= since]
+        if repaired or since is not None or named:
+            dates = [t.txn_date for t in statement.transactions if t.txn_date]
+            statement.period_from, statement.period_to = (min(dates), max(dates)) if dates else (None, None)
+        if repaired:
+            statement.notes.append(f"{repaired} dates with day and month exchanged put right")
+    return [s for s in statements if s.transactions]
+
+
 def read_statement(data: bytes, file_name: str) -> Statement:
     """Any supported statement file -> Statement. Raises StatementUnreadable / ScannedPdf."""
     if data[:5] == b"%PDF-" or file_name.lower().endswith(".pdf"):
@@ -825,5 +1010,5 @@ def read_statement(data: bytes, file_name: str) -> Statement:
 
 __all__ = [
     "CREDIT", "DEBIT", "ScannedPdf", "Statement", "StatementUnreadable", "Transaction", "bank_from_text",
-    "parse_date", "parse_money", "read_statement", "references_in",
+    "parse_date", "parse_money", "read_statement", "read_statements", "references_in", "repair_swapped_dates",
 ]

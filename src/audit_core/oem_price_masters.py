@@ -1557,9 +1557,16 @@ _SAME_VARIANT_BY_RULE = {
     "MAXX HD 2 0 SX CBC": "MAXX HD 2 0L SXI CBC AC",
 }
 _TRIM_ONLY_VARIANT = re.compile(r"^V[0-9](?: LNT)?$")
+# December 2026's Veero wording (1 Dec 2026), read by the same rule: "V4/V6 &
+# LNT" is every V4 and V6, LNT or not ("V4 LNT" stays the LNT ones only), and
+# "1.5 & 1.6 V2 & LNT" every V2 of the 1.5 and 1.6 engines, any body, LNT or not.
+_BARE_N_TRIM = re.compile(r"^N[0-9]+$")
+_AND_LNT = re.compile(r"\s*&\s*LNT\s*$", re.IGNORECASE)
+_SIZES_AND_TRIM = re.compile(r"^\s*(\d\.\d(?:\s*&\s*\d\.\d)*)\s+(V[0-9])\s*$", re.IGNORECASE)
 
 
 def _named_by_product_owner_rule(raw: str, variants: list[tuple[str, UUID]]) -> list[UUID]:
+    raw = _AND_LNT.sub("", raw or "")
     key = variant_loose_key(raw)
     same = _SAME_VARIANT_BY_RULE.get(key)
     if same:
@@ -1567,6 +1574,18 @@ def _named_by_product_owner_rule(raw: str, variants: list[tuple[str, UUID]]) -> 
     if _TRIM_ONLY_VARIANT.match(key):
         wanted = set(key.split())
         return [variant_id for name, variant_id in variants if wanted <= set(variant_key(name).split())]
+    # Product owner, 2 Dec 2026: the bulletin's Bolero Neo "N10" ("N4/N8/N10/N11
+    # Refresh") is both Refresh N10 trims, the list's "N10 BS6.2 - R" and "N10 OPT".
+    if _BARE_N_TRIM.match(key):
+        found = [variant_id for name, variant_id in variants if variant_loose_key(name).split()[:1] == [key]]
+        if found:
+            return found
+    sized = _SIZES_AND_TRIM.match(raw)
+    if sized:
+        sizes = tuple(re.split(r"\s*&\s*", sized.group(1)))
+        trim = sized.group(2).upper()
+        return [variant_id for name, variant_id in variants
+                if trim in variant_key(name).split() and (name or "").strip().startswith(sizes)]
     return []
 
 
@@ -2403,6 +2422,7 @@ def ingest_discount_grid(
     parsed: ParseResult,
     upload_id: UUID | None,
     actor_id: str,
+    carries_previous_lines: bool = True,
 ) -> dict[str, Any]:
     """One published grid version per upload, effective-dated; every row keeps
     the model text as written and, where the alias map or the catalogue
@@ -2426,13 +2446,14 @@ def ingest_discount_grid(
         text(
             """
             INSERT INTO auditcore.dealer_discount_grid_versions (
-                tenant_id, version_no, effective_from, source_upload_id, parameters, created_by_actor_id
-            ) VALUES (:t, :no, :eff, :upload, CAST(:params AS jsonb), :actor)
+                tenant_id, version_no, effective_from, source_upload_id, parameters, created_by_actor_id,
+                carries_previous_lines
+            ) VALUES (:t, :no, :eff, :upload, CAST(:params AS jsonb), :actor, :carries)
             RETURNING grid_version_id
             """
         ),
         {"t": tenant_id, "no": version_no, "eff": effective_from, "upload": upload_id,
-         "params": json.dumps(parameters), "actor": actor_id},
+         "params": json.dumps(parameters), "actor": actor_id, "carries": carries_previous_lines},
     ).scalar_one()
     rows: list[dict[str, Any]] = []
     for grow in parsed.grid_rows:
@@ -2477,7 +2498,7 @@ def grid_version_for_date(connection: Connection, *, tenant_id: str, effective_o
     row = connection.execute(
         text(
             """
-            SELECT grid_version_id, version_no, effective_from, effective_to, parameters
+            SELECT grid_version_id, version_no, effective_from, effective_to, parameters, carries_previous_lines
             FROM auditcore.dealer_discount_grid_versions
             WHERE tenant_id = :t AND lifecycle_status IN ('PUBLISHED', 'RETIRED')
               AND effective_from <= :on AND (effective_to IS NULL OR effective_to >= :on)
@@ -2519,6 +2540,12 @@ def grid_row_for_model(
                                   variant_name=variant_name)
     if found is not None:
         return found
+    # Product owner, 1 Dec 2026, with the December grid: "Dealer discount grid
+    # ... will be valid only as per above". A grid loaded to stand on its own
+    # lines (carries_previous_lines false) answers only with them, and a later
+    # grid's walk back stops at it: what it did not cover had no line there.
+    if version.get("carries_previous_lines") is False:
+        return None
     # Product owner, 2026-11-02 (replaces R5's "no fallback"): what a month's
     # grid does not cover is taken from the previous month's grid -- the
     # October grid has no XUV400 line (September's "XUV400 EV" answers),
@@ -2538,6 +2565,8 @@ def grid_row_for_model(
         if carried is not None:
             return {**carried, "carriedFromPreviousGrid": True, "gridInForceVersionNo": version["version_no"],
                     "gridInForceEffectiveFrom": str(version["effective_from"])}
+        if previous.get("carries_previous_lines") is False:
+            return None
         current = previous
     return None
 

@@ -252,16 +252,88 @@ SCRAPPAGE_COD_KEY = "SCRAPPAGE_BONUS_COD"
 # amounts given; no GST is added to them.
 _DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (key, re.compile(pattern)) for key, pattern in (
-        ("CASH_DISCOUNT", r"(SCHEME DISCOUNT|CONSUMER OFFER|CONSUMER SCHEME)( .*)?"),
+        # "CONSUMER DISCOUNT" too (2026-11-29: left unmapped, the file held for it)
+        ("CASH_DISCOUNT", r"(SCHEME DISCOUNT|CONSUMER OFFER|CONSUMER SCHEME|CONSUMER DISCOUNT)( .*)?"),
         ("CORPORATE_PRIVILEGE", r"CORPORATE (DISCOUNT|OFFER)( .*)?"),
         # "EXCHANGE CLAIM" is the exchange bonus (product owner 2026-10-29, the
         # Aditya form; written "EXCHANNGE CLAIM" on it, and read "EXCHANNG
         # CLAIM"); "EXCHANGE LOYALITY" is the loyalty bonus misspelt.
         # "EXCHANGE LOYALLY BONUS" too (2026-11-05, the rows against the printed totals).
         ("EXCHANGE_BONUS", r"EXCHAN+GE? ?[ /] ?(LOYAL(I?TY|LY)|BONUS|CLAIM)( .*)?"),
-        ("ADDITIONAL_DISCOUNT", r"(OTHER DISCOUNT( ?\(IF ANY\))?|CASH DISCOUNT|ADDITIONAL DISCOUNT)( .*)?"),
+        # "DEALER DISCOUNT" is the dealer's own too (2026-11-29: left unmapped)
+        ("ADDITIONAL_DISCOUNT", r"(OTHER DISCOUNT( ?\(IF ANY\))?|CASH DISCOUNT|ADDITIONAL DISCOUNT|DEALER DISCOUNT)( .*)?"),
     )
 )
+# The rows of the statement's own discount box ("Less: Discount", "Discount Details"). The box's
+# heading says they are discounts, so the dealer names each by one word; and a row of the box is
+# never a charge, whatever its word.
+#
+# Product owner 2026-12-01 ("discount 18000 and 5000 are coming ... total discount is showing only
+# 18000", "excess amount not shown"). Live, Utkal's cost-sheet form of the NDC on two MAXX HD
+# bookings: UTK-RM-261030-007's box read "Scheme 18,000 / Other 7,000" and UTK-RM-261030-009's
+# "Scheme 18,000 / Accessory 5,000". Only the long names were known ("Scheme Discount", "Other
+# Discount (if any)" on Utkal's account statement), so "Scheme" and "Other" were both counted as
+# the statement's other discount -- one line of Rs 25,000 with no entitlement to judge it by, so
+# no excess was shown -- and "Accessory" was read as the accessories charge: two amounts for one
+# charge, so the Rs 5,140 of accessories and the Rs 5,000 given against them both left the Deal.
+# A box row that repeats a named row of the form ("Scheme" beside "Scheme Discount", the same
+# amount) was counted a second time as the other discount. 79 NDC copies on 78 bookings read
+# differently for it on that day; against their own printed discount total 14 more of them add
+# up and none stops adding up.
+_BOXED_DISCOUNTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (key, re.compile(pattern)) for key, pattern in (
+        ("CASH_DISCOUNT", r"SCHEME"),
+        ("ADDITIONAL_DISCOUNT", r"OTHER"),
+        ("CORPORATE_PRIVILEGE", r"CORPORATE"),
+        (FREE_ACCESSORIES_KEY, r"ACCESSOR(Y|IES)"),
+    )
+)
+
+
+# A row the form's totals settled (uc03_statement_same_line): the mark on a second reading of
+# a line, left out because the totals are met with the other reading alone.
+SAME_LINE_MARK = "_same_line"
+SAME_LINE_LEFT = "LEFT"
+# The discount printed as one row with no type: "Discount", "Less: Discount", "Disc.".
+ONE_FIGURE_DISCOUNT = re.compile(r"(LESS[ :.-]*)?DISC(OUNT)?S?\.?")
+
+
+def discount_named(label: str, *, boxed: bool = False) -> str | None:
+    """The benefit a discount row names; ``boxed`` for a row of the statement's discount box,
+    which may name it by one word. None when no benefit type has the name."""
+    named = next((key for key, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
+    if named is None and boxed:
+        named = next((key for key, pattern in _BOXED_DISCOUNTS if pattern.fullmatch(label)), None)
+    return named
+
+
+# Aditya's form prints "Cash" among its payment rows, and the dealer writes on the row what it
+# is. Written as a benefit it is not money received (live 2026-11-29, the rows read as payments
+# across 1,231 NDCs: "Cash Bonus" 2, "Cash CR Note" 1, "Cash Dealer Discount" 1, "Cash Cash
+# Discount" 1, "Cash Loyalty" 1 -- each then asked for as a payment receipt that cannot exist, and
+# two of them the exact shortfall of the money against the NDC). A discount named on the row is
+# the dealer's own cash discount; a bonus, a loyalty or a credit note is a benefit whose type the
+# row does not say, counted as the statement's other discount (as the discount box's unnamed
+# rows are). Any other word on the row ("Cash PhonePe", "Cash deposit to bank", "Cash shortage")
+# leaves it what it was.
+_CASH_ROW = re.compile(r"CASH\b[ (:./-]*(?P<written>.+)")
+_WRITTEN_DISCOUNT = re.compile(r"\bDISC(OUNT)?\b")
+_WRITTEN_BENEFIT = re.compile(r"\b(BONUS|BONOUS|LOYALI?TY|CR\.? ?NOTE|CREDIT ?NOTE)\b")
+
+
+def _cash_row_benefit(label: str) -> str | None:
+    """The benefit a "Cash" payment row is written as: the discount type, or None when the row
+    is money (or anything else)."""
+    row = _CASH_ROW.fullmatch(label)
+    if row is None:
+        return None
+    written = row["written"].strip(" ()")
+    named = next((key for key, pattern in _DISCOUNTS if pattern.fullmatch(written)), None)
+    if named is not None:
+        return named  # the benefit named in full: "Cash (Exchange Bonus)", "Cash Dealer Discount"
+    if _WRITTEN_DISCOUNT.search(written):
+        return "ADDITIONAL_DISCOUNT"
+    return "OTHER_SCHEME" if _WRITTEN_BENEFIT.search(written) else None
 # The total the statement prints for what the customer owes (product owner,
 # 2026-10-26: every dealer's statement has one): "Net Value" (Aditya, Shivnath),
 # "NET RECEIVABLE (A+B)" (Utkal) -- and "Final price", which he also named.
@@ -600,6 +672,9 @@ class StatementRead:
     free_rows: list[dict[str, Any]] = field(default_factory=list)
     # rows read only once their misspelt words were corrected: {"label", "as"}
     spelled: list[dict[str, str]] = field(default_factory=list)
+    # what each row gave: (the row's place among the lines, kind, key, row, amount) -- the
+    # rows behind a line read twice with two amounts (uc03_statement_same_line)
+    gave: list[tuple[int | None, str, str, str, Decimal]] = field(default_factory=list, repr=False, compare=False)
 
 
 # A FASTag costs at most Rs 600 (product owner 2026-11-18: "Fasttag cost wont be
@@ -657,6 +732,7 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             # the same charge it adds up (SHI-SS-261027-023: "ACCESSORIES"
             # 5,000 and "Accesories" 8,380, two accessory bills on the ledger).
             row = "SPELLED"
+        out.gave.append((line.get("_place", places.get(id(line))), kind, key, row, amount))
         found.setdefault((kind, key, row), []).append(amount)
         if line.get("_spelled_from") and not any(s["as"] == label for s in out.spelled):
             out.spelled.append({"label": str(line["_spelled_from"]), "as": label})
@@ -672,7 +748,8 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
         corrected = spelled_right(label)
         if corrected == label:
             return False
-        queue.append({**row, "particulars_raw": corrected, "_spelled_from": label})
+        queue.append({**row, "particulars_raw": corrected, "_spelled_from": label,
+                      "_place": row.get("_place", places.get(id(row)))})
         return True
 
     def take_free(row: dict[str, Any], label: str, side: tuple[str, Decimal]) -> bool:
@@ -704,12 +781,19 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
     listed_receipts = [side[1] for row in lines if _RECEIPT_ROW.fullmatch(_label(row.get("particulars_raw")))
                        and (side := _side_amount(row)) is not None]
     queue = list(lines)
+    places = {id(row): place for place, row in enumerate(lines)}
+    one_figure_discounts: list[tuple[str, Decimal]] = []
     line: dict[str, Any] = {}
     for row in queue:
         line = row
         label = _label(row.get("particulars_raw"))
         side = _side_amount(row)
+        if row.get(SAME_LINE_MARK) == SAME_LINE_LEFT:
+            continue  # a second reading of a line the form's totals count once
         if plans_its_receipts and _PLANNED_BOOKING.fullmatch(label):
+            continue
+        if side is not None and ONE_FIGURE_DISCOUNT.fullmatch(label):
+            one_figure_discounts.append(side)
             continue
         if side is None and (written := _AMOUNT_IN_LABEL.fullmatch(label)) is not None \
                 and any(pattern.fullmatch(written["label"]) for _, pattern in _CHARGES):
@@ -754,7 +838,9 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             out.free_rows.append({"key": "accessories_cost", "label": label, "amount": amount, "free": None,
                                   "side": side[0], "asValue": True})
             continue
-        charge = next((k for k, pattern in _CHARGES if pattern.fullmatch(label)), None)
+        # A row of the discount box is a discount whatever its word: never a charge.
+        boxed = bool(row.get("discount_detail"))
+        charge = None if boxed else next((k for k, pattern in _CHARGES if pattern.fullmatch(label)), None)
         if charge == "other_charges" and _ADDED_KIT.search(label):
             # A kit written into another row of the Offer Letter ("PERMIT Add
             # Boss kit 18,398" beside "ACCESSORIES Free 30,000": the kit costs
@@ -765,7 +851,7 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
         if charge is not None:
             give("COMMERCIAL", charge, amount, _other_charge_row(label) if charge == "other_charges" else "")
             continue
-        discount = next((k for k, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
+        discount = discount_named(label, boxed=boxed)
         if discount is not None and _CHARGER_ADJUSTMENT.fullmatch(label):
             # "CASH DISCOUNT (11.2kw Charger Stock In)" Rs 71,429 (ADI-BM-261114-008,
             # recheck 2026-11-14): the charger's value settled with the customer,
@@ -775,11 +861,18 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
         if discount is not None:
             give("DISCOUNT", discount, amount)
             continue
-        if row.get("discount_detail"):
+        if boxed:
             # Printed among the statement's discounts under a name no benefit
             # type matches ("Loyalty Govt Corporate", "Accessory MR"): a
             # discount all the same, counted as the statement's other discount.
             give("DISCOUNT", "OTHER_SCHEME", amount, label)
+            continue
+        if (benefit := _cash_row_benefit(label)) is not None:
+            # "Cash Bonus", "Cash CR Note", "Cash Dealer Discount": a benefit written on the
+            # form's cash row, not money received. A named benefit is one line with the form's
+            # own row for it (the same figure written on both is one discount; two figures are
+            # left for a person, as any line read with two amounts).
+            give("DISCOUNT", benefit, amount, label if benefit == "OTHER_SCHEME" else "")
             continue
         if _PRINTED_TOTAL.fullmatch(label):
             give("TOTAL", "printed_total", amount)
@@ -890,6 +983,11 @@ def read_statement(lines: list[dict[str, Any]]) -> StatementRead:
             (out.components if kind == "COMMERCIAL" else out.discounts)[key] = value
     _price_and_scheme(out, totals, in_conflict)
     drop_totals_read_as_discounts(out)
+    if not out.discounts and not any(kind == "DISCOUNT" for kind, _ in in_conflict):
+        # The form names no discount and prints one as a single row ("Discount"): the row is
+        # on the page, so the printed totals may count it (uc03_statement_totals). The Deal
+        # takes it as the NDC's discount of no printed type (statement_unnamed_discount).
+        out.left_out.extend(one_figure_discounts)
     return out
 
 
@@ -1503,6 +1601,34 @@ def _another_vehicle(copy: Copy, primary: Copy) -> bool:
     return max(mine, theirs) / min(mine, theirs) >= _ANOTHER_VEHICLE_RATIO
 
 
+# ── which copy stands was looked at again and left as it is (product owner 2026-12-01) ──
+# "cant you identify which pages for each dealership give you maximum information and use that
+# only, instead of doing first cum first serve"; "it should have all line items clearly
+# mentioned"; then "apply rules uniformly across all journeys"; "you decide which page will be
+# best as you have the full data.. i want minimal errors, or ... read and compare, if you are
+# able to sync, it becomes stronger case".
+#
+# Tried on every live booking that day (Mahindra Orissa: 1,504 with an NDC form, 302 of them
+# with two or more forms -- the only ones a choice can touch), and the changed bookings looked
+# at on paper. None of these is built:
+#   * "the page whose rows give its printed totals stands": 25 bookings change. A page that
+#     adds up may say less -- SHI-YK-261027-011's page of one row ("Exshowroom Price", the same
+#     figure as its Total Cost) would have taken the deal's discount away; SHI-YO-261127-013's
+#     Account Statement adds up with its discount box left empty, the Offer Letter beside it
+#     gives Rs 27,000. And a page can add up as misread: UTK-SU-261020-006's Final Vehicle
+#     Accounts Statement was read Accessories 7,000, Other Discount 9,000 and both totals
+#     9,07,900, where the paper says 5,000, 7,000 and 9,05,900 -- every figure Rs 2,000 out,
+#     and the sums still agree.
+#   * "the page stating most lines stands": 38 change; pages whose own totals disprove their
+#     reading take the place of pages that add up.
+#   * "a proven page that gives every row the newest gives": 17 change; of the three whose
+#     discount amounts moved and were looked at, UTK-RM-261124-002 went from the right
+#     Rs 5,000 to a misread Rs 500 and UTK-SU-261020-006 from the right Rs 7,000 to 9,000.
+# The standing page's charges are proven on 1,086 bookings as it is and on at most 1,102 under
+# any of these; the share of NDC discounts the vehicle invoice agrees with does not move. On
+# 397 bookings no page on file proves its charges, whichever stands. Which page stands is not
+# where the errors are; the pages are compared instead (uc03_discount_given: a second document
+# confirms a reading, two pages that disagree put it in doubt).
 def combine_copies(copies: list[Copy]) -> Combined:
     """Each figure from the copy that gives it (see the section comment)."""
     out = Combined()
@@ -1745,6 +1871,32 @@ def _copies_text(differences: list[dict[str, Any]]) -> str:
                      for d in differences)
 
 
+def discounts_pages_disagree_on(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, str]:
+    """The discount lines two NDC forms on file give with different amounts (beyond the price
+    tolerance), as ``"<standing document id>:<discount key>"`` -> what each page gives. The
+    standing page's amount is the Deal's, as before; which of the two is right is a question
+    for the paper (uc03_discount_given: such a line is not judged as excess unless a second
+    document gives the same figure)."""
+    documents = load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id)
+    forms = [(d, rows) for d in documents for rows in [line_rows(d["fields"].get("line_items"))]
+             if statement_kind(rows) == KIND_FORM]
+    if len(forms) < 2:
+        return {}
+    return pages_disagreeing(combine_statements(forms)[1])
+
+
+def pages_disagreeing(copies: Combined) -> dict[str, str]:
+    from audit_core.uc03_statement_totals import _rupees
+
+    out: dict[str, str] = {}
+    for difference in copies.differences:
+        if difference["kind"] != "DISCOUNT" or difference["taken"] is None or difference["other"] is None:
+            continue
+        out.setdefault(f"{difference['takenFrom']}:{difference['key']}",
+                       f"{_rupees(difference['taken'])} on the page in use, {_rupees(difference['other'])} on another")
+    return out
+
+
 def chosen_copies(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, dict[tuple[str, str], str]]:
     """For the Deal: which document each statement and cost-sheet figure is
     taken from, as (line kind, key) -> document id (the sync's own choice)."""
@@ -1864,6 +2016,55 @@ def cost_sheet_discount(connection: Connection, *, tenant_id: str, journey_id: U
     return sheet.discount_total, str(origin["documentId"])
 
 
+def _unnamed_discount_total(fields: dict[str, Any]) -> Decimal | None:
+    """The discount one NDC copy prints as a single figure: its "Less: Discount" /
+    Discount Details total, or a Discount Details box read as one amount with no
+    label and no rows."""
+    for key in ("discount_value", "discount_details_total"):
+        printed = _amount(fields.get(key))
+        if printed is not None and printed > 0:
+            return printed
+    raw = fields.get("discount_details")
+    if raw not in (None, "", "null") and not isinstance(raw, (list, dict)) and not line_rows(raw):
+        amount = _amount(raw)
+        if amount is not None and amount > 0:
+            return amount
+    # ... or as one row among its lines ("Discount" Rs 75,000, UTK-SB-261118-003, 2 Dec 2026:
+    # the row was passed over as a summary of discount rows the form does not have, so the
+    # Deal counted no discount and the money received fell Rs 75,000 short of the total).
+    rows = [side[1] for row in line_rows(fields.get("line_items"))
+            if ONE_FIGURE_DISCOUNT.fullmatch(_label(row.get("particulars_raw"))) and (side := _side_amount(row))]
+    return rows[0] if len(set(rows)) == 1 else None
+
+
+def statement_unnamed_discount(connection: Connection, *, tenant_id: str, journey_id: UUID
+                               ) -> tuple[Decimal, str] | None:
+    """The NDC's discount when it prints it as one figure and names no discount
+    row, and the copy it stands from; None when the NDC names any discount, prints
+    none, or prints one that is not below the vehicle price it charges (a misread).
+
+    29 Nov 2026 (product owner: "discounts shown at one place but audit summary it
+    is not"). Live, UTK-PP-261023-008: the NDC's Discount Details box read
+    "25000", no label. Only labelled rows were taken (``_discount_detail_rows``),
+    so the Deal counted no discount at all, set the Tally invoice's Rs 17,999.72 and
+    Rs 7,000 aside as "not on the NDC" and showed a net payable Rs 25,000 too high.
+    The cost sheet standing in for the NDC already counts such a total
+    (``cost_sheet_discount``); the NDC's own was never read. One such NDC among the
+    1,475 bookings with an NDC on that day."""
+    documents = load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id)
+    forms = [(d, rows) for d in documents for rows in [line_rows(d["fields"].get("line_items"))]
+             if statement_kind(rows) == KIND_FORM]
+    statement, copies = combine_statements(forms)
+    if statement is None or copies.primary is None or statement.discounts:
+        return None
+    price = statement.components.get("ex_showroom_price")
+    for document in [copies.primary, *[d for d in copies.used if d is not copies.primary]]:
+        total = _unnamed_discount_total(document["fields"])
+        if total is not None and price is not None and total < price:
+            return total, str(document["documentId"])
+    return None
+
+
 def standing_figures(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, dict[tuple[str, str], str | None]]:
     """For the Deal: every figure the dealer's books give now, as (line kind,
     key) -> the document it stands from, by source type -- exactly what
@@ -1940,12 +2141,28 @@ def load_ledger_documents(
         if details:
             doc["fields"]["line_items"] = [*line_rows(doc["fields"].get("line_items")), *details]
         if document_type == ACCOUNT_STATEMENT_TYPE:
-            # a thousands comma read as a "1" (7,000 read 71000), put back only
-            # when the dealer's printed totals then add up (uc03_statement_misreads)
-            from audit_core.uc03_statement_misreads import repair_comma_misreads
-
-            doc["fields"], doc["commaMisreads"] = repair_comma_misreads(doc["fields"])
+            doc["fields"], doc["sameLine"], doc["commaMisreads"] = as_the_deal_reads(doc["fields"], merged=True)
     return list(documents.values())
+
+
+def as_the_deal_reads(fields: dict[str, Any], *, merged: bool = False
+                      ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """One NDC copy's fields as every reader of the Deal takes them: the discount box's rows
+    among its lines, a line read twice settled by the form's own totals, a comma read as a
+    "1" put back. (the fields, the lines settled, the rows put back.)"""
+    from audit_core.uc03_statement_misreads import repair_comma_misreads
+    from audit_core.uc03_statement_same_line import settle_same_line
+
+    fields = {key: value for key, value in fields.items() if value not in (None, "", "null")}
+    if not merged:
+        details = _discount_detail_rows(fields)
+        if details:
+            fields["line_items"] = [*line_rows(fields.get("line_items")), *details]
+    fields, settled = settle_same_line(fields)
+    # a thousands comma read as a "1" (7,000 read 71000), put back only
+    # when the dealer's printed totals then add up (uc03_statement_misreads)
+    fields, repaired = repair_comma_misreads(fields)
+    return fields, settled, repaired
 
 
 # A statement's own printed figures: what shows that a page was an NDC / account
@@ -1995,17 +2212,17 @@ def _discount_detail_rows(fields: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     existing = line_rows(fields.get("line_items"))
 
-    def benefit(label: str) -> str | None:
-        return next((k for k, pattern in _DISCOUNTS if pattern.fullmatch(label)), None)
-
-    taken = {(benefit(_label(r.get("particulars_raw"))) or _label(r.get("particulars_raw")),
+    # A row already merged from the box (load_ledger_documents) is named as a box row, so
+    # merging the same fields a second time adds nothing.
+    taken = {(discount_named(_label(r.get("particulars_raw")), boxed=bool(r.get("discount_detail")))
+              or _label(r.get("particulars_raw")),
               _amount(r.get("credit_amount")) or _amount(r.get("debit_amount"))) for r in existing}
     out = []
     for detail in details:
         label, amount = _label(detail.get("label") or detail.get("name")), _amount(detail.get("amount"))
         if not label or amount is None or amount == 0:
             continue
-        if ((benefit(label) or label), abs(amount)) in taken:
+        if ((discount_named(label, boxed=True) or label), abs(amount)) in taken:
             continue
         out.append({"particulars_raw": detail.get("label") or detail.get("name"), "credit_amount": abs(amount),
                     "discount_detail": True})

@@ -34,6 +34,7 @@ from __future__ import annotations
 import io
 import json
 import re
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Annotated, Any
@@ -48,8 +49,10 @@ from audit_core import bank_reconciliation as br
 from audit_core.bank_statement_parsers import (
     CREDIT,
     ScannedPdf,
+    Statement,
     StatementUnreadable,
-    read_statement,
+    read_statements,
+    without_page_footer,
 )
 from audit_core.dependencies import get_connection, get_human_principal
 from audit_core.security import HumanPrincipal
@@ -79,7 +82,7 @@ JOURNEY_VERIFIED, JOURNEY_PARTIAL, JOURNEY_NOT_VERIFIED, JOURNEY_CASH_ONLY = (
 OUTCOME_LABELS = {
     br.MATCHED: "Found in bank", br.AMBIGUOUS: "Several possible credits", br.NOT_FOUND: "Not found in bank",
     br.OUTSIDE_DATES: "Outside statement dates",
-    br.CASH: "Cash (not traceable one by one)", br.CARD: "Card (settled in batches)",
+    br.CASH: "Cash (not traceable one by one)", br.CARD: "Card / UPI gateway / POS (settled in batches)",
 }
 BASIS_LABELS = {
     br.REFERENCE: "UTR / reference", br.NAME: "Customer name", br.NAME_PREFIX: "Customer name (shortened)",
@@ -87,6 +90,7 @@ BASIS_LABELS = {
     br.NAME_SPLIT: "Paid in parts (name / reference)", br.COMBINED: "One credit for several receipts",
     br.LOAN_REFERENCE: "Loan: D.O. / loan reference", br.LOAN_NAME: "Loan: customer name and loan amount",
     br.LOAN_FINANCIER: "Loan: financier and loan amount", br.LOAN_AMOUNT: "Loan: loan amount and date only",
+    "GATEWAY_SETTLEMENT": "PhonePe settlement (per the settlement report)",
 }
 KIND_LABELS = {
     br.K_CUSTOMER: "Customer / third party", br.K_CASH: "Cash deposit", br.K_CARD: "Card / UPI settlement",
@@ -168,12 +172,15 @@ def _credits(connection: Connection, tenant_id: str, statements: list[dict[str, 
             duplicates[key] = seen[identity]
             continue
         seen[identity] = key
+        # Rows read before the page-footer fix carry HDFC's footer text (2026-11-30): left out here.
+        narration = without_page_footer(r["narration"] or "")
         out.append(br.Credit(
             key=key, statement_id=str(r["statement_id"]),
             outlet_id=str(statement["outlet_id"]) if statement["outlet_id"] else None,
             bank=statement["bank_name"], txn_date=r["txn_date"] or r["value_date"], amount=_dec(r["amount"]),
-            narration=r["narration"] or "", reference=r["reference"], cheque_number=r["cheque_number"],
-            kind=br.classify_credit(r["narration"] or "", statement["account_holder"]),
+            narration=narration, reference=without_page_footer(r["reference"]) or None,
+            cheque_number=r["cheque_number"],
+            kind=br.classify_credit(narration, statement["account_holder"]),
         ))
     return out, duplicates
 
@@ -182,7 +189,8 @@ _RECEIPTS_SQL = """
     SELECT p.payment_id, p.journey_id, j.outlet_id, p.amount, p.receipt_number,
            COALESCE(p.receipt_date, p.payment_reference_date, (p.payment_at_utc AT TIME ZONE 'Asia/Kolkata')::date)
              AS receipt_date,
-           COALESCE(p.payment_mode_code, p.payment_method_code) AS mode, p.payment_reference,
+           COALESCE(p.payment_mode_code, p.payment_method_code) AS mode, p.payment_method_code AS method,
+           p.payment_reference,
            p.receipt_bank_name, p.receipt_customer_name, c.legal_name, c.display_name,
            EXISTS (SELECT 1 FROM auditcore.finance_records f
                    WHERE f.tenant_id = p.tenant_id AND f.journey_id = p.journey_id
@@ -231,7 +239,7 @@ def _receipts(connection: Connection, tenant_id: str, dealer_id: str, first: dat
                 receipt_date=r["receipt_date"], mode=r["mode"], reference=r["payment_reference"],
                 bank=r["receipt_bank_name"],
                 customer_names=_names(r["receipt_customer_name"], r["legal_name"], r["display_name"]),
-                is_loan=bool(r["is_loan"]), source="RECEIPT", number=r["receipt_number"],
+                is_loan=bool(r["is_loan"]), source="RECEIPT", number=r["receipt_number"], method=r["method"],
             ))
     return out
 
@@ -337,6 +345,83 @@ def _loan_day(value: str) -> date | None:
         return None
 
 
+# --------------------------------------------------------------------------- gateway settlements
+
+GATEWAY_SETTLEMENT = "GATEWAY_SETTLEMENT"
+
+
+@dataclass
+class _GatewayLink:
+    parts: list[br.Credit]
+    settlement_of: dict[str, str]          # part key -> the bank credit's key
+    payment: dict[str, dict[str, Any]]     # part key -> the gateway payment
+    settled: set[str]                      # bank credits that are gateway settlements
+
+
+def _gateway_parts(connection: Connection, tenant_id: str, dealer_id: str, credits: list[br.Credit]) -> _GatewayLink:
+    """The dealership's PhonePe payments whose settlement is on a statement on file: each one a
+    part of that bank credit, matched to receipts as a credit of its own (2026-12-01)."""
+    rows = connection.execute(
+        text("""
+            SELECT gateway, gateway_ref, txn_date, amount, customer_name, masked_vpa, txn_utr, settlement_date,
+                   settlement_utr
+            FROM auditcore.p2_gateway_txns
+            WHERE tenant_id = :t AND dealer_id = CAST(:d AS uuid) AND payment_type = 'PAYMENT'
+              AND settlement_utr IS NOT NULL
+        """),
+        {"t": tenant_id, "d": dealer_id},
+    ).mappings().all()
+    link = _GatewayLink(parts=[], settlement_of={}, payment={}, settled=set())
+    if not rows:
+        return link
+    by_utr: dict[str, br.Credit] = {}
+    for c in credits:
+        for segment in br._segments(c.narration, c.reference):
+            if len(segment) >= 8:
+                by_utr.setdefault(segment, c)
+    for r in rows:
+        credit = by_utr.get(br._alnum(r["settlement_utr"]))
+        if credit is None:
+            continue
+        key = f"gw:{r['gateway_ref']}"
+        link.parts.append(br.Credit(
+            key=key, statement_id=credit.statement_id, outlet_id=credit.outlet_id, bank=r["gateway"].title(),
+            txn_date=r["txn_date"], amount=_dec(r["amount"]),
+            narration=f"{r['gateway']}/{r['txn_utr'] or ''}/{r['customer_name'] or ''}/{r['masked_vpa'] or ''}",
+            reference=r["txn_utr"], kind=br.K_CUSTOMER))
+        link.settlement_of[key] = credit.key
+        link.payment[key] = dict(r)
+        link.settled.add(credit.key)
+    return link
+
+
+def _through_gateway(link: _GatewayLink, results: list[br.ReceiptResult],
+                     credit_results: list[br.CreditResult], by_key: dict[str, br.Credit]) -> list[br.CreditResult]:
+    """Receipts tied to a gateway payment point at the bank credit it was paid in with; that
+    credit stands for all of them. The parts themselves are not bank rows."""
+    tied: dict[str, list[str]] = {}
+    for res in results:
+        parts = [k for k in res.credit_keys if k in link.settlement_of]
+        if parts:
+            payment = link.payment[parts[0]]
+            bank = by_key[link.settlement_of[parts[0]]]
+            res.note = (f"{payment['gateway'].title()} payment of {payment['txn_date']:%d %b %Y}"
+                        f"{' by ' + payment['customer_name'] if payment['customer_name'] else ''}"
+                        f"{' (UTR ' + payment['txn_utr'] + ')' if payment['txn_utr'] else ''}, paid into the bank in "
+                        f"settlement {payment['settlement_utr']} on "
+                        f"{bank.txn_date:%d %b %Y}." if bank.txn_date else "")[:400]
+            res.credit_keys = list(dict.fromkeys(link.settlement_of.get(k, k) for k in res.credit_keys))
+            for k in parts:
+                tied.setdefault(link.settlement_of[k], []).append(res.receipt.key)
+        if res.candidates:
+            res.candidates = list(dict.fromkeys(link.settlement_of.get(k, k) for k in res.candidates))
+    kept = [cr for cr in credit_results if cr.credit.key not in link.settlement_of]
+    for key in link.settled:
+        kept.append(br.CreditResult(credit=by_key[key], receipt_keys=list(dict.fromkeys(tied.get(key, []))),
+                                    basis=GATEWAY_SETTLEMENT))
+    return kept
+
+
 # --------------------------------------------------------------------------- the run
 
 def reconcile_dealer(connection: Connection, *, tenant_id: str, dealer_id: str) -> dict[str, Any]:
@@ -361,7 +446,11 @@ def reconcile_dealer(connection: Connection, *, tenant_id: str, dealer_id: str) 
     # The payment receipts on file and nothing else (product owner 2026-11-17): a line of the
     # NDC or a posting of the customer ledger with no receipt on file is not a receipt to verify.
 
-    results, credit_results = br.reconcile(receipts, credits, windows)
+    gateway = _gateway_parts(connection, tenant_id, dealer_id, credits)
+    results, credit_results = br.reconcile(
+        receipts, [c for c in credits if c.key not in gateway.settled] + gateway.parts, windows)
+    if gateway.parts:
+        credit_results = _through_gateway(gateway, results, credit_results, {c.key: c for c in credits})
     # A financier's disbursement with no receipt on file: tied to the Journey whose loan it is.
     br.match_loans(_loans(connection, tenant_id, dealer_id, people, journey_meta), results, credit_results, windows)
     for cr in credit_results:
@@ -397,6 +486,7 @@ def reconcile_dealer(connection: Connection, *, tenant_id: str, dealer_id: str) 
         sid, row_no = cr.credit.key.split(":")
         updates.append({"t": tenant_id, "s": sid, "n": int(row_no), "k": cr.credit.kind,
                         "o": "MATCHED" if cr.receipt_keys else "LOAN" if cr.loan else (
+                            "SETTLEMENT" if cr.basis == GATEWAY_SETTLEMENT else
                             "OWN_TRANSFER" if cr.credit.kind == br.K_INTERNAL else "UNIDENTIFIED"),
                         "b": cr.basis, "rk": json.dumps(cr.receipt_keys), "j": cr.journey_id,
                         "nj": cr.named_journey_id, "dup": None})
@@ -564,7 +654,11 @@ def journey_rollup(results: list[br.ReceiptResult]) -> dict[str, dict[str, Any]]
             j["cash"] += amount
             continue
         if res.outcome == br.CARD:
+            # Card / gateway / POS money is in the bank in a settlement, not confirmed receipt by
+            # receipt: it is left to verify, as the Journey's own bank status counts it
+            # (journey_bank_status), not verified by default (2026-11-30).
             j["card"] += amount
+            j["bankReceipts"] += amount
             continue
         if res.outcome == br.MATCHED and br.mode_class(res.receipt.mode) == "CASH":
             j["cash"] += amount  # a cash receipt found as a deposit: verified, shown with the cash
@@ -594,7 +688,8 @@ def _statement_counts(results: list[br.ReceiptResult], credit_results: list[br.C
     mine = [r for r in results if window.covers(r.receipt.receipt_date, r.receipt.outlet_id)]
     journeys = journey_rollup(mine)
     credits = [c for c in credit_results if c.credit.statement_id == window.statement_id]
-    unidentified = [c for c in credits if not c.receipt_keys and not c.loan and c.credit.kind != br.K_INTERNAL]
+    unidentified = [c for c in credits if not c.receipt_keys and not c.loan and c.credit.kind != br.K_INTERNAL
+                    and c.basis != GATEWAY_SETTLEMENT]
     loans = [c for c in credits if c.loan]
 
     def total(items: list[br.ReceiptResult]) -> str:
@@ -694,6 +789,20 @@ def _read_statement(connection: Connection, tenant_id: str, statement_id: UUID) 
     return _statement_json(row)
 
 
+def holder_of_another_dealer(holder: str | None, dealer_id: str, dealers: list[dict[str, Any]]) -> str | None:
+    """The other dealership whose account this is, when the printed account holder names it and
+    not the dealership chosen (2026-11-30: Shivnath's ICICI statement uploaded under Utkal, and
+    Utkal's receipts checked against Shivnath's account). None when the holder is not read, names
+    the chosen dealership, or names no single other one."""
+    words = set(br.holder_words(holder))
+    if not words:
+        return None
+    named = [d for d in dealers if words & set(br.holder_words(d["dealer_name"]))]
+    if any(d["dealer_id"] == dealer_id for d in named):
+        return None
+    return named[0]["dealer_name"] if len(named) == 1 else None
+
+
 @router.post("/bank-statements", status_code=201)
 def upload_bank_statement(
     tenant_id: str,
@@ -718,18 +827,68 @@ def upload_bank_statement(
         raise HTTPException(status_code=422, detail="The file is larger than 20 MB.")
     name = (file.filename or "statement")[:300]
     try:
-        statement = read_statement(data, name)
+        statements = read_statements(data, name, since=_reconcilable_from(connection, tenant_id, str(dealerId)))
     except ScannedPdf as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except StatementUnreadable as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not statement.transactions or statement.period_from is None or statement.period_to is None:
+    statements = [st for st in statements if st.transactions and st.period_from and st.period_to]
+    if not statements:
         raise HTTPException(status_code=422, detail="No dated transactions were found in this statement.")
-    if statement.period_to < statement.period_from:
-        statement.period_from, statement.period_to = statement.period_to, statement.period_from
+    dealers = [dict(r) for r in connection.execute(
+        text("SELECT CAST(dealer_id AS text) AS dealer_id, dealer_name FROM auditcore.dealers WHERE tenant_id = :t"),
+        {"t": tenant_id}).mappings()]
     today = _today(connection, tenant_id)
-    if statement.period_from > today + timedelta(days=1):
-        raise HTTPException(status_code=422, detail="The statement's period is in the future.")
+    for statement in statements:
+        if statement.period_to < statement.period_from:
+            statement.period_from, statement.period_to = statement.period_to, statement.period_from
+        owner = holder_of_another_dealer(statement.account_holder, str(dealerId), dealers)
+        if owner:
+            raise HTTPException(status_code=422, detail=(
+                f"This statement is the account of {statement.account_holder}, which is {owner}'s, not this "
+                f"dealership's. Choose {owner} to upload it."))
+        if statement.period_from > today + timedelta(days=1):
+            raise HTTPException(status_code=422, detail="The statement's period is in the future.")
+    by = principal.subject
+    by_name = _name_of(connection, principal.subject)
+    stored = [_store_statement(connection, tenant_id, str(dealerId), str(outletId) if outletId else None, st, name,
+                               by, by_name) for st in statements]
+    queue_reconcile(connection, tenant_id, str(dealerId), f"statement-{stored[0]}")
+    logger.info("bank_statement_uploaded", tenant_id=tenant_id, statements=[str(x) for x in stored],
+                transactions=sum(len(st.transactions) for st in statements))
+    detail = _read_statement(connection, tenant_id, stored[0])
+    detail["checking"] = True
+    detail["alsoRead"] = [{"statementId": str(sid), "account": st.account_number, "bankName": st.bank_name,
+                           "from": st.period_from.isoformat(), "to": st.period_to.isoformat(),
+                           "credits": sum(1 for t in st.transactions if t.direction == CREDIT)}
+                          for sid, st in zip(stored[1:], statements[1:])]
+    return detail
+
+
+def _reconcilable_from(connection: Connection, tenant_id: str, dealer_id: str) -> date | None:
+    """The first day a credit can be any receipt's: ten days before the dealership's earliest
+    receipt on file, and not before three months ahead of its first Journey (a misread receipt
+    date of years ago does not open the window). Rows before it are not loaded (2026-12-01: a
+    workbook of twelve accounts from 2023 on)."""
+    row = connection.execute(
+        text("""
+            SELECT min(p.receipt_date) AS first_receipt, min(j.created_at_utc)::date AS first_journey
+            FROM auditcore.journeys j
+            LEFT JOIN auditcore.payments p ON p.tenant_id = j.tenant_id AND p.journey_id = j.journey_id
+              AND p.status_source = 'EVIDENCE' AND p.receipt_date IS NOT NULL
+            WHERE j.tenant_id = :t AND j.dealer_id = CAST(:d AS uuid)
+        """),
+        {"t": tenant_id, "d": dealer_id},
+    ).mappings().first()
+    if not row or row["first_journey"] is None:
+        return None
+    floor = row["first_journey"] - timedelta(days=90)
+    first = row["first_receipt"] - timedelta(days=10) if row["first_receipt"] else floor
+    return max(first, floor)
+
+
+def _store_statement(connection: Connection, tenant_id: str, dealer_id: str, outlet_id: str | None,
+                     statement: Statement, name: str, by: str, by_name: str | None) -> UUID:
     statement_id = uuid4()
     # The same account and period again replaces the earlier upload (kept, not deleted).
     connection.execute(
@@ -739,8 +898,8 @@ def upload_bank_statement(
               AND COALESCE(account_number, '') = COALESCE(:a, '') AND period_from = :f AND period_to = :l
               AND COALESCE(CAST(outlet_id AS text), '') = COALESCE(:o, '')
         """),
-        {"t": tenant_id, "d": str(dealerId), "a": statement.account_number, "f": statement.period_from,
-         "l": statement.period_to, "o": str(outletId) if outletId else None},
+        {"t": tenant_id, "d": dealer_id, "a": statement.account_number, "f": statement.period_from,
+         "l": statement.period_to, "o": outlet_id},
     )
     credits = [t for t in statement.transactions if t.direction == CREDIT]
     debits = [t for t in statement.transactions if t.direction != CREDIT]
@@ -753,14 +912,13 @@ def upload_bank_statement(
             VALUES (:t, :id, :d, :o, :bank, :acct, :holder, :ifsc, :f, :l, :ob, :cb, :cc, :ct, :dc, :dt, :pct, :pdt,
               :chk, :fn, :fmt, :by, :byn)
         """),
-        {"t": tenant_id, "id": str(statement_id), "d": str(dealerId), "o": str(outletId) if outletId else None,
+        {"t": tenant_id, "id": str(statement_id), "d": dealer_id, "o": outlet_id,
          "bank": statement.bank_name, "acct": statement.account_number,
          "holder": statement.account_holder and statement.account_holder[:300], "ifsc": statement.ifsc,
          "f": statement.period_from, "l": statement.period_to, "ob": statement.opening_balance,
          "cb": statement.closing_balance, "cc": len(credits), "ct": statement.credit_total, "dc": len(debits),
          "dt": statement.debit_total, "pct": statement.printed_credit_total, "pdt": statement.printed_debit_total,
-         "chk": statement.check(), "fn": name, "fmt": statement.file_format, "by": principal.subject,
-         "byn": _name_of(connection, principal.subject)},
+         "chk": statement.check(), "fn": name, "fmt": statement.file_format, "by": by, "byn": by_name},
     )
     connection.execute(
         text("""
@@ -773,10 +931,166 @@ def upload_bank_statement(
           "tid": t.bank_txn_id, "a": t.amount, "dir": t.direction, "bal": t.balance}
          for n, t in enumerate(statement.transactions, start=1)],
     )
-    reconcile_dealer(connection, tenant_id=tenant_id, dealer_id=str(dealerId))
-    logger.info("bank_statement_uploaded", tenant_id=tenant_id, statement_id=str(statement_id),
-                bank=statement.bank_name, transactions=len(statement.transactions), check=statement.check())
-    return _read_statement(connection, tenant_id, statement_id)
+    return statement_id
+
+
+RECONCILE_JOB = "BANK_RECONCILE"
+
+
+def queue_reconcile(connection: Connection, tenant_id: str, dealer_id: str, label: str) -> None:
+    """The dealership's receipts checked against its statements by the worker, not in the
+    upload (2026-12-01: an upload that also reconciled ran past the 100 seconds the web waits,
+    HTTP 524). One waiting job a dealership is enough."""
+    waiting = connection.execute(
+        text("SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind = :k AND status = 'PENDING' "
+             "AND tag LIKE :prefix AND :d = ANY(reports) LIMIT 1"),
+        {"k": RECONCILE_JOB, "prefix": f"{tenant_id}:%", "d": dealer_id}).first()
+    if waiting is None:
+        connection.execute(
+            text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
+                 "VALUES (:k, :tag, :reports, 'bank-upload')"),
+            {"k": RECONCILE_JOB, "tag": f"{tenant_id}:{label}", "reports": [dealer_id]})
+
+
+def run_bank_reconcile(engine: Any, tag: str, reports: list[str]) -> dict[str, Any]:
+    """The worker's side of queue_reconcile: each dealership listed, reconciled and kept."""
+    from audit_core.db import set_tenant_context
+
+    tenant_id = tag.split(":", 1)[0]
+    done = []
+    for dealer_id in reports or []:
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            reconcile_dealer(connection, tenant_id=tenant_id, dealer_id=str(dealer_id))
+        done.append(str(dealer_id))
+    return {"dealers": done}
+
+
+@router.post("/gateway-settlements", status_code=201)
+def upload_gateway_settlement(
+    tenant_id: str,
+    principal: Annotated[HumanPrincipal, Depends(get_human_principal)],
+    client: Annotated[SecurityAuthorizationClient, Depends(get_security_authorization_client)],
+    connection: Annotated[Connection, Depends(get_connection)],
+    file: Annotated[UploadFile, File()],
+    dealerId: Annotated[UUID, Form()],
+) -> dict[str, Any]:
+    """A PhonePe settlement report of a dealership (product owner 2026-12-01): its payments are
+    stored once each, and the dealership's receipts reconciled at once -- a receipt paid by
+    PhonePe is found in the bank through the settlement its payment was paid in with."""
+    from audit_core.gateway_settlement_parsers import (
+        PHONEPE,
+        GatewayReportUnreadable,
+        read_phonepe_report,
+    )
+
+    held = _access(connection, tenant_id, principal, client)
+    if str(dealerId) not in {d["dealerId"] for d in _dealers(connection, tenant_id, principal.subject, "ADMIN" in held)}:
+        raise HTTPException(status_code=403, detail="That dealership is not one you cover.")
+    data = file.file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(status_code=422, detail="The file is larger than 20 MB.")
+    name = (file.filename or "settlement report")[:300]
+    try:
+        payments = read_phonepe_report(data, name)
+    except GatewayReportUnreadable as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    report_id = uuid4()
+    known = {r[0] for r in connection.execute(
+        text("SELECT gateway_ref FROM auditcore.p2_gateway_txns WHERE tenant_id = :t AND gateway = :g "
+             "AND gateway_ref = ANY(:refs)"),
+        {"t": tenant_id, "g": PHONEPE, "refs": [p.gateway_ref for p in payments]})}
+    fresh = list({p.gateway_ref: p for p in payments if p.gateway_ref not in known}.values())
+    if fresh:
+        connection.execute(
+            text("""
+                INSERT INTO auditcore.p2_gateway_txns (tenant_id, gateway, gateway_ref, report_id, dealer_id,
+                  payment_type, txn_at, txn_date, amount, fee, net_amount, customer_name, masked_vpa, txn_utr,
+                  settlement_date, settlement_utr, store_name, instrument)
+                VALUES (:t, :g, :ref, :r, :d, :pt, :at, :dt, :a, :fee, :net, :cn, :vpa, :utr, :sd, :su, :store, :ins)
+                ON CONFLICT (tenant_id, gateway, gateway_ref) DO NOTHING
+            """),
+            [{"t": tenant_id, "g": PHONEPE, "ref": p.gateway_ref, "r": str(report_id), "d": str(dealerId),
+              "pt": p.payment_type, "at": p.txn_at, "dt": p.txn_date, "a": p.amount, "fee": p.fee,
+              "net": p.net_amount, "cn": p.customer_name, "vpa": p.masked_vpa, "utr": p.txn_utr,
+              "sd": p.settlement_date, "su": p.settlement_utr, "store": p.store_name, "ins": p.instrument}
+             for p in fresh],
+        )
+    new = len(fresh)
+    stores = sorted({p.store_name for p in payments if p.store_name})
+    connection.execute(
+        text("""
+            INSERT INTO auditcore.p2_gateway_reports (tenant_id, report_id, dealer_id, gateway, period_from, period_to,
+              payment_count, payment_total, new_count, stores, file_name, uploaded_by, uploaded_by_name)
+            VALUES (:t, :r, :d, :g, :f, :l, :n, :tot, :new, :st, :fn, :by, :byn)
+        """),
+        {"t": tenant_id, "r": str(report_id), "d": str(dealerId), "g": PHONEPE,
+         "f": min(p.txn_date for p in payments), "l": max(p.txn_date for p in payments), "n": len(payments),
+         "tot": sum((p.amount for p in payments), Decimal(0)), "new": new, "st": "; ".join(stores)[:2000] or None,
+         "fn": name, "by": principal.subject, "byn": _name_of(connection, principal.subject)},
+    )
+    queue_reconcile(connection, tenant_id, str(dealerId), f"gateway-{report_id}")
+    logger.info("gateway_settlement_uploaded", tenant_id=tenant_id, report_id=str(report_id), payments=len(payments),
+                new=new)
+    return next(r for r in _gateway_reports(connection, tenant_id, [str(dealerId)]) if r["reportId"] == str(report_id))
+
+
+def _gateway_reports(connection: Connection, tenant_id: str, dealer_ids: list[str]) -> list[dict[str, Any]]:
+    """Each uploaded settlement report, with how many of its settlements are on a bank statement
+    on file and how many receipts were found in the bank through it."""
+    rows = connection.execute(
+        text("""
+            WITH settled AS (
+              SELECT DISTINCT g.report_id, g.settlement_utr
+              FROM auditcore.p2_gateway_txns g
+              WHERE g.tenant_id = :t AND CAST(g.dealer_id AS text) = ANY(:ds) AND g.settlement_utr IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM auditcore.p2_bank_statement_txns x
+                  JOIN auditcore.p2_bank_statements s ON s.tenant_id = x.tenant_id AND s.statement_id = x.statement_id
+                  WHERE x.tenant_id = g.tenant_id AND s.dealer_id = g.dealer_id AND s.status = 'ACTIVE'
+                    AND x.direction = 'CR' AND upper(x.narration) LIKE '%' || upper(g.settlement_utr) || '%')
+            )
+            SELECT r.*, d.dealer_name,
+                   (SELECT count(DISTINCT g.settlement_utr) FROM auditcore.p2_gateway_txns g
+                    WHERE g.tenant_id = r.tenant_id AND g.report_id = r.report_id) AS settlements,
+                   (SELECT count(*) FROM settled x WHERE x.report_id = r.report_id) AS settlements_on_statement
+            FROM auditcore.p2_gateway_reports r
+            JOIN auditcore.dealers d ON d.tenant_id = r.tenant_id AND d.dealer_id = r.dealer_id
+            WHERE r.tenant_id = :t AND CAST(r.dealer_id AS text) = ANY(:ds)
+            ORDER BY r.uploaded_at_utc DESC
+        """),
+        {"t": tenant_id, "ds": dealer_ids},
+    ).mappings().all()
+    verified = dict(connection.execute(
+        text("""
+            SELECT CAST(dealer_id AS text), count(*) FROM auditcore.p2_bank_receipt_matches
+            WHERE tenant_id = :t AND CAST(dealer_id AS text) = ANY(:ds) AND is_current AND outcome = 'MATCHED'
+              AND note LIKE 'Phonepe payment%'
+            GROUP BY 1
+        """),
+        {"t": tenant_id, "ds": dealer_ids},
+    ).all())
+    return [{
+        "reportId": str(r["report_id"]), "dealerId": str(r["dealer_id"]), "dealerName": r["dealer_name"],
+        "gateway": r["gateway"], "from": r["period_from"].isoformat(), "to": r["period_to"].isoformat(),
+        "payments": r["payment_count"], "paymentTotal": str(r["payment_total"]), "newPayments": r["new_count"],
+        "stores": r["stores"], "fileName": r["file_name"], "uploadedByName": r["uploaded_by_name"],
+        "uploadedAt": r["uploaded_at_utc"].isoformat(), "settlements": r["settlements"],
+        "settlementsOnStatement": r["settlements_on_statement"],
+        "receiptsVerifiedForDealer": int(verified.get(str(r["dealer_id"]), 0)),
+    } for r in rows]
+
+
+@router.get("/gateway-settlements")
+def list_gateway_settlements(
+    tenant_id: str,
+    principal: Annotated[HumanPrincipal, Depends(get_human_principal)],
+    client: Annotated[SecurityAuthorizationClient, Depends(get_security_authorization_client)],
+    connection: Annotated[Connection, Depends(get_connection)],
+) -> dict[str, Any]:
+    held = _access(connection, tenant_id, principal, client)
+    dealers = [d["dealerId"] for d in _dealers(connection, tenant_id, principal.subject, "ADMIN" in held)]
+    return {"reports": _gateway_reports(connection, tenant_id, dealers) if dealers else []}
 
 
 @router.get("/bank-statements")
@@ -1149,7 +1463,8 @@ def build_report(connection: Connection, *, tenant_id: str, statements: list[dic
                 continue
             result = {"MATCHED": "Tied to receipt", "LOAN": "Loan of the Journey (no receipt)",
                       "UNIDENTIFIED": "No receipt", "OWN_TRANSFER": "Own transfer",
-                      "DUPLICATE": "Printed on another upload"}.get(t["outcome"] or "", t["outcome"])
+                      "DUPLICATE": "Printed on another upload",
+                      "SETTLEMENT": "PhonePe settlement (receipts not on file)"}.get(t["outcome"] or "", t["outcome"])
             credits_sheet.append([label, t["date"], t["narration"], t["reference"], num(t["amount"]), t["kindLabel"],
                                   result, t["basisLabel"], t["journeyReference"], t["namedJourneyReference"],
                                   t["namedCustomer"]])
@@ -1227,6 +1542,188 @@ def export_bank_statement_report(
                              today=_today(connection, tenant_id), with_rows=True)
     data = build_report(connection, tenant_id=tenant_id, statements=statements, accounts=accounts)
     return StreamingResponse(io.BytesIO(data), media_type=(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# --------------------------------------------------------------------------- not verified, for given dates
+
+NO_STATEMENT = "NO_STATEMENT"
+_WHY = {**OUTCOME_LABELS, NO_STATEMENT: "No bank statement on file for this date"}
+
+
+def not_verified(connection: Connection, *, tenant_id: str, dealers: list[dict[str, Any]], first: date,
+                 last: date) -> dict[str, Any]:
+    """Every receipt dated within the dates and what the bank shows for it, all statements on
+    file together (product owner 2026-12-01: statements come daily; one report over them). A
+    receipt is verified when found in the bank; the rest say why not -- not found, a gateway /
+    POS settlement, cash, several possible credits, or no statement for its date."""
+    receipts_out: list[dict[str, Any]] = []
+    credits_out: list[dict[str, Any]] = []
+    summary: list[dict[str, Any]] = []
+    for dealer in dealers:
+        dealer_id = dealer["dealerId"]
+        receipts = _receipts(connection, tenant_id, dealer_id, first, last)
+        verdicts = {r["receipt_key"]: r for r in connection.execute(
+            text("SELECT receipt_key, outcome, match_basis, note FROM auditcore.p2_bank_receipt_matches "
+                 "WHERE tenant_id = :t AND dealer_id = CAST(:d AS uuid) AND is_current"),
+            {"t": tenant_id, "d": dealer_id}).mappings()}
+        journeys = {str(r["journey_id"]): r for r in connection.execute(
+            text("""
+                SELECT j.journey_id, j.journey_reference, COALESCE(c.legal_name, c.display_name) AS customer,
+                       o.outlet_name, b.status AS bank_status
+                FROM auditcore.journeys j
+                LEFT JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
+                LEFT JOIN auditcore.dealer_outlets o ON o.tenant_id = j.tenant_id AND o.outlet_id = j.outlet_id
+                LEFT JOIN auditcore.p2_journey_bank_status b ON b.tenant_id = j.tenant_id AND b.journey_id = j.journey_id
+                WHERE j.tenant_id = :t AND j.journey_id = ANY(CAST(:ids AS uuid[]))
+            """),
+            {"t": tenant_id, "ids": sorted({r.journey_id for r in receipts})}).mappings()} if receipts else {}
+        tally: dict[str, list[Decimal]] = {}
+        for r in receipts:
+            verdict = verdicts.get(r.key)
+            outcome = verdict["outcome"] if verdict else NO_STATEMENT
+            entry = tally.setdefault(outcome, [Decimal(0), Decimal(0)])
+            entry[0] += 1
+            entry[1] += r.amount
+            j = journeys.get(r.journey_id, {})
+            receipts_out.append({
+                "dealerName": dealer["dealerName"], "outletName": j.get("outlet_name"),
+                "journeyId": r.journey_id, "journeyReference": j.get("journey_reference"),
+                "customerName": j.get("customer"), "receiptNumber": r.number, "receiptDate": r.receipt_date,
+                "amount": r.amount, "mode": r.method or r.mode, "reference": r.reference,
+                "outcome": outcome, "why": _WHY.get(outcome, outcome),
+                "basis": BASIS_LABELS.get(verdict["match_basis"], verdict["match_basis"]) if verdict else None,
+                "note": verdict["note"] if verdict else None,
+            })
+        credits = connection.execute(
+            text("""
+                SELECT t.txn_date, t.amount, t.narration, t.credit_kind, s.bank_name, s.account_number
+                FROM auditcore.p2_bank_statement_txns t
+                JOIN auditcore.p2_bank_statements s ON s.tenant_id = t.tenant_id AND s.statement_id = t.statement_id
+                WHERE t.tenant_id = :t AND s.dealer_id = CAST(:d AS uuid) AND s.status = 'ACTIVE'
+                  AND t.direction = 'CR' AND t.duplicate_of IS NULL AND t.outcome = 'UNIDENTIFIED'
+                  AND t.txn_date BETWEEN :f AND :l
+                ORDER BY t.txn_date, t.amount DESC
+            """),
+            {"t": tenant_id, "d": dealer_id, "f": first, "l": last}).mappings().all()
+        for c in credits:
+            credits_out.append({"dealerName": dealer["dealerName"], "date": c["txn_date"], "amount": c["amount"],
+                                "bank": c["bank_name"], "account": c["account_number"], "narration": c["narration"],
+                                "kind": KIND_LABELS.get(c["credit_kind"], c["credit_kind"])})
+        mine = [x for x in receipts_out if x["dealerName"] == dealer["dealerName"]]
+        by_journey: dict[str, list[dict[str, Any]]] = {}
+        for x in mine:
+            by_journey.setdefault(x["journeyId"], []).append(x)
+        summary.append({
+            "dealerName": dealer["dealerName"], "receipts": len(receipts),
+            "amount": sum((r.amount for r in receipts), Decimal(0)),
+            "outcomes": {k: {"count": v[0], "amount": v[1]} for k, v in tally.items()},
+            "journeys": len(by_journey),
+            "journeysVerified": sum(1 for rs in by_journey.values() if all(x["outcome"] == br.MATCHED for x in rs)),
+            "creditsNotIdentified": len(credits), "creditsNotIdentifiedAmount": sum(
+                (c["amount"] for c in credits), Decimal(0)),
+        })
+    journeys_out: list[dict[str, Any]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for x in receipts_out:
+        grouped.setdefault(x["journeyId"], []).append(x)
+    for rs in grouped.values():
+        left = [x for x in rs if x["outcome"] != br.MATCHED]
+        if not left:
+            continue
+        first_row = rs[0]
+        why = {}
+        for x in left:
+            why[x["why"]] = why.get(x["why"], 0) + 1
+        journeys_out.append({
+            "dealerName": first_row["dealerName"], "outletName": first_row["outletName"],
+            "journeyId": first_row["journeyId"], "journeyReference": first_row["journeyReference"],
+            "customerName": first_row["customerName"], "receipts": len(rs),
+            "amount": sum((x["amount"] for x in rs), Decimal(0)),
+            "verified": sum((x["amount"] for x in rs if x["outcome"] == br.MATCHED), Decimal(0)),
+            "notVerified": sum((x["amount"] for x in left), Decimal(0)), "notVerifiedReceipts": len(left),
+            "why": "; ".join(f"{k} ({v})" for k, v in sorted(why.items())),
+        })
+    journeys_out.sort(key=lambda x: (x["dealerName"] or "", -x["notVerified"]))
+    return {"from": first, "to": last, "summary": summary, "journeys": journeys_out,
+            "receipts": sorted([x for x in receipts_out if x["outcome"] != br.MATCHED],
+                               key=lambda x: (x["dealerName"] or "", x["receiptDate"] or first, x["journeyReference"] or "")),
+            "creditsNotIdentified": credits_out}
+
+
+def build_not_verified_workbook(report: dict[str, Any]) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    workbook = Workbook()
+    bold, head = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="161616")
+
+    def sheet(title: str, columns: list[str], rows: list[list[Any]], first: bool = False) -> None:
+        ws = workbook.active if first else workbook.create_sheet()
+        ws.title = title
+        ws.append(columns)
+        for cell in ws[1]:
+            cell.font, cell.fill = bold, head
+        for row in rows:
+            ws.append([float(v) if isinstance(v, Decimal) else v for v in row])
+        ws.freeze_panes = "A2"
+        for column in ws.columns:
+            width = max((len(str(c.value)) for c in column if c.value is not None), default=8)
+            ws.column_dimensions[column[0].column_letter].width = min(max(width + 2, 10), 60)
+
+    order = [br.MATCHED, br.NOT_FOUND, br.CARD, br.CASH, br.AMBIGUOUS, br.OUTSIDE_DATES, NO_STATEMENT]
+    sheet("Summary", ["Dealership", "Receipts dated", "Amount"] + [f"{_WHY[o]} (receipts)" for o in order]
+          + [f"{_WHY[o]} (Rs)" for o in order] + ["Journeys", "Journeys fully verified", "Journeys not verified",
+                                                   "Bank credits not identified", "Their amount (Rs)"],
+          [[s["dealerName"], s["receipts"], s["amount"]]
+           + [s["outcomes"].get(o, {}).get("count", 0) for o in order]
+           + [s["outcomes"].get(o, {}).get("amount", 0) for o in order]
+           + [s["journeys"], s["journeysVerified"], s["journeys"] - s["journeysVerified"], s["creditsNotIdentified"],
+              s["creditsNotIdentifiedAmount"]] for s in report["summary"]], first=True)
+    sheet("Journeys not verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipts dated", "Amount (Rs)",
+                                    "Verified (Rs)", "Not verified (Rs)", "Receipts not verified", "Why"],
+          [[j["dealerName"], j["outletName"], j["journeyReference"], j["customerName"], j["receipts"], j["amount"],
+            j["verified"], j["notVerified"], j["notVerifiedReceipts"], j["why"]] for j in report["journeys"]])
+    sheet("Receipts not verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipt no.", "Receipt date",
+                                    "Amount (Rs)", "Mode", "Reference / UTR", "Why", "Note"],
+          [[r["dealerName"], r["outletName"], r["journeyReference"], r["customerName"], r["receiptNumber"],
+            r["receiptDate"], r["amount"], r["mode"], r["reference"], r["why"], r["note"]] for r in report["receipts"]])
+    sheet("Bank credits not identified", ["Dealership", "Date", "Amount (Rs)", "Bank", "Account", "Narration",
+                                          "Read as"],
+          [[c["dealerName"], c["date"], c["amount"], c["bank"], c["account"], c["narration"], c["kind"]]
+           for c in report["creditsNotIdentified"]])
+    out = io.BytesIO()
+    workbook.save(out)
+    return out.getvalue()
+
+
+@router.get("/bank-statements/not-verified/file")
+def export_not_verified(
+    tenant_id: str,
+    principal: Annotated[HumanPrincipal, Depends(get_human_principal)],
+    client: Annotated[SecurityAuthorizationClient, Depends(get_security_authorization_client)],
+    connection: Annotated[Connection, Depends(get_connection)],
+    from_: Annotated[date, Query(alias="from")],
+    to: date,
+    dealerId: UUID | None = None,
+) -> StreamingResponse:
+    """Excel: the Journeys whose receipts dated within the dates are not all found in the bank,
+    every such receipt with why, and the bank credits of those dates no receipt explains -- all
+    statements on file together."""
+    held = _access(connection, tenant_id, principal, client)
+    if to < from_:
+        raise HTTPException(status_code=422, detail="The end date is before the start date.")
+    if (to - from_).days > 92:
+        raise HTTPException(status_code=422, detail="Choose at most three months.")
+    dealers = _dealers(connection, tenant_id, principal.subject, "ADMIN" in held)
+    if dealerId is not None:
+        dealers = [d for d in dealers if d["dealerId"] == str(dealerId)]
+        if not dealers:
+            raise HTTPException(status_code=403, detail="That dealership is not one you cover.")
+    report = not_verified(connection, tenant_id=tenant_id, dealers=dealers, first=from_, last=to)
+    name = f"Bank-Not-Verified_{from_:%Y-%m-%d}_to_{to:%Y-%m-%d}.xlsx"
+    return StreamingResponse(io.BytesIO(build_not_verified_workbook(report)), media_type=(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         headers={"Content-Disposition": f'attachment; filename="{name}"'})
 

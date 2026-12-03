@@ -9,7 +9,11 @@ import json
 from uuid import uuid4
 
 from sqlalchemy import text
-from test_dms_intimations import _today, setup  # noqa: F401 -- the fixture
+from test_dms_intimations import (  # noqa: F401 -- the fixtures
+    _today,
+    pinned_clock,
+    setup,
+)
 from test_dms_strong_match_sync import _document, _log, _value
 
 from audit_core import uc03_p2_dms_dumps as dumps

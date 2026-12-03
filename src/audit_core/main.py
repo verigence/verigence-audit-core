@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import anyio.to_thread
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 
 from audit_core import mahindra_masters, role_mappings, system_switch
 from audit_core.activity_settings import admin_router as activity_settings_admin_router
@@ -177,6 +178,9 @@ from audit_core.uc03_p2_my_work import router as uc03_p2_my_work_router
 from audit_core.uc03_p2_notifications import router as uc03_p2_notifications_router
 from audit_core.uc03_p2_performance import admin_router as performance_settings_router
 from audit_core.uc03_p2_performance import router as uc03_p2_performance_router
+from audit_core.uc03_p2_principal_insights import (
+    router as uc03_p2_principal_insights_router,
+)
 from audit_core.uc03_p2_project_tracker import router as uc03_p2_project_tracker_router
 from audit_core.uc03_p2_resplit import router as uc03_p2_resplit_router
 from audit_core.uc03_p2_reviewer import router as uc03_p2_reviewer_router
@@ -309,6 +313,25 @@ async def _lifespan(_: FastAPI):
             pass
 
 
+# Response compression (2 Dec 2026). The API sent every answer as plain text:
+# in one measured hour the open-tasks list alone was 132 MB of the 171 MB sent
+# (the menu badge of every signed-in screen reads it every two minutes), and
+# Railway bills each GB that leaves. A caller that says it accepts gzip (the
+# web proxy and the apps behind it do) now gets JSON compressed; one that does
+# not say so gets the answer as before. Small answers are left alone, and so
+# are files that are already compressed, where the work would buy nothing.
+_COMPRESS_MINIMUM_BYTES = 1024
+_COMPRESS_LEVEL = 6
+_COMPRESS_NEVER = (
+    *DEFAULT_EXCLUDED_CONTENT_TYPES,  # event streams, images, zip, audio, video
+    "application/pdf",
+    "application/octet-stream",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+)
+
+
 def create_app() -> FastAPI:
     settings = load_settings()
     application = FastAPI(
@@ -325,6 +348,14 @@ def create_app() -> FastAPI:
     configure_logging(settings)
     install_correlation_propagation()
     install_error_handlers(application)
+    # Added first so it sits nearest the routes: it sees each answer whole, with
+    # its real size, before the request middlewares below pass it on as a stream.
+    application.add_middleware(
+        GZipMiddleware,
+        minimum_size=_COMPRESS_MINIMUM_BYTES,
+        compresslevel=_COMPRESS_LEVEL,
+        exclude_content_types=_COMPRESS_NEVER,
+    )
     install_observability(application)
     install_contract_guards(application)
     if settings.cors_allowed_origins:
@@ -407,6 +438,7 @@ def create_app() -> FastAPI:
     application.include_router(uc03_p2_performance_router)
     application.include_router(performance_settings_router)
     application.include_router(uc03_p2_insights_router)
+    application.include_router(uc03_p2_principal_insights_router)
     application.include_router(uc03_p2_missing_documents_router)
     application.include_router(task_manager_router)
     application.include_router(task_manager_admin_router)

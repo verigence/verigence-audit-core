@@ -102,8 +102,21 @@ def test_bulk_files_not_uploaded_and_a_bulk_never_submitted_are_listed(journey):
     assert (status.bulk, status.drive) == (2, 1)
     by_name = {i.name: i for i in status.items}
     assert by_name["x.pdf"].reason == "Not uploaded before submit"
-    assert by_name["Folder 1"].reason.startswith("2 file(s) waiting")
+    assert by_name["Folder 1"].reason.startswith("1 of 2 file(s) are uploaded but not submitted")
     assert by_name["drive.pdf"].source == "DRIVE"
+
+
+def test_a_bulk_left_open_whose_files_never_arrived_says_so(journey):
+    """28 Nov 2026: "16 file(s) waiting" was shown for files none of which had reached storage."""
+    _bulk(journey, status="OPEN", hours_ago=5,
+          files=(("p.pdf", "AWAITING_UPLOAD", "PENDING"), ("q.pdf", "AWAITING_UPLOAD", "PENDING")))
+    [item] = _status(journey).items
+    assert item.reason == "None of the 2 file(s) reached Verigence. Open Bulk upload and upload them again."
+
+
+def test_a_discarded_bulk_is_not_listed(journey):
+    _bulk(journey, status="DISCARDED", hours_ago=5, files=(("p.pdf", "AWAITING_UPLOAD", "PENDING"),))
+    assert _status(journey).total == 0
 
 
 def test_a_drive_file_set_aside_is_listed_with_its_reason(journey):

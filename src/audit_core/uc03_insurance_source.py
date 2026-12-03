@@ -8,10 +8,10 @@ then the task is closed."
 
 So, in order (product owner 2026-11-16: "check MISP code, if there good, if
 not anyhow check NDC for insurance; if insurance amount there then it's
-dealership"):
+dealership"; 2026-11-29: the documents decide before the PC's answer):
 
-1. The PC's confirmation decides (Deal tab or this task).
-2. In-house when the policy carries one of the dealer's own Agent / MISP codes
+1. The documents decide.
+   In-house when the policy carries one of the dealer's own Agent / MISP codes
    (a character or two misread allowed, dealer_code_match), or the dealer's own
    insurance dump lists the Journey's policy (2026-11-17); else when the NDC
    charges the insurance premium, or a dealer invoice bills it.
@@ -19,8 +19,16 @@ dealership"):
    amount OWN", "Insurance SELF", "Done by Customer"), whatever amount is
    written on that row and whatever a cost sheet or dealer invoice shows
    (product owner 2026-11-17: "own means self and not dealership"). Only the
-   dealer's own code on the policy, or the PC, outweighs it.
-2a. Self when neither: the NDC is on file and read, with no insurance amount.
+   dealer's own code on the policy outweighs it.
+1a. Self when neither: the NDC is on file and read, with no insurance amount.
+2. Where the documents do not decide, the PC's confirmation does (this task,
+   or the Deal tab). A confirmation the documents contradict is kept on record
+   and shown beside the decision, and no longer decides (live 2026-11-29: of
+   177 confirmations the documents agreed with 143, did not decide 18 and
+   contradicted 16 -- 10 marked Self on a policy carrying the dealer's code,
+   listed in the dealer's dump or with the premium charged on the NDC; 6
+   marked in-house with no dealer code on the policy and no insurance amount
+   on the NDC).
 3. Otherwise, once a policy has been read, a PC task INSURANCE_SOURCE_CONFIRM
    asks: in-house or external, with the Agent / MISP code in the comment. An
    in-house answer records the code as the dealer's, so later policies with
@@ -118,6 +126,22 @@ def dealer_codes(connection: Connection, *, tenant_id: str, dealer_id: Any) -> s
         return set()
     return set(connection.execute(
         text("SELECT normalized_code FROM auditcore.dealer_insurance_codes WHERE tenant_id = :t AND dealer_id = :d"),
+        {"t": tenant_id, "d": dealer_id},
+    ).scalars().all())
+
+
+def learned_dealer_codes(connection: Connection, *, tenant_id: str, dealer_id: Any) -> set[str]:
+    """The dealer's codes on record only because a PC's in-house answer named them
+    (``answer_task``): the PC's word about one policy, not a document. Such a code
+    still recognises other policies without asking, and never overrules a PC's
+    confirmation on the booking itself (2026-11-29: of 8 codes on record, 3 are the
+    dealers' own, each on 10 or more policies; 5 came from PC answers, on 0 to 9
+    policies, and 4 bookings later marked Self by a PC carried one of them)."""
+    if dealer_id is None:
+        return set()
+    return set(connection.execute(
+        text("SELECT normalized_code FROM auditcore.dealer_insurance_codes WHERE tenant_id = :t AND dealer_id = :d "
+             "AND (task_id IS NOT NULL OR journey_id IS NOT NULL)"),
         {"t": tenant_id, "d": dealer_id},
     ).scalars().all())
 
@@ -353,21 +377,29 @@ def document_decision(connection: Connection, *, tenant_id: str, journey_id: UUI
     on the policy first; if not, the NDC's insurance amount (or a dealer
     invoice billing the premium)."""
     policy = policy if policy is not None else _policy(connection, tenant_id=tenant_id, journey_id=journey_id)
+    # In-house on a code a PC's answer named as the dealer's: found last, so that anything a
+    # document shows (the dealer's own code, its dump, the NDC's premium) is what is reported.
+    on_pc_word: dict[str, Any] | None = None
     if policy is not None:
         known = dealer_codes(connection, tenant_id=tenant_id, dealer_id=policy["dealer_id"])
+        learned = learned_dealer_codes(connection, tenant_id=tenant_id, dealer_id=policy["dealer_id"]) if known else set()
         others: set[str] | None = None
         for label, key in (("MISP code", "misp_code"), ("Agent code", "agent_intermediary_code")):
             if not policy.get(key):
                 continue
-            if normalize_code(policy[key]) in known:
-                return {"source": INHOUSE, "basis": f"The policy carries the dealer's {label} {policy[key]}."}
             if others is None:
                 others = other_dealer_codes(connection, tenant_id=tenant_id, dealer_id=policy["dealer_id"])
             near = dealer_code_match(policy[key], known, others)
-            if near is not None:
-                return {"source": INHOUSE,
-                        "basis": f"The policy carries the dealer's {label} (read as {policy[key]}, "
-                                 f"{near[1]} character{'s' if near[1] > 1 else ''} from the dealer's code)."}
+            if near is None:
+                continue
+            basis = (f"The policy carries the dealer's {label} {policy[key]}." if near[1] == 0 else
+                     f"The policy carries the dealer's {label} (read as {policy[key]}, "
+                     f"{near[1]} character{'s' if near[1] > 1 else ''} from the dealer's code).")
+            if near[0] not in learned:
+                return {"source": INHOUSE, "basis": basis}
+            on_pc_word = on_pc_word or {
+                "source": INHOUSE, "onPcWord": True,
+                "basis": basis[:-1] + " -- a code a PC's in-house answer named as the dealer's."}
     # The policy with the dealer's code, as the dealer's own insurance dump
     # lists it (the MISP portal export, matched to the Journey by VIN): the
     # policy is the dealer's even when its page was never uploaded (2026-11-17:
@@ -381,7 +413,7 @@ def document_decision(connection: Connection, *, tenant_id: str, journey_id: UUI
     # The NDC saying the customer arranged it outweighs an amount written on
     # that row, a cost sheet's premium and a dealer invoice (2026-11-17).
     if ndc_says_own(connection, tenant_id=tenant_id, journey_id=journey_id) is not None:
-        return None
+        return on_pc_word
     charged = premium_on_dealer_statement(connection, tenant_id=tenant_id, journey_id=journey_id)
     if charged is not None:
         return {"source": INHOUSE, "basis": f"The NDC charges the insurance premium (Rs {charged:,.0f})."}
@@ -391,11 +423,11 @@ def document_decision(connection: Connection, *, tenant_id: str, journey_id: UUI
     from audit_core.uc03_account_statement import statement_reading
 
     if statement_reading(connection, tenant_id=tenant_id, journey_id=journey_id)["read"]:
-        return None
+        return on_pc_word
     premium = premium_on_dealer_invoice(connection, tenant_id=tenant_id, journey_id=journey_id)
     if premium is not None:
         return {"source": INHOUSE, "basis": f"The dealer invoice bills the insurance premium (Rs {premium:,.0f})."}
-    return None
+    return on_pc_word
 
 
 def ndc_without_premium(connection: Connection, *, tenant_id: str, journey_id: UUID) -> bool:
@@ -412,13 +444,16 @@ def document_verdict(connection: Connection, *, tenant_id: str, journey_id: UUID
     the PC confirmed: in-house (``document_decision``), the customer's own (the
     NDC's insurance row says so, or the NDC is read and charges no premium with
     no dealer code on the policy), or None while they do not decide. ``resolve``
-    reads it after the PC's confirmation; the Excess Discount check reads it to
-    know whether a dealer discount's grid tier still depends on anything
-    (product owner 2026-11-26, uc03_p2_journey360._settle_grid_tier)."""
+    reads it before the PC's confirmation (2026-11-29); the Excess Discount check
+    reads it to know whether a dealer discount's grid tier still depends on
+    anything (product owner 2026-11-26, uc03_p2_journey360._settle_grid_tier).
+    ``onPcWord``: in-house only on a code a PC's answer named as the dealer's
+    (learned_dealer_codes) -- not a document, and it gives way to the PC's
+    confirmation on the booking itself."""
     policy = policy if policy is not None else _policy(connection, tenant_id=tenant_id, journey_id=journey_id)
     decided = document_decision(connection, tenant_id=tenant_id, journey_id=journey_id, policy=policy)
     if decided is not None:
-        return {"source": INHOUSE, "basis": decided["basis"]}
+        return {"source": INHOUSE, "basis": decided["basis"], "onPcWord": bool(decided.get("onPcWord"))}
     # The NDC's insurance row says the customer arranged it ("Insurance amount
     # OWN"): Self, policy on file or not (product owner 2026-11-17: "own means
     # self and not dealership").
@@ -439,19 +474,47 @@ def document_verdict(connection: Connection, *, tenant_id: str, journey_id: UUID
     return None
 
 
+def _pc_answer(policy: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The PC's confirmation on record: in-house or Self, when, and who."""
+    if not policy or not policy["insurance_source"]:
+        return None
+    return {"source": INHOUSE if str(policy["insurance_source"]).upper() == INHOUSE else "SELF",
+            "at": policy["insurance_source_set_at_utc"], "actorId": policy["insurance_source_set_by_actor_id"]}
+
+
 def resolve(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, Any]:
-    """The insurance source and who decided it: PC, DOCUMENT, UNCONFIRMED (a
-    policy is on file and the PC is asked) or DEFAULT (no policy yet). Only
-    SELF takes the premium out of the deal, as before."""
+    """The insurance source and who decided it: DOCUMENT, PC (the documents do
+    not decide and the PC confirmed), UNCONFIRMED (a policy is on file and the
+    PC is asked) or DEFAULT (no policy yet). Only SELF takes the premium out of
+    the deal, as before.
+
+    The documents decide before the PC's answer (product owner 2026-11-29).
+    ``pcAnswer`` carries the PC's confirmation on record whenever there is one,
+    with ``agrees`` False when the documents show otherwise: it is then set
+    aside, and the basis says so. ``pcMayDecide`` is False once a document
+    decides: the Deal tab then shows the decision and takes no other answer."""
     policy = _policy(connection, tenant_id=tenant_id, journey_id=journey_id)
-    if policy and policy["insurance_source"]:
-        return {"source": str(policy["insurance_source"]), "decidedBy": "PC",
-                "decidedAt": policy["insurance_source_set_at_utc"],
-                "actorId": policy["insurance_source_set_by_actor_id"], "basis": None}
+    answer = _pc_answer(policy)
     verdict = document_verdict(connection, tenant_id=tenant_id, journey_id=journey_id, policy=policy)
-    if verdict is not None:
+    # In-house only on a code a PC's answer named as the dealer's is a PC's word: on a booking
+    # with its own confirmation, that confirmation decides, whichever way it went.
+    on_pc_word = verdict is not None and bool(verdict.get("onPcWord"))
+    if verdict is not None and not (on_pc_word and answer is not None):
+        basis = verdict["basis"]
+        if answer is not None:
+            answer["agrees"] = answer["source"] == verdict["source"]
+            if not answer["agrees"]:
+                basis += (f" The PC's confirmation ({'in-house' if answer['source'] == INHOUSE else 'Self'}) "
+                          "is set aside: the documents decide.")
         return {"source": verdict["source"], "decidedBy": "DOCUMENT", "decidedAt": None, "actorId": None,
-                "basis": verdict["basis"]}
+                "basis": basis, "pcAnswer": answer, "pcMayDecide": on_pc_word}
+    if answer is not None:
+        against_a_named_code = on_pc_word and answer["source"] != verdict["source"]
+        return {"source": answer["source"], "decidedBy": "PC", "decidedAt": answer["at"],
+                "actorId": answer["actorId"], "pcAnswer": {**answer, "agrees": None}, "pcMayDecide": True,
+                "basis": ("The policy carries a code a PC's in-house answer named as the dealer's; no document "
+                          "shows the dealership arranged this insurance, so the PC's confirmation on this "
+                          "booking decides.") if against_a_named_code else None}
     # Meanwhile the booking docket's own word stands, when it plainly says the
     # customer arranged it (2026-10-28).
     said_self = bool(policy) and booking_says_self(policy.get("insurance_by"))
@@ -460,10 +523,11 @@ def resolve(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict
               "out of the deal meanwhile.") if said_self else ""
     if policy and (policy["insurer_name"] or policy["policy_reference"]):
         return {"source": meanwhile, "decidedBy": "UNCONFIRMED", "decidedAt": None, "actorId": None,
+                "pcAnswer": None, "pcMayDecide": True,
                 "basis": "Neither the dealer's Agent / MISP code nor a premium on the dealer invoice was found; "
                          "the PC is asked to confirm." + docket}
     return {"source": meanwhile, "decidedBy": "DEFAULT", "decidedAt": None, "actorId": None,
-            "basis": docket.strip() or None}
+            "pcAnswer": None, "pcMayDecide": True, "basis": docket.strip() or None}
 
 
 def _dedupe_key(journey_id: UUID) -> str:

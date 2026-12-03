@@ -97,7 +97,9 @@ jobs:
           PY
 
       - name: Install Railway CLI
-        run: npm install --global @railway/cli@5.70.0
+        run: |
+          # the CLI's install fetches its binary from GitHub, which fails now and then (1 Dec 2026, three deploys)
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; echo "Railway CLI download failed (attempt $attempt); retrying"; sleep $((attempt * 20)); done
 
       - name: Link and verify Audit Core Railway DEV target
         shell: bash

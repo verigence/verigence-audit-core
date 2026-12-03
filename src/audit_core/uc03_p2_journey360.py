@@ -142,6 +142,7 @@ _DISCOUNT_LABELS = {
     UNCLASSIFIED_DISCOUNT: "Invoice discount (type not printed)",
     # 2026-11-04: the cost sheet's discount total, beyond the benefits named on billing documents.
     "COST_SHEET_DISCOUNT": "Discount on the cost sheet (type not printed)",
+    "STATEMENT_DISCOUNT": "Discount on the NDC (type not printed)",
 }
 
 
@@ -1462,9 +1463,11 @@ def _one_benefit_per_figure(discount_rows: list[dict[str, Any]], *, offer_on_fil
 
 
 COST_SHEET_DISCOUNT_KEY = "COST_SHEET_DISCOUNT"
+STATEMENT_DISCOUNT_KEY = "STATEMENT_DISCOUNT"
 
 
-def _cost_sheet_benefits(discount_rows: list[dict[str, Any]], total: Decimal, document_id: str) -> None:
+def _cost_sheet_benefits(discount_rows: list[dict[str, Any]], total: Decimal, document_id: str, *,
+                         document_type: str = _COST_SHEET_STANDIN_TYPE, key: str = COST_SHEET_DISCOUNT_KEY) -> None:
     """The cost sheet standing in for the NDC prints its benefits as one
     total, their types not printed (2026-11-04). It is the deal's offer
     (product owner 2026-11-03: the NDC / cost sheet "should get the priority
@@ -1472,12 +1475,17 @@ def _cost_sheet_benefits(discount_rows: list[dict[str, Any]], total: Decimal, do
     so the deal was priced with no benefit -- 94 of 118 such deals on 3 Nov,
     e.g. ADI-RD-261102-015's Rs 4,000 (paid in full less it).
 
+    The same for an NDC that prints its discount as one figure and names no
+    discount row (2026-11-29, ``uc03_account_statement.statement_unnamed_discount``;
+    ``document_type`` / ``key`` say which document the total is from).
+
     * The benefits billing documents name (the ledger, credit notes) are part
       of the total.
     * When the invoice's discounts, set aside as not on the statement, make
       up the rest (within Rs 10), they name it and count.
     * Else the rest is one line, "Discount on the cost sheet (type not
-      printed)", whose entitlement cannot be matched."""
+      printed)" / "Discount on the NDC (type not printed)", whose entitlement
+      cannot be matched."""
     counted = sum((Decimal(r["current"]) for r in discount_rows if r.get("current") is not None
                    and not r.get("sameAs")), Decimal(0))
     # A discount already inside the price the cost sheet charges is part of
@@ -1487,19 +1495,21 @@ def _cost_sheet_benefits(discount_rows: list[dict[str, Any]], total: Decimal, do
     rest = total - counted
     if rest <= _SAME_BENEFIT_TOLERANCE:
         return
-    source = {"document": _document_label(_COST_SHEET_STANDIN_TYPE), "documentType": _COST_SHEET_STANDIN_TYPE,
+    source = {"document": _document_label(document_type), "documentType": document_type,
               "amount": _money(total), "documentId": document_id}
     aside = [r for r in discount_rows if r.get("current") is None and r.get("billed") is not None
              and "NOT_ON_STATEMENT" in (r.get("flags") or []) and not r.get("sameAs")]
     if aside and abs(sum((Decimal(r["billed"]) for r in aside), Decimal(0)) - rest) <= _SAME_BENEFIT_TOLERANCE:
         for row in aside:
             row["current"], row["currentSource"] = row["billed"], "invoice"
-            row["fromStatement"] = True  # the cost sheet's total, named by the invoice
+            row["fromStatement"] = True  # the statement's total, named by the invoice
             row["flags"] = [f for f in row["flags"] if f != "NOT_ON_STATEMENT"]
-            row["sources"] = [*row["sources"], {**source, "checks": True}]
+            # The statement's amount here is its whole discount, which this line makes up
+            # with others ("total"): never a second figure for the line.
+            row["sources"] = [*row["sources"], {**source, "checks": True, "total": True}]
             row["variance"] = _minus(row["current"], row["entitled"]) if row.get("entitled") is not None else None
         return
-    row = _benefit_row_for(discount_rows, COST_SHEET_DISCOUNT_KEY)
+    row = _benefit_row_for(discount_rows, key)
     _give(row, rest, how="document", sources=[source])
     row["fromStatement"] = True
     row["eligibility"] = row["eligibility"] or "NOT_EVALUATED"
@@ -1875,6 +1885,14 @@ def deal(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[st
         printed = cost_sheet_discount(connection, tenant_id=tenant_id, journey_id=journey_id)
         if printed is not None:
             _cost_sheet_benefits(discount_rows, *printed)
+    elif offer_on_file:
+        # The NDC itself prints its discount as one figure, no type (2026-11-29).
+        from audit_core.uc03_account_statement import statement_unnamed_discount
+
+        unnamed = statement_unnamed_discount(connection, tenant_id=tenant_id, journey_id=journey_id)
+        if unnamed is not None:
+            _cost_sheet_benefits(discount_rows, *unnamed, document_type=_STATEMENT_COLUMN_TYPE,
+                                 key=STATEMENT_DISCOUNT_KEY)
     if statement_policy:
         _only_the_statement_gives(discount_rows)
     insurance["invoiceOnFile"] = _insurance_accounted(documents, sources, selection)
@@ -1997,7 +2015,7 @@ def deal(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[st
     refunds = loan_view["refunds"] or Decimal(0)
     paid_total = paid["receipts"] + loan + (old_vehicle or Decimal(0)) - refunds
     invoiced = sum(1 for r in counted_rows if r["billed"] is not None)
-    return {
+    view = {
         "sku": _deal_sku_block(sku, price_plan),
         # Why the Standard column has no figures (no price master in force
         # on the pricing date), else None.
@@ -2094,8 +2112,20 @@ def deal(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[st
             # it would be the loan itself, not a shortfall (as the Summary).
             "balanceDue": None if loan_view["unknown"] else _minus(payable, paid_total),
         },
-        "flagged": sum(1 for r in counted_rows + discount_rows if r["flags"]),
     }
+    # The one judgment of every discount line (product owner 2026-11-29): written on
+    # the row here, read by the Deal's tag and the Audit Summary; the Excess Discount
+    # list and its task judge this same Deal with the same function.
+    from audit_core import uc03_discount_given as discount_given
+
+    in_doubt: dict[str, str] = {}
+    if statement_policy:
+        from audit_core.uc03_statement_totals import charges_in_doubt
+
+        in_doubt = charges_in_doubt(connection, tenant_id=tenant_id, journey_id=journey_id)
+    discount_given.stamp(view, in_doubt)
+    view["flagged"] = sum(1 for r in counted_rows + discount_rows if r["flags"])
+    return view
 
 
 # ---------------------------------------------------------------------------

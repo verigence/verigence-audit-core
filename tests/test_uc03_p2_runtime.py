@@ -441,6 +441,56 @@ def _page_status(journey, queue_id):
         ).scalar_one()
 
 
+def _read_but_not_copied(document_id):
+    return {"documentId": str(document_id), "state": "CLASSIFIED", "processingStatus": "PROCESSED",
+            "classifiedDocumentTypeKey": "booking_form"}
+
+
+def _reconcile_wait(journey, monkeypatch, documents) -> int:
+    """The seconds a reconcile that could not copy its pages asks to be run again in."""
+    monkeypatch.setattr(worker, "_di_context_and_requirements", lambda engine, work: ("ctx", "tok", [], {}))
+    monkeypatch.setattr(worker, "get_di_capture_v2_client", lambda: FakeCaptureClient(documents))
+    monkeypatch.setattr(worker, "_copy_page_facts", lambda engine, **kwargs: None)
+    _enqueue(journey, work_type="JOURNEY_RECONCILE", key=str(journey.journey_id))
+    [item] = [
+        i for i in worker._claim_for_tenant(journey.engine, journey.tenant_id, 10)
+        if i.work_type == "JOURNEY_RECONCILE"
+    ]
+    with pytest.raises(worker.RescheduleWork) as waiting:
+        worker._journey_reconcile(journey.engine, item)
+    worker._reschedule(journey.engine, item, waiting.value)
+    return waiting.value.delay_seconds
+
+
+def test_pages_that_are_all_stuck_are_looked_at_once_an_hour_not_every_five_minutes(journey, monkeypatch):
+    # 2 Dec 2026: eleven pages read by DI whose values could never be copied (their document
+    # was still held by a copy that was never deleted) were looked at every five minutes for
+    # five days, day and night.
+    _, stuck_q, stuck_d = add_page(journey, status="SYNCING_TO_AUDIT_CORE", submitted_minutes_ago=121)
+    assert _reconcile_wait(journey, monkeypatch, [_read_but_not_copied(stuck_d)]) == 3600
+    assert _page_status(journey, stuck_q) == "SYNCING_TO_AUDIT_CORE"  # nothing is failed or lost
+    # a page uploaded now is looked at as always, whatever else on the booking is stuck
+    _, _fresh_q, fresh_d = add_page(journey, page_number=2, status="SYNCING_TO_AUDIT_CORE")
+    assert _reconcile_wait(journey, monkeypatch, [_read_but_not_copied(stuck_d), _read_but_not_copied(fresh_d)]) == 300
+
+
+def test_a_page_within_two_hours_keeps_the_usual_rhythm(journey, monkeypatch):
+    _, _q, document_id = add_page(journey, status="SYNCING_TO_AUDIT_CORE", submitted_minutes_ago=119)
+    assert _reconcile_wait(journey, monkeypatch, [_read_but_not_copied(document_id)]) == 300
+
+
+def test_the_reconcile_wait_by_the_newest_waiting_page():
+    now = datetime.now(UTC)
+    long_ago, just_now = now - timedelta(hours=3), now - timedelta(seconds=30)
+    wait = worker.reconcile_wait_seconds
+    assert wait(oldest_submitted=long_ago, newest_submitted=long_ago, other_waiting=False, now=now) == 3600
+    # something else the Journey waits on (a file to group, a fragment to retire): as before
+    assert wait(oldest_submitted=long_ago, newest_submitted=long_ago, other_waiting=True, now=now) == 300
+    assert wait(oldest_submitted=long_ago, newest_submitted=just_now, other_waiting=False, now=now) == 300
+    assert wait(oldest_submitted=just_now, newest_submitted=just_now, other_waiting=False, now=now) == 2
+    assert wait(oldest_submitted=None, newest_submitted=None, other_waiting=True, now=now) == 2
+
+
 def test_one_di_listing_settles_every_page_of_the_journey(journey, monkeypatch):
     _, unknown_q, unknown_d = add_page(journey, page_number=1)
     _, failed_q, failed_d = add_page(journey, page_number=2)

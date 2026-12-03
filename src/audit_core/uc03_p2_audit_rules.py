@@ -643,7 +643,7 @@ def excess_discount(facts: _Facts) -> RuleOutcome:
     # is always on the sheet, opted out by default) is no discount yet.
     if not any(dg.has_figure(r) for r in facts.sheet["discounts"]):
         return RuleOutcome(code, "PASS", "No discount on this deal.")
-    judged = [i for i in dg.assess(facts.sheet["discounts"], getattr(facts, "ndc_in_doubt", None)) if i["status"] != dg.UNKNOWN]
+    judged = [i for i in dg.assess_view(facts.sheet, getattr(facts, "ndc_in_doubt", None)) if i["status"] != dg.UNKNOWN]
     if not judged:
         return RuleOutcome(code, "SKIPPED", "The entitlement of the discounts given is not known yet.")
     if not dg.standards_known(facts.sheet):
@@ -670,8 +670,13 @@ def excess_discount(facts: _Facts) -> RuleOutcome:
     if not over and extra_total <= _TOLERANCE and doubt:
         # Product owner 2026-11-17: an NDC that does not add up is not read with certainty;
         # its discounts are judged once the reading is corrected (task: NDC rows do not add up).
+        why = str(doubt[0]["reason"])
+        if not why.startswith("the NDC does not add up: "):
+            # two NDC pages give the line different amounts (2026-12-01), or no total of its
+            # page has the line in it (2026-12-02): excess, not confirmed
+            return RuleOutcome(code, "SKIPPED", f"Excess not confirmed: {doubt_note} -- {why}.")
         return RuleOutcome(code, "SKIPPED", f"Not judged yet: {doubt_note} read from an NDC that does not add up "
-                                            f"({doubt[0]['reason'].removeprefix('the NDC does not add up: ')}).")
+                                            f"({why.removeprefix('the NDC does not add up: ')}).")
     if not over and extra_total <= _TOLERANCE:
         return RuleOutcome(code, "PASS", f"Discounts of {_rupees(total_given)} given within the entitlement "
                                          f"of {_rupees(total_entitled)}.")
@@ -692,31 +697,29 @@ def excess_discount(facts: _Facts) -> RuleOutcome:
 
 
 def kit_given_as_cash(facts: _Facts) -> RuleOutcome:
-    """Retired as a breach (product owner 2026-11-21, decision 1): a consumer
-    offer given in cash within the consumer scheme's package -- its cash plus
-    the accessories kit / 4th-year warranty it gives in kind -- is the scheme
-    availed, captured as such (uc03_discount_given.assess, ``schemeAvailed``)
-    and noted in the journey's system remarks. Anything above the package is
-    the EXCESS_DISCOUNT check's. The check stays so the tasks it raised before
-    close on re-evaluation."""
+    """Retired as a check of its own. A consumer offer above the scheme's cash is
+    the EXCESS_DISCOUNT check's (product owner 2026-11-29: "cash above the cash
+    offer is excess"); only the part the deal charges for and takes off -- the
+    accessories the kit gives free -- is the scheme given in kind, said here and
+    in the journey's system remarks. The check stays so the tasks it raised
+    before close on re-evaluation."""
     from audit_core import uc03_discount_given as dg
 
     code = "KIT_GIVEN_AS_CASH"
-    availed = [i for i in dg.assess(facts.sheet["discounts"], getattr(facts, "ndc_in_doubt", None))
+    availed = [i for i in dg.assess_view(facts.sheet, getattr(facts, "ndc_in_doubt", None))
                if i.get("schemeAvailed")]
     if not availed:
-        return RuleOutcome(code, "PASS", "No consumer-scheme benefit given in kind was taken as cash.")
+        return RuleOutcome(code, "PASS", "No consumer-scheme benefit in kind was taken off within the consumer offer.")
     return RuleOutcome(code, "PASS", "; ".join(scheme_availed_text(i) for i in availed) + ".")
 
 
 def scheme_availed_text(item: dict[str, Any]) -> str:
-    """"Consumer offer / scheme discount Rs 70,000 given: the consumer scheme
-    availed -- cash Rs 0, Accessories kit Rs 50,001 and Free extended warranty
-    (4th year) Rs 19,999 taken as cash" (decision 1, 2026-11-21)."""
-    availed = item["schemeAvailed"]
-    in_kind = " and ".join(f"{t['label']} {_rupees(t['amount'])}" for t in availed["inKind"])
-    return (f"{item['row']['label']} {_rupees(item['given'])} given: the consumer scheme availed -- cash "
-            f"{_rupees(availed['cash'])}, {in_kind} taken as cash instead of in kind")
+    """"Consumer offer / scheme discount Rs 18,000 given: the consumer scheme
+    availed: cash Rs 13,000, Free accessories Rs 5,000 charged on the deal and
+    taken off"."""
+    from audit_core import uc03_discount_given as dg
+
+    return f"{item['row']['label']} {_rupees(item['given'])} given: {dg.scheme_availed_words(item, _rupees)}"
 
 
 def cash_above_limit(facts: _Facts) -> RuleOutcome:
@@ -1156,6 +1159,13 @@ def _total_receipts_to_confirm(fields: dict[str, Any], read: Any) -> dict[str, A
     return {"money": money, "printed": printed, "discounts": discounts_inside, "how": how, "held": held}
 
 
+def _discount_name(key: str) -> str:
+    """A discount line as the Deal page names it."""
+    from audit_core.uc03_p2_journey360 import _DISCOUNT_LABELS
+
+    return _DISCOUNT_LABELS.get(key) or key.replace("_", " ").capitalize()
+
+
 def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> RuleOutcome:
     """MAHINDRA ORISSA (product owner, 2026-10-26): the receipts are compared
     with the net value / final price printed on the dealer's account
@@ -1167,6 +1177,10 @@ def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> Rul
         load_ledger_documents,
         statement_kind,
         statement_total,
+    )
+    from audit_core.uc03_statement_totals import (
+        SHOWN_BY_TOTAL_RECEIPTS,
+        discounts_after_net_value,
     )
 
     code = "RECEIPTS_EQUAL_INVOICES"
@@ -1202,19 +1216,24 @@ def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> Rul
         if by_receipts.get("held") and not judged_now:
             return RuleOutcome(code, "SKIPPED", str(by_receipts["held"]))
         billed = by_receipts["money"]
-    # The NDC prints its discounts among the credits, beside the money received, and its
-    # net value as the charges alone (2026-11-23, ADI-RD-261101-051: charges Rs 11,86,208 =
-    # the printed net value; "CASH DISCOUNT Rs 3,000" in the credits; Total Receipts
-    # Rs 11,92,789; balance Rs 6,581). A discount is not money received: the customer owes
-    # the net value less the discounts printed. Only when the printed net value is the
-    # charges' sum and not already net of the discounts; otherwise as printed.
+    # The NDC prints discounts among its credits, beside the money received, and strikes its
+    # net value before them (2026-11-23, ADI-RD-261101-051: charges Rs 11,86,208 = the printed
+    # net value; "CASH DISCOUNT Rs 3,000" in the credits; Total Receipts Rs 11,92,789; balance
+    # Rs 6,581). A discount is not money received: the customer owes the net value less the
+    # discounts given after it. Which those are is read from the form's own figures, discount
+    # by discount (2026-11-29: Aditya's net value is after the scheme discount and before the
+    # "Other discount", so a net value that was not the charges alone was compared as printed
+    # and every such deal read as short by its other discount -- 101 of 310 deliveries short
+    # of the NDC; uc03_statement_totals.discounts_after_net_value). Where the figures show
+    # nothing, the net value stands as printed.
     printed = billed
     given = sum(read.discounts.values(), Decimal(0))
-    charges = sum(read.components.values(), Decimal(0))
-    less_discounts = (by_receipts is None and given > 0 and abs(printed - charges) <= _INVOICE_TOLERANCE
-                      and abs(printed - (charges - given)) > _INVOICE_TOLERANCE)
+    after_net = (discounts_after_net_value(document["fields"], read, printed)
+                 if by_receipts is None and given > 0 else None)
+    less = after_net["amount"] if after_net else Decimal(0)
+    less_discounts = less > 0
     if less_discounts:
-        billed = printed - given
+        billed = printed - less
     delivered = facts.delivery_date
     if delivered is None and not judged_now:
         return RuleOutcome(code, "SKIPPED", _NO_DELIVERY_DATE)
@@ -1238,15 +1257,22 @@ def _receipts_equal_statement(facts: _Facts, *, judged_now: bool = False) -> Rul
     net = received - refunded
     gap = net - billed
     refund_text = f" less {_rupees(refunded)} refunded" if refunded else ""
-    how = ("the net value printed on the account statement (" + _rupees(printed) + ") less the discounts it "
-           "prints (" + _rupees(given) + ")" if less_discounts else "the net value printed on the account statement")
+    how = "the net value printed on the account statement"
+    if less_discounts:
+        named = ", ".join(_discount_name(key) for key in after_net["keys"])
+        shown = ("its Total Receipts count them beside the money" if after_net["shownBy"] == SHOWN_BY_TOTAL_RECEIPTS
+                 else "its net value is its charges before them")
+        how = (f"the net value printed on the account statement ({_rupees(printed)}) less the discounts it gives "
+               f"after it ({named}: {_rupees(less)}; {shown})")
     if by_receipts is not None:
         how = by_receipts["how"]
     details = {"statementTotal": str(billed), "statementNetPrinted": str(printed) if by_receipts is None else None,
                "statementTotalReceiptsPrinted": str(by_receipts["printed"]) if by_receipts is not None else None,
                "comparedWith": "TOTAL_RECEIPTS" if by_receipts is not None else "NET_VALUE",
-               "statementDiscounts": (str(given) if less_discounts else
+               "statementDiscounts": (str(less) if less_discounts else
                                       str(by_receipts["discounts"]) if by_receipts and by_receipts["discounts"] else None),
+               "statementDiscountsAfterNet": list(after_net["keys"]) if less_discounts else None,
+               "statementDiscountsShownBy": after_net["shownBy"] if less_discounts else None,
                "statementReceivedLines": str(read.receipts),
                "received": str(received), "refunded": str(refunded), "difference": str(gap),
                "receipts": str(money.get("receipts")), "loan": str(money.get("loan")),

@@ -67,6 +67,10 @@ TASK_TYPE = "STATEMENT_ROWS_DO_NOT_ADD_UP"
 # A total and its rows agree within this (product owner: document differences
 # are tolerated within Rs 10).
 ADDS_UP_TOLERANCE = Decimal(10)
+# charges_in_doubt: "<document id>" + these -> the discount keys of an NDC copy that a printed
+# total of the page proves, and why its other discount lines are not confirmed by the page.
+PROVEN_SUFFIX = ":proven"
+UNPROVEN_SUFFIX = ":unproven"
 # More discount rows than this and the ways they may be split are not tried.
 _MAX_SPLIT = 8
 # More rows the reader took into no line than this, on one side, and they are
@@ -75,6 +79,8 @@ _MAX_UNNAMED = 3
 _CHARGES_TOTALS = {"total_cost": "Total Cost", "gross_value": "Gross Value"}
 _NET_TOTALS = {"net_value": "Net Value"}
 _RECEIPT_TOTALS = {"total_receipts": "Total Receipts"}
+# The discount total a page prints: "Less: Discount", and the "Total" of its Discount Details box.
+_DISCOUNT_TOTALS = ("discount_value", "discount_details_total")
 _COST_SHEET_TOTAL = ("total_on_road_price", "On-road total")
 # A cost sheet's own total and sub-total rows, never a charge.
 _COST_SHEET_SUMMARY = ("TOTAL", "GRAND TOTAL", "ON ROAD", "ONROAD", "NET AMOUNT", "SUB TOTAL", "SUBTOTAL")
@@ -168,6 +174,58 @@ def _difference(label: str, printed: Decimal, ways: list[Decimal]) -> dict[str, 
     return {"total": label, "printed": printed, "rows": nearest, "difference": printed - nearest}
 
 
+# How the form's own figures show it, for the reason shown to people.
+SHOWN_BY_NET_VALUE = "NET_VALUE"
+SHOWN_BY_TOTAL_RECEIPTS = "TOTAL_RECEIPTS"
+
+
+def discounts_after_net_value(fields: dict[str, Any], read: StatementRead, printed: Decimal) -> dict[str, Any] | None:
+    """Which of the discounts an NDC prints it gives AFTER its net value -- among its credits,
+    beside the money received -- so that the customer owes the net value less them. Shown by the
+    form's own figures only, never assumed from a row's name or side:
+
+    1. the net value: the charges as read, less some of the discounts (and the old vehicle where
+       the form deducts it), give the printed net value -- the other discounts are not in it;
+    2. where that cannot be followed (a charge row misread), the Total Receipts the form prints:
+       its payment rows as read plus some of the discounts give it -- the form counts those
+       discounts as credits, beside the money, so its net value is before them.
+
+    The fewest discounts that explain the figure. Returns ``{"keys", "amount", "shownBy"}``
+    (``keys`` empty: every discount is already in the net value), or None when the form's figures
+    show neither -- then the net value stands as printed.
+
+    Live 2026-11-29 (Mahindra Orissa, 780 NDCs with a net value): Aditya's form writes its "Other
+    discount (if any)" / "Cash discount" below the net value on 249 of 265 NDCs whose charges add
+    up (the scheme discount, in it on 155 of 156); (1) could be followed on 321 NDCs with
+    discounts, (2) alone on 160 more; where both could, they agreed on 213 of 230, and (1) stands.
+    Against the money on file, (1) turned 58 deliveries short of the NDC into agreeing with it and
+    3 agreeing into over; (2) 27 more into agreeing and none the other way."""
+    discounts = dict(list(read.discounts.items())[:_MAX_SPLIT])
+    if not discounts:
+        return None
+    given = sum(discounts.values(), Decimal(0))
+    charges = sum(read.components.values(), Decimal(0))
+    old = read.old_vehicle_value or Decimal(0)
+    keys = sorted(discounts)
+
+    def shown(outside: tuple[str, ...], by: str) -> dict[str, Any]:
+        return {"keys": outside, "amount": sum((discounts[k] for k in outside), Decimal(0)), "shownBy": by}
+
+    for size in range(len(keys) + 1):
+        for outside in itertools.combinations(keys, size):
+            taken_off = given - sum((discounts[k] for k in outside), Decimal(0))
+            if any(abs(printed - (charges - taken_off - o)) <= ADDS_UP_TOLERANCE for o in {Decimal(0), old}):
+                return shown(outside, SHOWN_BY_NET_VALUE)
+    total = _amount(fields.get("total_receipts"))
+    if total is None or total <= 0 or read.receipts <= 0:
+        return None
+    for size in range(len(keys) + 1):
+        for counted in itertools.combinations(keys, size):
+            if abs(total - (read.receipts + sum((discounts[k] for k in counted), Decimal(0)))) <= ADDS_UP_TOLERANCE:
+                return shown(counted, SHOWN_BY_TOTAL_RECEIPTS)
+    return None
+
+
 def _unnamed(read: StatementRead, side: str) -> list[Decimal]:
     """The amounts of the rows of one side the reader took into no line; none
     when there are too many to try."""
@@ -220,6 +278,76 @@ def statement_differences(fields: dict[str, Any]) -> list[dict[str, Any]] | None
     if not printed:
         return None
     return [d for label, amount, ways in printed if (d := _difference(label, amount, ways)) is not None]
+
+
+# ── a discount is proven by the printed total it sits in (product owner 2026-12-02) ──
+# "202 bookings pls re-read if it helps", of the bookings whose discount nothing confirmed.
+# Read again they had been, the day before: of 375 NDC copies that did not add up, 34 came
+# right and 73 came back worse and were put back (uc03_statement_reread). What did help was
+# on the page already. A form takes a discount off in one place only: off the charges, to
+# give its Net Value (Aditya's "LESS: CONSUMER OFFER"), or among the money received, to give
+# its Total Receipt (Aditya's "**CASH DISCOUNT", Utkal's "Scheme Discount" / "Other Discount").
+# Until then one charge misread put every discount of the page in doubt: ADI-BM-261126-015's
+# RSA was read Rs 2,102 for 2,021, so its charges missed the Net Value by Rs 81 -- while its
+# money received and its cash discount of Rs 3,000 give its Total Receipt to the rupee.
+#
+# A discount line is proven when a total the page prints adds up only with that line in it:
+# of every way the rows give the total (the same ways ``statement_differences`` tries), the
+# line is in each. A total that adds up without any discount (Utkal's Total Cost) proves none.
+# Live on 1 Dec 2026, of the 202 bookings whose discount nothing confirmed: every discount
+# line proven on 61, some on 45, none on 96.
+#
+# The same test read the other way (the same day: "put excess discount which is not confirmed
+# with a added tag not confirmed.. but pls show"): on 126 bookings the page's charges add up
+# and no printed total has the discount in it, so nothing on the page says the amount was read
+# right (Utkal 78, Aditya 30, Shivnath 18), and on 66 more that holds for some of the lines.
+# Such a line above its entitlement was counted as excess as read. It is now shown with the
+# others as excess not confirmed (uc03_discount_given.READING_IN_DOUBT), unless a second
+# document gives the same figure.
+def discounts_proven(fields: dict[str, Any]) -> set[str]:
+    """The discount keys of one NDC copy that a printed total of the page proves."""
+    lines = line_rows(fields.get("line_items"))
+    if not lines:
+        return set()
+    read = read_statement(lines)
+    discounts = dict(list(read.discounts.items())[:_MAX_SPLIT])
+    if not discounts or not understood(read):
+        return set()
+    charges = sum(read.components.values(), Decimal(0))
+    old = read.old_vehicle_value or Decimal(0)
+    more_charges = _splits(_unnamed(read, "DR"))
+    more_credits = _splits(_unnamed(read, "CR"))
+
+    def off_the_charges(share: Decimal) -> list[Decimal]:
+        return [charges + more - share - credit - o
+                for more in more_charges for credit in more_credits for o in {Decimal(0), old}]
+
+    def with_the_money(share: Decimal) -> list[Decimal]:
+        return [read.receipts + share + credit + o for credit in more_credits for o in {Decimal(0), old, -old}]
+
+    printed: list[tuple[Decimal, Any]] = []
+    for key in (*_CHARGES_TOTALS, *_NET_TOTALS):
+        if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
+            printed.append((abs(amount), off_the_charges))
+    if _amount(fields.get("net_value")) in (None, Decimal(0)) and read.printed_total:
+        printed.append((read.printed_total, off_the_charges))
+    for key in _RECEIPT_TOTALS:
+        if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
+            printed.append((abs(amount), with_the_money))
+    # ... and the discount total the page prints ("Less: Discount", the Discount Details box's
+    # "Total"): the rows that make it up.
+    for key in _DISCOUNT_TOTALS:
+        if (amount := _amount(fields.get(key))) not in (None, Decimal(0)):
+            printed.append((abs(amount), lambda share: [share]))
+    proven: set[str] = set()
+    keys = sorted(discounts)
+    for amount, ways in printed:
+        fitting = [set(some) for size in range(len(keys) + 1) for some in itertools.combinations(keys, size)
+                   if any(abs(amount - way) <= ADDS_UP_TOLERANCE
+                          for way in ways(sum((discounts[k] for k in some), Decimal(0))))]
+        if fitting:
+            proven |= set.intersection(*fitting)
+    return proven
 
 
 def reading_error(fields: dict[str, Any]) -> Decimal | None:
@@ -307,14 +435,52 @@ def charges_in_doubt(connection: Connection, *, tenant_id: str, journey_id: UUID
     id, with why. A discount read from such a copy is not judged as excess until the
     reading is corrected: the product owner's first sum, "all these values should add
     up as one sum" (2026-11-17). A PC's closure of the reading task does not change it:
-    a closure is not a reading."""
+    a closure is not a reading. With them, the discount lines two NDC forms give with
+    different amounts (2026-12-01), and of every NDC copy the discount lines a printed
+    total of the page proves and why the others are not confirmed (2026-12-02,
+    discount_proofs)."""
     _, copies = copies_not_adding_up(connection, tenant_id=tenant_id, journey_id=journey_id)
     out: dict[str, str] = {}
     for copy in copies:
         charges = [d for d in copy["differences"] if d["total"] != "Total Receipts"]
         if charges:
             out[copy["documentId"]] = describe([{**copy, "differences": charges}])
+    out.update(discount_proofs(connection, tenant_id=tenant_id, journey_id=journey_id))
+    # A discount line two NDC forms on file give with different amounts is in doubt too
+    # (product owner 2026-12-01, "read and compare"): "<document id>:<discount key>" -> the
+    # two amounts. Read by uc03_discount_given only; no document has such an id.
+    out.update(pages_disagree_on_discounts(connection, tenant_id=tenant_id, journey_id=journey_id))
     return out
+
+
+def discount_proofs(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, str]:
+    """Of every NDC copy of the Journey that gives a discount: ``"<document id>:proven"`` -> the
+    discount keys a printed total of the page proves (discounts_proven), and
+    ``"<document id>:unproven"`` -> why the others are not confirmed by the page (product owner
+    2026-12-02). Read by uc03_discount_given only; no document has such an id."""
+    pages = _pages(connection, tenant_id=tenant_id, journey_id=journey_id)
+    out: dict[str, str] = {}
+    for doc in load_ledger_documents(connection, tenant_id=tenant_id, journey_id=journey_id,
+                                     document_type=ACCOUNT_STATEMENT_TYPE):
+        fields = doc["fields"]
+        given = set(read_statement(line_rows(fields.get("line_items"))).discounts)
+        if not given:
+            continue
+        proven = discounts_proven(fields)
+        document = str(doc["documentId"])
+        if proven:
+            out[f"{document}{PROVEN_SUFFIX}"] = ",".join(sorted(proven))
+        if given - proven:
+            page = pages.get(document)
+            out[f"{document}{UNPROVEN_SUFFIX}"] = (
+                f"NDC{f' (page {page})' if page else ''}: no total the page prints adds up with this discount in it")
+    return out
+
+
+def pages_disagree_on_discounts(connection: Connection, *, tenant_id: str, journey_id: UUID) -> dict[str, str]:
+    from audit_core.uc03_account_statement import discounts_pages_disagree_on
+
+    return discounts_pages_disagree_on(connection, tenant_id=tenant_id, journey_id=journey_id)
 
 
 def _rupees(value: Decimal) -> str:

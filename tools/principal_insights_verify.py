@@ -1,0 +1,102 @@
+"""Read-only: builds every Dealer principal report (uc03_p2_principal_insights) for each Project
+with deliveries, as an administrator reads it, and prints headline figures to check against the
+Journeys. Counts, dealership / outlet / model names only; no customer or staff names. Never writes."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import UTC, datetime
+
+from sqlalchemy import create_engine, text
+
+from audit_core import uc03_p2_principal_insights as principal
+from audit_core.db import set_tenant_context
+
+engine = create_engine(os.environ["DATABASE_URL"], connect_args={"options": "-c statement_timeout=300000"})
+
+
+def j(label, value):
+    print(f"## {label}: " + json.dumps(value, default=str, sort_keys=True), flush=True)
+
+
+def head(report, b):
+    if report == "deliveries":
+        return {"basis": b["basis"], "network": b["network"], "months": b["months"],
+                "dealers": [(r["label"], r["deliveries"], r["inscope"], r["outscope"], r["openBookings"]) for r in b["dealers"]],
+                "models": [(r["label"], r["deliveries"], r["openBookings"]) for r in b["models"][:8]],
+                "customerTypes": b["customerTypes"], "bands": b["daysToDeliverBands"]}
+    if report == "products":
+        return {"basis": b["basis"], "perDelivery": b["network"]["perDelivery"],
+                "network": {k: (c["count"], c["percent"], c["perDelivery"]) for k, c in b["network"]["products"].items()},
+                "dealers": [(r["label"], r["deals"], r["perDelivery"], {k: c["percent"] for k, c in r["products"].items()}) for r in b["dealers"]],
+                "channels": [(c["label"], c["deals"]) for c in b["insuranceChannels"]]}
+    if report == "discount":
+        def side(s):
+            return (s["deliveries"], s["perCar"], s["givenPercent"], s["excess"], s["excessDeals"], s["excessPerCar"])
+        return {"basis": b["basis"], "network": {k: side(b["network"][k]) for k in ("inscope", "outscope", "all")},
+                "gap": b["network"]["perCarGap"],
+                "models": [(r["label"], side(r["inscope"]), side(r["outscope"]), r["perCarGap"]) for r in b["models"][:12]],
+                "dealers": [(r["label"], side(r["inscope"]), side(r["outscope"]), r["perCarGap"]) for r in b["dealers"]],
+                "ageBands": [(x["band"], x["deliveries"], x["perCar"], x["excessPerCar"]) for x in b["ageBands"]],
+                "byDiscount": [(k["label"], k["inscope"], k["outscope"]) for k in b["byDiscount"]]}
+    if report == "consultants":
+        rows = b["consultants"]
+        return {"basis": b["basis"], "network": {k: v for k, v in b["network"].items() if k != "products"},
+                "listed": len(rows), "deliveriesListed": sum(r["deliveries"] for r in rows),
+                "top (dealer, deliveries, perCar, index, excess)": [(r["dealer"], r["deliveries"], r["perCar"], r["index"], r["excess"]) for r in rows[:10]],
+                "indexRange": (min((r["index"] for r in rows if r["index"] is not None), default=None),
+                               max((r["index"] for r in rows if r["index"] is not None), default=None))}
+    if report == "stock":
+        def blk(x):
+            return (x["measured"], x["averageAge"], x["typicalAge"], x["old"], x["oldPercent"], x["veryOld"], x["oldPerCar"], x["freshPerCar"])
+        return {"basis": b["basis"], "network": blk(b["network"]), "bands": b["network"]["bands"],
+                "dealers": [(r["label"], blk(r)) for r in b["dealers"]],
+                "models": [(r["label"], blk(r)) for r in b["models"][:10]],
+                "discountByAge": [(x["band"], x["deliveries"], x["perCar"]) for x in b["discountByAge"]],
+                "madeMonths": b["madeMonths"], "oldest": len(b["oldest"]),
+                "oldestAges": [o["ageDays"] for o in b["oldest"][:8]]}
+    if report == "outreach":
+        return {"basis": b["basis"], "districts": [(r["label"], r["bookings"], r["invoiced"], r["byDealer"]) for r in b["districts"][:10]],
+                "pins": len(b["pins"]), "topPins": [(r["label"], r["district"], r["bookings"]) for r in b["pins"][:6]],
+                "sources": [(r["label"], r["bookings"], r["invoicedPercent"]) for r in b["sources"]],
+                "enquiryTypes": [(r["label"], r["bookings"]) for r in b["enquiryTypes"]],
+                "purchaseTypes": [(r["label"], r["bookings"]) for r in b["purchaseTypes"]],
+                "financeBy": [(r["label"], r["bookings"]) for r in b["financeBy"]],
+                "fuels": [(r["label"], r["bookings"]) for r in b["fuels"]],
+                "kycMap": {"cells": len(b["kycMap"]["cells"]), "placed": b["kycMap"]["placed"], "noFile": b["kycMap"]["noFile"],
+                           "noPin": b["kycMap"]["noPin"], "offMap": b["kycMap"]["offMap"],
+                           "bookingsInCells": sum(c["journeys"] for c in b["kycMap"]["cells"])},
+                "dmsBookingsInCells": sum(c["journeys"] for c in b["map"]["cells"]),
+                "map": {"cells": len(b["map"]["cells"]), "offMap": b["map"]["offMap"], "outlets": len(b["map"]["outlets"]),
+                        "outletsWithPin": sum(1 for o in b["map"]["outlets"] if o["pin"]),
+                        "boundaries": [x["key"] for x in b["map"]["boundaries"]]}}
+    return {"basis": b["basis"], "months": b["months"], "home": b["home"], "dealers": b["dealers"],
+            "state": [(x["segment"], x["home"], x["dealerships"], x["dealershipsSharePercent"],
+                       [(r["dealer"], r["units"][-2:], r["sharePercent"][-2:]) for r in x["dealers"]])
+                      for x in (b["state"] or {}).get("segments", [])],
+            "industry": [(i["segment"], i["total"], [(m["maker"], m["units"]) for m in i["makers"][:4]]) for i in b["industry"]]}
+
+
+with engine.connect() as c:
+    tenants = c.execute(text("SELECT p.tenant_id, p.project_name FROM auditcore.projects p ORDER BY p.project_name")).all()
+now = datetime.now(UTC)
+for tenant_id, name in tenants:
+    with engine.connect() as c:
+        set_tenant_context(c, tenant_id)
+        n = c.execute(text("SELECT count(*) FROM auditcore.journeys WHERE tenant_id=:t"), {"t": tenant_id}).scalar_one()
+        if n < 200:
+            continue
+        print(f"\n==================== {name} ({n} journeys)", flush=True)
+        for report in principal.REPORTS:
+            t0 = time.time()
+            body = principal.build_report(c, tenant_id=tenant_id, report=report, actor_id="verify", admin=True, now=now)
+            size = len(json.dumps(body, default=str))
+            j(f"{report} [{round(time.time() - t0, 1)}s, {size // 1024} KB]", head(report, body))
+        # A month's filter, and one dealership's: the totals must add up.
+        first, last = now.date().replace(day=1), now.date()
+        month = principal.build_report(c, tenant_id=tenant_id, report="deliveries", actor_id="verify", admin=True, first=first, last=last, now=now)
+        j("deliveries this month", {"network": month["network"]["deliveries"], "open": month["network"]["openBookings"],
+                                    "dealers": [(r["label"], r["deliveries"], r["openBookings"]) for r in month["dealers"]],
+                                    "period": month["period"]})
+print("PRINCIPAL_INSIGHTS_VERIFY=DONE")

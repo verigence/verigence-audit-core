@@ -1683,6 +1683,116 @@ def test_one_receipt_or_one_vin_is_one_booking_whatever_the_otf_was_read_as():
                               _identity(booking_refs=frozenset({"2"}), vin="MA1RA2TTKT6J34768"))
 
 
+def test_a_shared_receipt_number_does_not_join_two_sales_that_the_papers_tell_apart():
+    """Found 2026-12-02 in the deletions made so far. Product owner 2026-11-20: "the same receipt
+    on two bookings of different vehicles is still reported and the TL decides"."""
+    from audit_core.uc03_p2_same_file import (
+        booking_identified,
+        same_sale_fields,
+        two_sales_on_paper,
+    )
+
+    outlet, dealer = uuid4(), uuid4()
+    shared = {"receipt_numbers": frozenset({"AMCB322572627"}), "outlet_id": outlet, "dealer_id": dealer}
+    # ADI-RD-261124-008: another customer (no PAN in common, an Aadhaar found in both files),
+    # another model and another booking number.
+    booking = _identity(pan=None, aadhaar="123412341234", name="Asha Kumari Das", model_name="BOLERO",
+                        booking_refs=frozenset({"B-13000300"}), **shared)
+    mixed = _identity(pan=None, aadhaar="123412341234", name="Bimal Chandra Rout", model_name="BOLERO NEO",
+                      booking_refs=frozenset({"B-13000168"}), **shared)
+    assert same_sale_fields(booking, mixed) is not None  # found and reported, as before
+    assert two_sales_on_paper(booking, mixed) and not booking_identified(booking, mixed)
+    # UTK-JI-261026-008: one customer, two models under two booking numbers.
+    scorpio = _identity(model_name="SCORPIO N", booking_refs=frozenset({"B-13348112"}), **shared)
+    xuv = _identity(model_name="XUV 700", booking_refs=frozenset({"B-13312341"}), **shared)
+    assert two_sales_on_paper(xuv, scorpio) and not booking_identified(xuv, scorpio)
+    # ...unless the same VIN is on both: one car is one sale.
+    vin = "MA1RA2TTKT6J34768"
+    assert booking_identified(_identity(model_name="XUV 700", booking_refs=frozenset({"B-13312341"}), vin=vin, **shared),
+                              _identity(model_name="SCORPIO N", booking_refs=frozenset({"B-13348112"}), vin=vin,
+                                        **shared))
+    # What still joins on the receipt: one booking number misread on a copy, whatever the model
+    # reads as; another model under the same number; a firm and its proprietor (one PAN).
+    misread = _identity(model_name="XUV 3XO", booking_refs=frozenset({"13-1332333"}), **shared)
+    assert booking_identified(misread, _identity(model_name="SCORPIO N", booking_refs=frozenset({"13-13323332"}),
+                                                 **shared))
+    assert booking_identified(_identity(model_name="XUV 3XO", booking_refs=frozenset({"B-13312341"}), **shared),
+                              _identity(model_name="SCORPIO N", booking_refs=frozenset({"B-13312341"}), **shared))
+    firm = _identity(name="Asha Travels", booking_refs=frozenset({"B-13312341"}), **shared)
+    assert booking_identified(firm, _identity(name="Asha Kumari Das", booking_refs=frozenset({"B-13348112"}), **shared))
+
+
+def test_two_bookings_of_one_customer_are_told_apart_by_their_numbers():
+    """Product owner 2026-11-01 and 2026-11-14: the customer's other booking has another booking
+    number and nothing in common. One digit apart is two bookings only when the PC filed the
+    two under two numbers; otherwise it can be one form read twice."""
+    from audit_core.uc03_p2_same_file import two_bookings
+
+    outlet, dealer = uuid4(), uuid4()
+    place = {"outlet_id": outlet, "dealer_id": dealer}
+
+    def booking(number: str | None, **more) -> FileIdentity:
+        return _identity(booking_refs=frozenset({number} if number else ()), **place, **more)
+
+    assert two_bookings(booking("27-M-3598"), booking("27-M-3631"))           # clearly apart
+    assert not two_bookings(booking("27-M-3631"), booking("27-M-3632"))       # one digit: may be a misread
+    assert two_bookings(booking("27-M-3631", filed_numbers=frozenset({"27-MO-3631"})),
+                        booking("27-M-3632", filed_numbers=frozenset({"27-MO-3632"})))
+    assert two_bookings(booking("44", filed_numbers=frozenset({"3932"})),
+                        booking("47", filed_numbers=frozenset({"3935"})))
+    # Filed under one number, or only one of them filed: not told apart by the filing.
+    assert not two_bookings(booking("27-M-3631", filed_numbers=frozenset({"27-MO-3631"})),
+                            booking("27-M-3632", filed_numbers=frozenset({"27-MO-3631"})))
+    assert not two_bookings(booking("27-M-3631", filed_numbers=frozenset({"27-MO-3631"})), booking("27-M-3632"))
+    assert two_bookings(booking("B-13412393"), booking("B-13102270"))
+    # A docket number against an order number can be one booking's two numbers: never told
+    # apart by them, whatever the files were filed under.
+    assert not two_bookings(booking("109"), booking("B-13277475"))
+    assert not two_bookings(booking("767", filed_numbers=frozenset({"767"})),
+                            booking("B-13465018", filed_numbers=frozenset({"B-13465018"})))
+    assert not two_bookings(booking("4675"), booking("1-F-27-B-23695"))
+    # Filed by the PC under the other one's booking number: the PC says it is that booking.
+    assert not two_bookings(booking("B-13412393", filed_numbers=frozenset({"B-13102270"})), booking("B-13102270"))
+    # Never when a number is not read on one, or something is in common.
+    assert not two_bookings(booking(None), booking("27-M-3631"))
+    assert not two_bookings(booking("27-M-3598"), booking("27-M-3598"))
+    receipt = {"receipt_numbers": frozenset({"M262700332"})}
+    assert not two_bookings(booking("27-M-3598", **receipt), booking("27-M-3631", **receipt))
+    vin = {"vin": "MA1ZZ2ZXT6K11844"}
+    assert not two_bookings(booking("27-M-3598", **vin), booking("27-M-3631", **vin))
+    chassis = {"chassis": frozenset({"K11844"})}
+    assert not two_bookings(booking("27-M-3598", **chassis), booking("27-M-3631", **chassis))
+
+
+def test_one_of_several_sales_of_a_customer_is_not_joined_on_a_shared_receipt():
+    """2026-12-03: four vehicles of one customer, one model, each file under its own docket
+    number, and the same receipt number in more than one file. The settle took the file of
+    docket 044 to be the booking of docket 047."""
+    from audit_core.uc03_p2_file_identity import OTHER_BOOKING_PLANNER
+    from audit_core.uc03_p2_same_file import (
+        _IDENTITY_SQL,
+        booking_identified,
+        same_sale_fields,
+    )
+
+    outlet, dealer = uuid4(), uuid4()
+    shared = {"receipt_numbers": frozenset({"AMCB306402627"}), "outlet_id": outlet, "dealer_id": dealer}
+    booking = _identity(booking_refs=frozenset({"047"}), **shared)  # the booking, no vehicle yet
+    other = _identity(booking_refs=frozenset({"044"}), one_of_several=True, vin="MA1ZZ2ZXT6K11844", **shared)
+    own = _identity(booking_refs=frozenset({"047"}), one_of_several=True, vin="MA1ZZ2ZXT6K22895", **shared)
+    assert same_sale_fields(other, booking) is not None  # still found and shown to the Team Lead
+    assert not booking_identified(other, booking) and not booking_identified(booking, other)
+    assert booking_identified(own, booking)  # the same booking number
+    # No booking number read on the booking: the Team Lead decides, nothing is joined.
+    assert not booking_identified(other, _identity(booking_refs=frozenset(), **shared))
+    # The same vehicle is the same sale, whatever the number was read as.
+    assert booking_identified(own, _identity(booking_refs=frozenset({"041"}), vin="MA1ZZ2ZXT6K22895", **shared))
+    # A file on its own (not one of several) still joins on its receipt (2026-11-17).
+    assert booking_identified(_identity(booking_refs=frozenset({"044"}), **shared), booking)
+    # The planner's name is written into the query (the two modules import each other).
+    assert f"'{OTHER_BOOKING_PLANNER}'" in _IDENTITY_SQL
+
+
 def test_the_same_booking_merged_is_not_told():
     """Product owner 2026-11-17: the same booking's new pages are added, not reported."""
     from audit_core.uc03_p2_tenant_alerts import is_silent_merge

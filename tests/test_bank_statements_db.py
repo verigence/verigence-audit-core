@@ -11,6 +11,7 @@ import io
 import json
 import os
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
@@ -126,8 +127,14 @@ def _upload(d, data: bytes = STATEMENT, name: str = "statement.csv"):
             mock.patch.object(bs, "_dealers", return_value=[{"dealerId": str(d.dealer_id)}]), \
             mock.patch.object(bs, "_name_of", return_value="Tester"):
         _as_runtime(c, d.tenant_id)
-        return bs.upload_bank_statement(d.tenant_id, SimpleNamespace(subject="user-1"), None, c,
+        read = bs.upload_bank_statement(d.tenant_id, SimpleNamespace(subject="user-1"), None, c,
                                         UploadFile(io.BytesIO(data), filename=name), d.dealer_id, None)
+        assert read["checking"] is True
+        # the worker's BANK_RECONCILE job, queued by the upload, done here
+        assert c.execute(text("SELECT count(*) FROM auditcore.p2_worker_jobs WHERE job_kind = 'BANK_RECONCILE' "
+                              "AND status = 'PENDING' AND :d = ANY(reports)"), {"d": str(d.dealer_id)}).scalar() >= 1
+        bs.reconcile_dealer(c, tenant_id=d.tenant_id, dealer_id=str(d.dealer_id))
+        return bs._read_statement(c, d.tenant_id, read["statementId"])
 
 
 def test_upload_reconciles_and_updates_statuses(dealer):
@@ -262,3 +269,90 @@ def test_bank_rematch_job_dry_run_changes_nothing_and_commit_reconciles(dealer):
     assert done["commit"] is True and done["items"][0]["statements"][0]["after"]["creditsLoan"] == 1
     assert loan_outcome() == "LOAN"
     assert statement["statementId"]
+
+
+GATEWAY_STATEMENT = STATEMENT + b"""04/11/2026,04/11/2026,IFT/PB0399999999/PHONEPE/F09 Testmotors1R/,,,"34,750.00","23,85,389.00"
+"""
+PHONEPE_REPORT = b"""PaymentType,PhonePeReferenceId,StoreName,CustomerName,MaskedVPA,Amount,Fee,Net Amount,TransactionDate,SettlementDate,Instrument,Transaction UTR,Settlement UTR
+PAYMENT,T2611030000000000001,TEST MOTORS -sales ,SUNITA BEHERA,XXXX1234@ybl,33250.0,0,33250.0,03-11-2026 12:10:00,04-11-2026,UPI_FULFILMENT,700000000001,PB0399999999
+PAYMENT,T2611030000000000002,TEST MOTORS -sales ,WALK IN,XXXX9999@ybl,1500.0,0,1500.0,03-11-2026 15:00:00,04-11-2026,UPI_FULFILMENT,700000000002,PB0399999999
+REFUND,T2611030000000000003,TEST MOTORS -sales ,WALK IN,XXXX9999@ybl,100.0,0,100.0,03-11-2026 16:00:00,04-11-2026,UPI_FULFILMENT,700000000003,PB0399999999
+"""
+
+
+def test_a_phonepe_receipt_is_found_in_the_bank_through_its_settlement(dealer):
+    with dealer.engine.begin() as c:
+        outlet = c.execute(text("SELECT outlet_id FROM auditcore.dealer_outlets WHERE tenant_id = :t"),
+                           {"t": dealer.tenant_id}).scalar_one()
+        customer = c.execute(text("""INSERT INTO auditcore.customers (tenant_id, dealer_id, outlet_id,
+                customer_type_code, display_name, legal_name) VALUES (:t, :d, :o, 'INDIVIDUAL', 'SUNITA BEHERA',
+                'SUNITA BEHERA') RETURNING customer_id"""),
+                             {"t": dealer.tenant_id, "d": dealer.dealer_id, "o": outlet}).scalar_one()
+        journey = c.execute(text("""INSERT INTO auditcore.journeys (tenant_id, dealer_id, outlet_id, customer_id,
+                journey_reference) VALUES (:t, :d, :o, :c, 'BS-J-PHONEPE') RETURNING journey_id"""),
+                            {"t": dealer.tenant_id, "d": dealer.dealer_id, "o": outlet, "c": customer}).scalar_one()
+        document = uuid4()
+        c.execute(text("""INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id,
+                di_document_id, document_type_key, evidence_purpose, process_area, association_status)
+                VALUES (:t, :j, :c, :s, :d, 'dealer_receipt', 'JOURNEY_DOCUMENT', 'BOOKING', 'ACTIVE')"""),
+                  {"t": dealer.tenant_id, "j": journey, "c": customer, "s": uuid4(), "d": document})
+        payment = str(c.execute(text("""INSERT INTO auditcore.payments (tenant_id, journey_id, amount, payment_stage,
+                status_source, source_di_document_id, receipt_number, receipt_date, payment_mode_code,
+                payment_method_code) VALUES (:t, :j, 33250, 'BOOKING', 'EVIDENCE', :d, 'R-PP', '2026-11-03', 'OTHERS',
+                'PHONE PAY') RETURNING payment_id"""),
+                                {"t": dealer.tenant_id, "j": journey, "d": document}).scalar_one())
+    _upload(dealer, GATEWAY_STATEMENT)
+
+    def outcome():
+        with dealer.engine.begin() as c:
+            _as_runtime(c, dealer.tenant_id)
+            return c.execute(text("SELECT outcome, note, credits FROM auditcore.p2_bank_receipt_matches "
+                                  "WHERE tenant_id = :t AND payment_id = CAST(:p AS uuid) AND is_current"),
+                             {"t": dealer.tenant_id, "p": payment}).one()
+
+    assert outcome()[0] == "CARD"  # before the report: paid by PhonePe, settled in a batch
+
+    def upload_report():
+        with dealer.engine.begin() as c, \
+                mock.patch.object(bs, "_access", return_value={"ADMIN"}), \
+                mock.patch.object(bs, "_dealers", return_value=[{"dealerId": str(dealer.dealer_id)}]), \
+                mock.patch.object(bs, "_name_of", return_value="Tester"):
+            _as_runtime(c, dealer.tenant_id)
+            read = bs.upload_gateway_settlement(dealer.tenant_id, SimpleNamespace(subject="user-1"), None, c,
+                                                UploadFile(io.BytesIO(PHONEPE_REPORT), filename="settlement.csv"),
+                                                dealer.dealer_id)
+            bs.reconcile_dealer(c, tenant_id=dealer.tenant_id, dealer_id=str(dealer.dealer_id))
+            return next(r for r in bs._gateway_reports(c, dealer.tenant_id, [str(dealer.dealer_id)])
+                        if r["reportId"] == read["reportId"])
+
+    report = upload_report()
+    assert (report["payments"], report["newPayments"], report["settlements"], report["settlementsOnStatement"]) == (
+        2, 2, 1, 1)
+    found, note, credits = outcome()
+    assert found == "MATCHED" and note.startswith("Phonepe payment of 03 Nov 2026 by SUNITA BEHERA")
+    with dealer.engine.begin() as c:
+        _as_runtime(c, dealer.tenant_id)
+        settlement = c.execute(text("SELECT statement_id, row_no, outcome, match_basis FROM auditcore.p2_bank_statement_txns "
+                                    "WHERE tenant_id = :t AND narration LIKE 'IFT/PB0399999999%' AND duplicate_of IS NULL "
+                                    "ORDER BY statement_id LIMIT 1"), {"t": dealer.tenant_id}).one()
+    assert credits == [f"{settlement.statement_id}:{settlement.row_no}"]
+    assert (settlement.outcome, settlement.match_basis) == ("MATCHED", "GATEWAY_SETTLEMENT")
+    assert upload_report()["newPayments"] == 0  # the same payments again: kept once
+
+
+def test_the_not_verified_report_lists_the_journeys_and_receipts_of_the_dates(dealer):
+    _upload(dealer)
+    with dealer.engine.begin() as c:
+        _as_runtime(c, dealer.tenant_id)
+        report = bs.not_verified(c, tenant_id=dealer.tenant_id,
+                                 dealers=[{"dealerId": str(dealer.dealer_id), "dealerName": "Test Dealer"}],
+                                 first=date(2026, 11, 1), last=date(2026, 11, 30))
+    summary = report["summary"][0]
+    assert summary["receipts"] == 4 and summary["outcomes"]["MATCHED"]["count"] == 3
+    assert [r["why"] for r in report["receipts"]] == ["Not found in bank"]
+    assert [j["notVerified"] for j in report["journeys"]] == [Decimal("77777.00")]
+    assert summary["journeys"] - summary["journeysVerified"] == 1
+    book = bs.build_not_verified_workbook(report)
+    from openpyxl import load_workbook
+    assert load_workbook(io.BytesIO(book)).sheetnames == [
+        "Summary", "Journeys not verified", "Receipts not verified", "Bank credits not identified"]

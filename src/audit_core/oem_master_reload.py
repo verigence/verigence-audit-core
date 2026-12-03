@@ -1550,6 +1550,655 @@ def reread_consumer_bulletins_tenant(connection: Connection, *, tenant_id: str, 
     return {"checks": checks, "passed": all(c["ok"] for c in checks), "uploads": uploads, "offerChanges": changes}
 
 
+# ── December 2026: the grid and the consumer bulletin (2026-12-01) ─────────────
+# A tag containing "-december" loads what the product owner supplied on 1 Dec
+# 2026: "This is consumer and dealer grid for Dec..pls update the price
+# masters with above.. whatever not provided will continue from previous.. but
+# Dealer discount grid and consumer will be valid only as per above".
+#
+# - Dealer discount grid "Odisha PV & CV Discount Grid-1st Dec26" from 1 Dec,
+#   standing on its own lines (carries_previous_lines false): a model it does
+#   not cover (XUV400, the old Scorpio N) has no grid line in December, where
+#   November gave them the line of an earlier grid (standing rule of 2 Nov).
+# - Consumer bulletin "Monthly Consumer Scheme Bulletin Dec'26_All Vin,
+#   Bhubaneswar RO, w.e.f. 1st Dec'26", 1-31 Dec; a November scheme December
+#   does not name is withdrawn from 1 Dec.
+# - Price book "Price List PV & CV Dec'26" + "Price List XUV3XO EV Dec'26" (supplied
+#   later the same day) from 1 Dec; what it does not print keeps November's figure,
+#   not on sale (standing rule, 2 Nov).
+# - Not provided, so continued: the exchange / scrappage / welcome schemes and the corporate
+#   privilege policy standing on 30 Nov (October's documents, valid to 30 Nov
+#   by the rule of 5 Nov) continue from 1 to 31 Dec: each standing version is
+#   published again on 1 Dec with the same rows (``_continue_standing_schemes``).
+DEC_FROM = date(2026, 12, 1)
+DEC_TO = date(2026, 12, 31)
+DEC_CHECK_DATE = date(2026, 12, 10)
+# The dealer's "Price List PV & CV Dec'26" and "Price List XUV3XO EV Dec'26", consolidated
+# by tools/mahindra_consolidate_price_list.py in November's layout and spellings. Every
+# vehicle both months print has the same figures; December adds four XUV 3XO CNG
+# variants; it does not print BE 6, BE 6 SPORTEQ, XEV 9E, XEV 9S (the EV workbook holds
+# only the XUV 3XO EV tabs) or the old-series Scorpio N row: November's figure, not on sale.
+DEC_PRICE_FILE = "2026-12/Mahindra_Consolidated_Price_List_01Dec2026.xlsx"
+DEC_PRINTED_SKUS = 259
+DEC_NEW_SKUS = 4
+DEC_SPOT_PRICES: tuple[tuple[str, str, date, Decimal], ...] = (
+    # new in December
+    ("XUV 3XO", "AX5 PM CNG MT", date(2026, 12, 10), Decimal("1119001.05")),
+    # printed both months, same figure
+    ("XUV 7XO", "AX DSL MT 7 STR", date(2026, 12, 10), Decimal("1536498.97")),
+    ("MAXX CITY", "MAXX CITY 1.5 LX BS6.2", date(2026, 12, 10), Decimal("852000.62")),
+    # not printed in December: November's figure
+    ("BE 6", "BE 6 One B59 R18 C11", date(2026, 12, 10), Decimal("1965000.45")),
+    ("SCORPIO N", "Z8 L D AT 2WD 7 STR BS6.2 - N - ADAS", date(2026, 12, 10), Decimal("2276500.23")),
+)
+DEC_GRID_FILE = "2026-12/Odisha PV & CV Discount Grid-1st Dec26.xlsx"
+DEC_CONSUMER_FILE = "2026-12/Consumer Scheme Bhubaneswar RO_Dec'26.pdf"
+DEC_CONSUMER_ROWS = 56
+# Continued as they stand on 30 Nov, not read again: read again against the
+# November book, the exchange bulletin's "Scorpio N" would name the old-series
+# model November prints, where the standing scheme names the new car.
+DEC_CONTINUED_CATEGORIES = ("EXCHANGE", "SCRAPPAGE", "WELCOME", "CORPORATE")
+DEC_GRID_SPOT_CHECKS: tuple[tuple[str, str | None, str | None, Any], ...] = (
+    # (model, variant, line, tiers); line None: no grid line in December
+    ("SCORPIO CLASSIC", None, "SCORPIO Classic",
+     {"BASE": "5000.00", "WITH_INSURANCE": "7000.00", "WITH_EW_INSURANCE": "10000.00"}),
+    ("BOLERO", None, "BOLERO", {"BASE": "0.00", "WITH_INSURANCE": "3000.00", "WITH_EW_INSURANCE": "5000.00"}),
+    ("BOLERO NEO PLUS", "P10 BS6.2", "BOLERO NEO",
+     {"BASE": "0.00", "WITH_INSURANCE": "3000.00", "WITH_EW_INSURANCE": "5000.00"}),
+    ("XUV3XO", "AX5 PM MT", "3XO", {"BASE": "5000.00", "WITH_INSURANCE": "7000.00", "WITH_EW_INSURANCE": "10000.00"}),
+    ("NEW SCORPIO N", None, "SCORPIO N New", {"BASE": "0.00", "WITH_INSURANCE": "0.00", "WITH_EW_INSURANCE": "5000.00"}),
+    ("PICK UP", "BOL CAMPER 2WD BS6.2 - Refresh", "Camper",
+     {"BASE": "0.00", "WITH_INSURANCE": "0.00", "WITH_EW_INSURANCE": "0.00"}),
+    # not in the December grid: no line (November carried an earlier grid's)
+    ("XUV400", None, None, None),
+    ("SCORPIO N", None, None, None),
+)
+# Each figure is the December bulletin's own row; None: no offer.
+DEC_CONSUMER_SPOT_CHECKS: tuple[tuple[str, str, date, str, Decimal | None], ...] = (
+    ("SCORPIO CLASSIC", "Classic S BS6.2 - E", DEC_CHECK_DATE, "ACCESSORIES_KIT", Decimal(90000)),
+    ("NEW THAR 2WD & 4WD", "LXT D AT 4WD 4S HT BS6.2", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(150000)),
+    ("NEW THAR 2WD & 4WD", "LXT D AT 4WD 4S HT BS6.2", DEC_CHECK_DATE, "ACCESSORIES_KIT", None),
+    ("XUV 3XO", "MX3 PM MT", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(30000)),
+    ("XUV 3XO", "MX3 PM MT", DEC_CHECK_DATE, "ACCESSORIES_KIT", Decimal(30000)),
+    ("XUV 3XO", "AX5 PM MT", DEC_CHECK_DATE, "CASH_DISCOUNT", None),
+    ("XUV 3XO", "AX5 PM MT", DEC_CHECK_DATE, "ACCESSORIES_KIT", Decimal(20000)),
+    ("MAXX HD", "MAXX HD 1.7 LX BS6.2", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(32000)),
+    # December's wording: "N4/N8/N10/N11 Refresh", "1.5 & 1.6 V2 & LNT", "V4/V6 & LNT"
+    ("VEERO", "1.6XXL SD V2 - LNT", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(55000)),
+    ("VEERO", "1.5XL CBC V2", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(55000)),
+    ("VEERO", "1.6XXL SD V4", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(35000)),
+    ("VEERO", "1.5XXL SD V6 - LNT", DEC_CHECK_DATE, "CASH_DISCOUNT", Decimal(35000)),
+    # the eve stays November's
+    ("SCORPIO CLASSIC", "Classic S BS6.2 - E", date(2026, 11, 30), "ACCESSORIES_KIT", Decimal(65000)),
+    ("MAXX HD", "MAXX HD 1.7 LX BS6.2", date(2026, 11, 30), "CASH_DISCOUNT", Decimal(22000)),
+)
+
+
+# Offers read per price-list variant (both registrations of a Bolero Neo).
+DEC_CONSUMER_VARIANT_OFFERS: tuple[tuple[str, str, dict[str, str] | None], ...] = (
+    ("BOLERO NEO", "N4 BS6.2 - Refresh (Private)", {"ACCESSORIES_KIT": "10000"}),
+    ("BOLERO NEO", "N11 BS6.2 - Refresh (Commercial)", {"ACCESSORIES_KIT": "10000"}),
+    # "N10": both Refresh N10 trims (product owner, 2 Dec 2026)
+    ("BOLERO NEO", "N10 BS6.2 - R - Refresh (Private)", {"ACCESSORIES_KIT": "10000"}),
+    ("BOLERO NEO", "N10 OPT BS6.2 - Refresh (Commercial)", {"ACCESSORIES_KIT": "10000"}),
+    ("BOLERO NEO PLUS", "P4 AMBULANCE BS6.2 (Private)", {"CASH_DISCOUNT": "20000"}),
+)
+# Every variant with a November consumer offer keeps one in December.
+DEC_CONSUMER_LOST: tuple[str, ...] = ()
+
+
+def _offers_of(connection: Connection, tenant_id: str, on: date, categories: tuple[str, ...]) -> dict[tuple, tuple]:
+    """(scheme code, model, variant) -> every (benefit, amount, eligibility
+    criteria) of the schemes of these categories standing on the date (rows
+    the price list does not carry left out). A corporate scheme has a row per
+    privilege category on the same variant: all are kept, in order."""
+    rows = connection.execute(text(
+        """
+        WITH in_force AS (
+            SELECT v.discount_scheme_id, v.discount_scheme_version_id, v.version_no, v.effective_from,
+                   v.effective_to, v.created_at_utc, v.combinability_code, v.precedence_rank
+            FROM auditcore.discount_scheme_versions v
+            JOIN auditcore.discount_schemes ds
+              ON ds.tenant_id = v.tenant_id AND ds.discount_scheme_id = v.discount_scheme_id
+            WHERE v.tenant_id = :t AND v.lifecycle_status = 'PUBLISHED' AND v.effective_from <= :on
+              AND ds.scheme_category = ANY(:cats)
+        ), latest AS (
+            SELECT discount_scheme_id, max(effective_from) AS effective_from FROM in_force GROUP BY 1
+        ), batch AS (
+            SELECT f.discount_scheme_id, max(f.created_at_utc) AS created_at_utc FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            GROUP BY 1
+        ), started AS (
+            -- the deal check's own reading (uc03_deal_reconciliation._candidate_rows): the
+            -- newest date's versions one upload created together all stand
+            SELECT f.* FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            JOIN batch b ON b.discount_scheme_id = f.discount_scheme_id AND b.created_at_utc = f.created_at_utc
+        )
+        SELECT ds.scheme_code, pm.model_name, COALESCE(pv.variant_name, '(every variant)') AS variant_name,
+               b.benefit_key, b.amount_value, CAST(e.criteria AS text) AS criteria
+        FROM started s
+        JOIN auditcore.discount_schemes ds ON ds.tenant_id = :t AND ds.discount_scheme_id = s.discount_scheme_id
+        JOIN auditcore.discount_scheme_eligibility e
+          ON e.tenant_id = :t AND e.discount_scheme_version_id = s.discount_scheme_version_id
+        JOIN auditcore.discount_scheme_benefits b
+          ON b.tenant_id = :t AND b.discount_scheme_version_id = s.discount_scheme_version_id
+        JOIN auditcore.product_models pm ON pm.model_id = e.model_id
+        LEFT JOIN auditcore.product_variants pv ON pv.variant_id = e.variant_id
+        WHERE (s.effective_to IS NULL OR s.effective_to >= :on)
+          AND COALESCE(e.criteria->>'scope', '') <> 'UNRESOLVED'
+        """
+    ), {"t": tenant_id, "on": on, "cats": list(categories)}).mappings().all()
+    collected: dict[tuple, list] = {}
+    for row in rows:
+        collected.setdefault((str(row["scheme_code"]), str(row["model_name"]), str(row["variant_name"])), []).append(
+            (str(row["benefit_key"]), str(Decimal(str(row["amount_value"])).quantize(Decimal(1))),
+             json.dumps(json.loads(row["criteria"] or "{}"), sort_keys=True)))
+    return {key: tuple(sorted(values)) for key, values in collected.items()}
+
+
+def _publish_scheme_file(connection: Connection, *, tenant_id: str, project: dict[str, Any], kind: str,
+                         relative: str, start: date, until: date, tag: str, actor: str, store: bool,
+                         check: Any) -> list[dict[str, Any]]:
+    """One scheme document published from ``start`` to ``until`` through the
+    SuperAdmin upload's ingest -- on its date and again on any later date in
+    that window a version of its kind was loaded on (the later upload on a
+    date wins)."""
+    from audit_core.oem_master_parsers import parse_master
+    from audit_core.oem_price_masters import (
+        ingest_corporate_policy,
+        ingest_discount_document,
+    )
+
+    path = DATA_DIR / relative
+    content = path.read_bytes()
+    parsed = parse_master(kind, content, filename=path.name)
+    check(f"{path.name}: every row reconciles", not parsed.errors, [], parsed.errors[:20])
+    uploads: list[dict[str, Any]] = []
+    for on in [start, *_shadow_dates(connection, tenant_id, kind, start, until)]:
+        upload_id = connection.execute(text(
+            """
+            INSERT INTO auditcore.oem_master_uploads (
+                tenant_id, oem_code, master_kind, source_filename, source_sha256, effective_from, status,
+                row_counts, preview, uploaded_by_actor_id
+            ) VALUES (:t, :oem, :kind, :name, :sha, :eff, 'STAGED', CAST(:rows AS jsonb),
+                      CAST(:preview AS jsonb), :actor)
+            RETURNING upload_id
+            """
+        ), {"t": tenant_id, "oem": project["oem_code"], "kind": kind, "name": path.name,
+            "sha": hashlib.sha256(content).hexdigest(), "eff": on,
+            "rows": json.dumps({"discountRows": len(parsed.discount_rows),
+                                "corporateRows": len(parsed.corporate_benefits)}),
+            "preview": json.dumps({"reloadTag": tag, "warnings": parsed.warnings[:50]}), "actor": actor}).scalar_one()
+        common = {"tenant_id": tenant_id, "oem_id": project["oem_id"], "oem_code": project["oem_code"],
+                  "effective_from": on, "effective_to": until, "parsed": parsed, "actor_id": actor}
+        if kind == "CORPORATE_POLICY":
+            summary = ingest_corporate_policy(connection, upload_id=upload_id, **common)
+        else:
+            summary = ingest_discount_document(connection, master_kind=kind, **common)
+        stored = _store_master_file(tenant_id=tenant_id, oem_code=project["oem_code"], kind=kind, on=on,
+                                    upload_id=upload_id, path=path, content=content) if store else None
+        connection.execute(text(
+            "UPDATE auditcore.oem_master_uploads SET status = 'PUBLISHED', published_at_utc = now(), "
+            "source_object_key = :key, discount_scheme_summary = CAST(:summary AS jsonb) "
+            "WHERE tenant_id = :t AND upload_id = :u"
+        ), {"key": stored, "summary": json.dumps(summary, default=str), "t": tenant_id, "u": upload_id})
+        uploads.append({"file": path.name, "kind": kind, "effectiveFrom": on, "effectiveTo": until,
+                        "uploadId": upload_id, "stored": stored is not None, "published": summary.get("published"),
+                        "tombstoned": summary.get("tombstoned"), "unresolved": summary.get("unresolved"),
+                        "unresolvedVariants": (summary.get("unresolvedVariants") or [])[:80],
+                        "warnings": (summary.get("warnings") or [])[:60]})
+    return uploads
+
+
+def _continue_standing_schemes(connection: Connection, *, tenant_id: str, categories: tuple[str, ...], eve: date,
+                              start: date, until: date, actor: str) -> dict[str, Any]:
+    """Every scheme of these categories standing on ``eve`` with an offer and
+    ending before ``until``, published again from ``start`` to ``until`` with
+    the same eligibility and benefit rows: the master continues as it stood,
+    nothing read again. Where one upload created several versions of a scheme
+    on its date (two bulletin rows collided into one scheme: October's
+    exchange "XUV 3XO" and "XUV300"), all are continued together, so the deal
+    check reads December exactly as it read 30 Nov (both, the lower amount,
+    flagged ambiguous)."""
+    from audit_core.discount_schemes import (
+        create_discount_scheme_version,
+        publish_discount_scheme_version,
+    )
+
+    standing = connection.execute(text(
+        """
+        WITH in_force AS (
+            SELECT v.discount_scheme_id, v.discount_scheme_version_id, v.version_no, v.effective_from,
+                   v.effective_to, v.created_at_utc, v.combinability_code, v.precedence_rank
+            FROM auditcore.discount_scheme_versions v
+            JOIN auditcore.discount_schemes ds
+              ON ds.tenant_id = v.tenant_id AND ds.discount_scheme_id = v.discount_scheme_id
+            WHERE v.tenant_id = :t AND v.lifecycle_status = 'PUBLISHED' AND v.effective_from <= :eve
+              AND ds.scheme_category = ANY(:cats)
+        ), latest AS (
+            SELECT discount_scheme_id, max(effective_from) AS effective_from FROM in_force GROUP BY 1
+        ), batch AS (
+            SELECT f.discount_scheme_id, max(f.created_at_utc) AS created_at_utc FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            GROUP BY 1
+        ), started AS (
+            -- the deal check's own reading (uc03_deal_reconciliation._candidate_rows): the
+            -- newest date's versions one upload created together all stand
+            SELECT f.* FROM in_force f
+            JOIN latest l ON l.discount_scheme_id = f.discount_scheme_id AND l.effective_from = f.effective_from
+            JOIN batch b ON b.discount_scheme_id = f.discount_scheme_id AND b.created_at_utc = f.created_at_utc
+        )
+        SELECT s.discount_scheme_id, s.discount_scheme_version_id, s.combinability_code, s.precedence_rank,
+               s.effective_to
+        FROM started s
+        WHERE (s.effective_to IS NULL OR s.effective_to >= :eve)
+          AND EXISTS (SELECT 1 FROM auditcore.discount_scheme_benefits b
+                      WHERE b.tenant_id = :t AND b.discount_scheme_version_id = s.discount_scheme_version_id)
+        ORDER BY s.discount_scheme_id, s.version_no
+        """
+    ), {"t": tenant_id, "eve": eve, "cats": list(categories)}).mappings().all()
+    continued = already = 0
+    for row in standing:
+        if row["effective_to"] is None or row["effective_to"] >= until:
+            already += 1  # it already stands to the end
+            continue
+        version_no = int(connection.execute(text(
+            "SELECT COALESCE(MAX(version_no), 0) + 1 FROM auditcore.discount_scheme_versions "
+            "WHERE tenant_id = :t AND discount_scheme_id = :s"),
+            {"t": tenant_id, "s": row["discount_scheme_id"]}).scalar_one())
+        version_id = create_discount_scheme_version(
+            connection, tenant_id=tenant_id, discount_scheme_id=row["discount_scheme_id"], version_no=version_no,
+            effective_from=start, effective_to=until, actor_id=actor)
+        connection.execute(text(
+            "UPDATE auditcore.discount_scheme_versions SET combinability_code = :c, precedence_rank = :r "
+            "WHERE tenant_id = :t AND discount_scheme_version_id = :v"),
+            {"c": row["combinability_code"], "r": row["precedence_rank"], "t": tenant_id, "v": version_id})
+        connection.execute(text(
+            """
+            INSERT INTO auditcore.discount_scheme_eligibility (
+                tenant_id, discount_scheme_version_id, dealer_id, outlet_id, model_id, variant_id, colour_id,
+                product_sku_id, customer_type_code, criteria)
+            SELECT tenant_id, :new, dealer_id, outlet_id, model_id, variant_id, colour_id, product_sku_id,
+                   customer_type_code, criteria
+            FROM auditcore.discount_scheme_eligibility WHERE tenant_id = :t AND discount_scheme_version_id = :old
+            """
+        ), {"t": tenant_id, "new": version_id, "old": row["discount_scheme_version_id"]})
+        connection.execute(text(
+            """
+            INSERT INTO auditcore.discount_scheme_benefits (
+                tenant_id, discount_scheme_version_id, benefit_key, benefit_type, amount_value, percentage_value,
+                benefit_config)
+            SELECT tenant_id, :new, benefit_key, benefit_type, amount_value, percentage_value, benefit_config
+            FROM auditcore.discount_scheme_benefits WHERE tenant_id = :t AND discount_scheme_version_id = :old
+            """
+        ), {"t": tenant_id, "new": version_id, "old": row["discount_scheme_version_id"]})
+        publish_discount_scheme_version(connection, tenant_id=tenant_id, discount_scheme_version_id=version_id,
+                                        actor_id=actor)
+        continued += 1
+    return {"categories": list(categories), "from": str(start), "to": str(until), "continued": continued,
+            "alreadyStanding": already}
+
+
+def load_december_tenant(connection: Connection, *, tenant_id: str, tag: str, store: bool) -> dict[str, Any]:
+    """December's grid and consumer bulletin, the other masters continued,
+    and every check, on one open transaction (the caller commits or rolls back)."""
+    from audit_core.oem_master_parsers import parse_master
+    from audit_core.oem_price_masters import (
+        grid_lines_unbound_to_books,
+        grid_row_for_model,
+        grid_version_for_date,
+        ingest_discount_grid,
+    )
+    from audit_core.uc03_deal_reconciliation import _applicable_benefits
+
+    set_platform_super_admin_context(connection)
+    set_tenant_context(connection, tenant_id)
+    # December is loaded once per Project: a Project a December commit already loaded
+    # (under another tag) is left as it is.
+    done_before = connection.execute(text(
+        "SELECT reload_tag FROM auditcore.oem_master_reload_runs WHERE tenant_id = :t AND status = 'COMMITTED' "
+        "AND reload_tag LIKE '%-december-commit' AND reload_tag <> :g LIMIT 1"), {"t": tenant_id, "g": tag}).scalar()
+    if done_before:
+        return {"checks": [], "passed": True, "uploads": [], "alreadyLoadedBy": done_before}
+    # One transaction for the whole month (~25 min on the live Project, 1 Dec 2026), with
+    # long stretches of reading-by-reading comparison between statements: the database's
+    # 5-minute idle-in-transaction limit is lifted for this transaction only.
+    connection.execute(text("SET LOCAL idle_in_transaction_session_timeout = 0"))
+    project = connection.execute(text(
+        "SELECT p.oem_id, o.oem_code FROM auditcore.projects p JOIN auditcore.oems o ON o.oem_id = p.oem_id "
+        "WHERE p.tenant_id = :t"), {"t": tenant_id}).mappings().one()
+    actor = f"worker:{tag}"[:160]
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool, expected: Any, actual: Any) -> None:
+        checks.append({"check": name, "ok": bool(ok), "expected": expected, "actual": actual})
+
+    eve = DEC_FROM - timedelta(days=1)
+    continued_categories = DEC_CONTINUED_CATEGORIES
+    eve_consumer = _offers_of(connection, tenant_id, eve, ("CONSUMER",))
+    eve_continued = _offers_of(connection, tenant_id, eve, continued_categories)
+    grid_eve_before = grid_version_for_date(connection, tenant_id=tenant_id, effective_on=eve)
+    book_eve = _book_items(connection, tenant_id, eve)
+    uploads: list[dict[str, Any]] = []
+
+    # 1) the price book (supplied the same day): December's own figures, what it
+    #    does not print at November's figure, not on sale (standing rule, 2 Nov)
+    def sku_count() -> int:
+        return int(connection.execute(text(
+            "SELECT count(*) FROM auditcore.product_skus s JOIN auditcore.product_models m ON m.model_id = s.model_id "
+            "WHERE m.oem_id = :o"), {"o": project["oem_id"]}).scalar_one())
+
+    standing_plan, standing_items = _book_items(connection, tenant_id, DEC_FROM)
+    sku_reading_notes: dict[str, Any] = {}
+    skus_before = sku_count()
+    path = DATA_DIR / DEC_PRICE_FILE
+    content = path.read_bytes()
+    book = parse_price_list(content, filename=path.name)
+    check(f"{path.name}: the date the book prints", book.effective_from_hint == DEC_FROM, str(DEC_FROM),
+          str(book.effective_from_hint))
+    check(f"{path.name}: every row reconciles", not book.errors, [], book.errors[:20])
+    check(f"{path.name}: rows", len(book.price_rows) == DEC_PRINTED_SKUS, DEC_PRINTED_SKUS, len(book.price_rows))
+    stats: dict[str, Any] = {}
+    upload_id = connection.execute(text(
+        """
+        INSERT INTO auditcore.oem_master_uploads (
+            tenant_id, oem_code, master_kind, source_filename, source_sha256, effective_from, status,
+            row_counts, preview, uploaded_by_actor_id
+        ) VALUES (:t, :oem, 'PRICE_LIST', :name, :sha, :eff, 'STAGED', CAST(:rows AS jsonb),
+                  CAST(:preview AS jsonb), :actor) RETURNING upload_id
+        """
+    ), {"t": tenant_id, "oem": project["oem_code"], "name": path.name, "sha": hashlib.sha256(content).hexdigest(),
+        "eff": DEC_FROM, "rows": json.dumps({"priceRows": len(book.price_rows), **book.meta}, default=str),
+        "preview": json.dumps({"reloadTag": tag, "warnings": book.warnings}), "actor": actor}).scalar_one()
+    version_id, sku_by_code = ingest_price_list(connection, tenant_id=tenant_id, oem_id=project["oem_id"],
+                                                effective_from=DEC_FROM, parsed=book, actor_id=actor, stats=stats)
+    stored = _store_master_file(tenant_id=tenant_id, oem_code=project["oem_code"], kind="PRICE_LIST", on=DEC_FROM,
+                                upload_id=upload_id, path=path, content=content) if store else None
+    connection.execute(text(
+        """
+        UPDATE auditcore.oem_master_uploads
+        SET status = 'PUBLISHED', published_at_utc = now(), price_list_version_id = :v, source_object_key = :key,
+            row_counts = row_counts || CAST(:stats AS jsonb)
+        WHERE tenant_id = :t AND upload_id = :u
+        """
+    ), {"v": version_id, "key": stored, "stats": json.dumps(stats, default=str), "t": tenant_id, "u": upload_id})
+    uploads.append({"file": path.name, "kind": "PRICE_LIST", "effectiveFrom": DEC_FROM, "uploadId": upload_id,
+                    "stored": stored is not None,
+                    **{k: stats.get(k) for k in ("uploaded", "changed", "unchanged", "carriedForward",
+                                                 "carriedNotOnSale", "oldSeriesNotOnSale", "journeysRechecked")}})
+    for on in (DEC_FROM, DEC_CHECK_DATE):
+        plan = find_effective_price_plan(connection, tenant_id=tenant_id, effective_on=on)
+        check(f"the new book is the one in force on {on}",
+              plan is not None and plan["price_list_version_id"] == version_id, str(version_id),
+              str((plan or {}).get("price_list_version_id")))
+    book_eve_after = _book_items(connection, tenant_id, eve)
+    check(f"the book in force on {eve} unchanged", book_eve_after[1] == book_eve[1] and (
+        (book_eve_after[0] or {}).get("price_list_version_id") == (book_eve[0] or {}).get("price_list_version_id")),
+        len(book_eve[1]), len(book_eve_after[1]))
+    _, items = _book_items(connection, tenant_id, DEC_CHECK_DATE)
+    printed = set(sku_by_code.values())
+    new_skus = {sku for sku, _, _ in items}
+    standing_skus = {sku for sku, _, _ in standing_items}
+    check("the new book prices every SKU the November book did, plus what December prints",
+          new_skus == printed | standing_skus, len(printed | standing_skus), len(new_skus))
+    in_force = {(sku, component): amount for sku, component, amount in items}
+    kept = {(sku, component): amount for sku, component, amount in standing_items if sku not in printed}
+    check("every SKU December does not print at its November figure",
+          all(in_force.get(key) == amount for key, amount in kept.items()), len(kept),
+          sum(1 for key, amount in kept.items() if in_force.get(key) == amount))
+    # The SKU catalogue is the OEM's, shared by its Projects: the first Project loaded
+    # mints the four CNG variants, the next finds them (live, 1 Dec 2026).
+    check("SKUs minted (the XUV 3XO CNG variants December first prints; none if another Project did)",
+          0 <= sku_count() - skus_before <= DEC_NEW_SKUS, f"0..{DEC_NEW_SKUS}", sku_count() - skus_before)
+    check("model identity conflicts", not stats.get("modelIdentityConflicts"), 0,
+          stats.get("modelIdentityConflicts") or 0)
+    for model, variant, on, amount in DEC_SPOT_PRICES:
+        found = find_book_sku(connection, tenant_id=tenant_id, model_text=model, variant_text=variant, effective_on=on)
+        actual = Decimal(str(found["sku"]["ex_showroom"])) if found["sku"] else found["reason"]
+        check(f"{model} {variant} ex-showroom on {on}", actual == amount, str(amount), str(actual))
+    if standing_plan is not None:
+        november_printed = sorted({(str(m), str(v)) for m, v in connection.execute(text(
+            "SELECT metadata -> 'printedAs' ->> 'model', metadata -> 'printedAs' ->> 'variant' "
+            "FROM auditcore.price_list_items WHERE tenant_id = :t AND price_list_version_id = :v "
+            "AND component_key = 'EX_SHOWROOM' AND metadata ? 'printedAs' AND NOT (metadata ? 'carriedReason')"),
+            {"t": tenant_id, "v": standing_plan["price_list_version_id"]}).all()})
+        november_printed += [("SCORPIO N", v) for m, v in november_printed if m.upper() == "SCORPIO-N"]
+        named = _readings_named(connection, tenant_id=tenant_id, old_version=standing_plan["price_list_version_id"],
+                                new_version=version_id, printed=november_printed)
+        # What the December book changes that a deal will read: a printed name of the
+        # November list, or a reading of a booking priced from 1 Dec, whose answer
+        # (identified SKU, or status) moves. A shortlist that stays a shortlist with other
+        # rows (the CNG variants, BE 6's carried rows) and readings of bookings priced
+        # before 1 Dec (they keep the November book) are listed, not failed (1 Dec 2026).
+        december_refs = set(connection.execute(text(
+            "SELECT j.journey_reference FROM auditcore.journeys j JOIN auditcore.bookings b "
+            "ON b.tenant_id = j.tenant_id AND b.journey_id = j.journey_id "
+            "WHERE j.tenant_id = :t AND coalesce(b.pricing_effective_on, b.booking_date) >= :d"),
+            {"t": tenant_id, "d": DEC_FROM}).scalars().all())
+
+        def read_by_december(entry: dict[str, Any]) -> bool:
+            label = str(entry["reading"])
+            return label.startswith("printed ") or label.split(" ", 1)[0] in december_refs
+
+        moved = [e for e in named["changed"] if e["before"] != e["after"]]
+        check(f"the SKU resolver names the same SKU for every printed name and every reading of a booking "
+              f"priced from {DEC_FROM} ({named['readings']} readings)",
+              not [e for e in moved if read_by_december(e)], [], [e for e in moved if read_by_december(e)][:40])
+        sku_reading_notes = {
+            "shortlistChanged": [e for e in named["changed"] if e["before"] == e["after"]][:60],
+            "movedBeforeDecember": [e for e in moved if not read_by_december(e)][:60],
+            "nowCarried": named["nowCarried"][:60],
+        }
+
+    # 2) the dealer discount grid, on its own lines
+    path = DATA_DIR / DEC_GRID_FILE
+    content = path.read_bytes()
+    grid = parse_master("DISCOUNT_GRID", content, filename=path.name)
+    check(f"{path.name}: the date the grid prints", grid.effective_from_hint == DEC_FROM, str(DEC_FROM),
+          str(grid.effective_from_hint))
+    check(f"{path.name}: read without errors", not grid.errors, [], grid.errors[:20])
+    upload_id = connection.execute(text(
+        """
+        INSERT INTO auditcore.oem_master_uploads (
+            tenant_id, oem_code, master_kind, source_filename, source_sha256, effective_from, status,
+            row_counts, preview, uploaded_by_actor_id
+        ) VALUES (:t, :oem, 'DISCOUNT_GRID', :name, :sha, :eff, 'STAGED', CAST(:rows AS jsonb),
+                  CAST(:preview AS jsonb), :actor) RETURNING upload_id
+        """
+    ), {"t": tenant_id, "oem": project["oem_code"], "name": path.name, "sha": hashlib.sha256(content).hexdigest(),
+        "eff": DEC_FROM, "rows": json.dumps({"gridRows": len(grid.grid_rows)}),
+        "preview": json.dumps({"reloadTag": tag, "warnings": grid.warnings[:50],
+                               "carriesPreviousLines": False}), "actor": actor}).scalar_one()
+    summary = ingest_discount_grid(connection, tenant_id=tenant_id, oem_id=project["oem_id"],
+                                   oem_code=project["oem_code"], effective_from=DEC_FROM, parsed=grid,
+                                   upload_id=upload_id, actor_id=actor, carries_previous_lines=False)
+    stored = _store_master_file(tenant_id=tenant_id, oem_code=project["oem_code"], kind="DISCOUNT_GRID",
+                                on=DEC_FROM, upload_id=upload_id, path=path, content=content) if store else None
+    connection.execute(text(
+        "UPDATE auditcore.oem_master_uploads SET status = 'PUBLISHED', published_at_utc = now(), "
+        "source_object_key = :key, discount_scheme_summary = CAST(:summary AS jsonb) "
+        "WHERE tenant_id = :t AND upload_id = :u"
+    ), {"key": stored, "summary": json.dumps(summary, default=str), "t": tenant_id, "u": upload_id})
+    uploads.append({"file": path.name, "kind": "DISCOUNT_GRID", "effectiveFrom": DEC_FROM, "uploadId": upload_id,
+                    "stored": stored is not None, "published": summary.get("published"),
+                    "resolved": summary.get("resolved"), "unresolved": summary.get("unresolved")})
+    check(f"{path.name}: every line names a model", not summary.get("unresolved"), [], summary.get("unresolved"))
+    gaps = grid_lines_unbound_to_books(connection, tenant_id=tenant_id, oem_id=project["oem_id"],
+                                       oem_code=project["oem_code"], grid_version_id=summary["gridVersionId"])
+    check("every grid line bound to a model of the book it is used with", not gaps, [], gaps)
+    in_force_grid = grid_version_for_date(connection, tenant_id=tenant_id, effective_on=DEC_CHECK_DATE)
+    check(f"the new grid is the one in force on {DEC_FROM} and {DEC_CHECK_DATE}",
+          in_force_grid is not None and str(in_force_grid["grid_version_id"]) == str(summary["gridVersionId"])
+          and str((grid_version_for_date(connection, tenant_id=tenant_id, effective_on=DEC_FROM) or {}).get(
+              "grid_version_id")) == str(summary["gridVersionId"]),
+          summary["gridVersionId"], str(in_force_grid["grid_version_id"]) if in_force_grid else None)
+    grid_eve_after = grid_version_for_date(connection, tenant_id=tenant_id, effective_on=eve)
+    check(f"the grid in force on {eve} unchanged",
+          (grid_eve_after or {}).get("grid_version_id") == (grid_eve_before or {}).get("grid_version_id"),
+          str((grid_eve_before or {}).get("grid_version_id")), str((grid_eve_after or {}).get("grid_version_id")))
+    for model, variant, alias, tiers in DEC_GRID_SPOT_CHECKS:
+        model_id = connection.execute(text(
+            "SELECT model_id FROM auditcore.product_models WHERE oem_id = :o AND model_name = :m"),
+            {"o": project["oem_id"], "m": model}).scalar_one_or_none()
+        row = grid_row_for_model(connection, tenant_id=tenant_id, model_id=model_id, effective_on=DEC_CHECK_DATE,
+                                 variant_name=variant) if model_id else None
+        raw = (row or {}).get("raw") or {}
+        raw = raw if isinstance(raw, dict) else json.loads(raw)
+        actual = ((row or {}).get("model_alias"), raw.get("tiers") if row else None,
+                  bool((row or {}).get("carriedFromPreviousGrid")))
+        check(f"{model} {variant or ''} on {DEC_CHECK_DATE}: the grid line", model_id is not None and actual == (
+            alias, tiers, False), str((alias, tiers, False)), str(actual) if model_id else "model not found")
+    by_model = grid_by_model(connection, tenant_id, DEC_CHECK_DATE)
+    check(f"no grid line on {DEC_CHECK_DATE} comes from an earlier grid", not any(r["fromPreviousGrid"] for r in by_model),
+          [], [r["model"] for r in by_model if r["fromPreviousGrid"]])
+    for row in by_model:
+        logger.info("oem_grid_line_for_model", tenant_id=tenant_id, tag=tag, on=str(DEC_CHECK_DATE),
+                    **{k: str(v) for k, v in row.items()})
+
+    # 3) the consumer bulletin
+    path = DATA_DIR / DEC_CONSUMER_FILE
+    parsed = parse_master("CONSUMER_SCHEME", path.read_bytes(), filename=path.name)
+    check(f"{path.name}: the dates the document prints",
+          parsed.effective_from_hint == DEC_FROM and parsed.effective_to_hint == DEC_TO,
+          f"{DEC_FROM} to {DEC_TO}", f"{parsed.effective_from_hint} to {parsed.effective_to_hint}")
+    check(f"{path.name}: rows", len(parsed.discount_rows) == DEC_CONSUMER_ROWS, DEC_CONSUMER_ROWS,
+          len(parsed.discount_rows))
+    uploads += _publish_scheme_file(connection, tenant_id=tenant_id, project=project, kind="CONSUMER_SCHEME",
+                                    relative=DEC_CONSUMER_FILE, start=DEC_FROM, until=DEC_TO, tag=tag, actor=actor,
+                                    store=store, check=check)
+
+    # 4) exchange / scrappage / welcome and corporate: not provided, continued
+    continued_summary = _continue_standing_schemes(connection, tenant_id=tenant_id, categories=continued_categories,
+                                                   eve=eve, start=DEC_FROM, until=DEC_TO, actor=actor)
+    continued = _offers_of(connection, tenant_id, DEC_CHECK_DATE, continued_categories)
+    check(f"every exchange / scrappage / welcome / corporate offer standing on {eve} stands on {DEC_CHECK_DATE}",
+          bool(eve_continued) and continued == eve_continued, len(eve_continued),
+          {"same": sum(1 for k in eve_continued if continued.get(k) == eve_continued[k]),
+           "differ": sorted(str(k) for k in eve_continued.keys() & continued.keys()
+                            if continued[k] != eve_continued[k])[:20],
+           "onlyNovember": sorted(map(str, eve_continued.keys() - continued.keys()))[:20],
+           "onlyDecember": sorted(map(str, continued.keys() - eve_continued.keys()))[:20]})
+    check(f"... and on {DEC_TO}", _offers_of(connection, tenant_id, DEC_TO, continued_categories) == eve_continued,
+          len(eve_continued), len(_offers_of(connection, tenant_id, DEC_TO, continued_categories)))
+
+    # what the eve reads is untouched
+    check(f"the consumer offers standing on {eve} unchanged",
+          _offers_of(connection, tenant_id, eve, ("CONSUMER",)) == eve_consumer, len(eve_consumer),
+          len(_offers_of(connection, tenant_id, eve, ("CONSUMER",))))
+    eve_continued_after = _offers_of(connection, tenant_id, eve, continued_categories)
+    check(f"the exchange / corporate offers standing on {eve} unchanged", eve_continued_after == eve_continued,
+          len(eve_continued), sorted(str(k) for k in eve_continued.keys() | eve_continued_after.keys()
+                                     if eve_continued.get(k) != eve_continued_after.get(k))[:20])
+    december = _offers_of(connection, tenant_id, DEC_CHECK_DATE, ("CONSUMER",))
+    older = connection.execute(text(
+        """
+        WITH started AS (
+            SELECT DISTINCT ON (v.discount_scheme_id) v.discount_scheme_id, v.discount_scheme_version_id,
+                   v.effective_from, v.effective_to
+            FROM auditcore.discount_scheme_versions v
+            JOIN auditcore.discount_schemes ds
+              ON ds.tenant_id = v.tenant_id AND ds.discount_scheme_id = v.discount_scheme_id
+            WHERE v.tenant_id = :t AND v.lifecycle_status = 'PUBLISHED' AND v.effective_from <= :on
+              AND ds.scheme_category = 'CONSUMER'
+            ORDER BY v.discount_scheme_id, v.effective_from DESC, v.created_at_utc DESC
+        )
+        SELECT ds.scheme_code FROM started s
+        JOIN auditcore.discount_schemes ds ON ds.tenant_id = :t AND ds.discount_scheme_id = s.discount_scheme_id
+        WHERE (s.effective_to IS NULL OR s.effective_to >= :on) AND s.effective_from < :from
+          AND EXISTS (SELECT 1 FROM auditcore.discount_scheme_benefits b
+                      WHERE b.tenant_id = :t AND b.discount_scheme_version_id = s.discount_scheme_version_id)
+        ORDER BY 1
+        """
+    ), {"t": tenant_id, "on": DEC_CHECK_DATE, "from": DEC_FROM}).scalars().all()
+    check(f"every consumer offer standing on {DEC_CHECK_DATE} is December's", not older, [], list(older)[:20])
+    for model, variant, on, key, amount in DEC_CONSUMER_SPOT_CHECKS:
+        found = find_book_sku(connection, tenant_id=tenant_id, model_text=model, variant_text=variant, effective_on=on)
+        actual: Any = found["reason"]
+        if found["sku"]:
+            sku = connection.execute(text("SELECT model_id, variant_id FROM auditcore.product_skus "
+                                          "WHERE product_sku_id = :s"), {"s": found["sku"]["product_sku_id"]}).one()
+            benefits = _applicable_benefits(connection, tenant_id=tenant_id, model_id=sku[0], variant_id=sku[1],
+                                            effective_on=on, basis="INDIVIDUAL", variant_name=variant)
+            actual = next((Decimal(str(b["amount_value"])) for b in benefits if b["canonical_key"] == key), None)
+        check(f"{model} {variant} {key} on {on}", actual == amount, str(amount), str(actual))
+
+    def per_variant(offers: dict[tuple, tuple]) -> dict[tuple[str, str], dict[str, str]]:
+        out: dict[tuple[str, str], dict[str, str]] = {}
+        for (_, model, variant), benefits in offers.items():
+            for key, amount, _criteria in benefits:
+                out.setdefault((model, variant), {})[key] = amount
+        return out
+
+    consumer_changes = _offer_changes(per_variant(eve_consumer), per_variant(december))
+    by_variant = per_variant(december)
+    for model, variant, offer in DEC_CONSUMER_VARIANT_OFFERS:
+        check(f"{model} / {variant} offer on {DEC_CHECK_DATE}", by_variant.get((model, variant)) == offer, offer,
+              by_variant.get((model, variant)))
+    check(f"no variant loses its consumer offer from {eve} to {DEC_CHECK_DATE} unless December names it no more",
+          sorted(consumer_changes["lost"]) == sorted(DEC_CONSUMER_LOST), DEC_CONSUMER_LOST, consumer_changes["lost"])
+    for row in checks:
+        logger.info("oem_master_reload_check", tenant_id=tenant_id, tag=tag, **{k: str(v) for k, v in row.items()})
+    return {"checks": checks, "passed": all(c["ok"] for c in checks), "uploads": uploads,
+            "gridVersionId": summary["gridVersionId"], "gridByModel": by_model,
+            "consumerChanges": consumer_changes, "continuedSchemes": continued_summary,
+            "skuReadings": sku_reading_notes if standing_plan is not None else None,
+            "modelsWithoutGridLine": [r["model"] for r in by_model if not r["line"]]}
+
+
+# ── December's consumer bulletin read again (2026-12-02) ───────────────────────
+# A tag containing "-decconsumer" publishes "Consumer Scheme Bhubaneswar RO_Dec'26"
+# again from 1 to 31 Dec, after the product owner's answer of 2 Dec 2026: the
+# bulletin's Bolero Neo "N10" ("N4/N8/N10/N11 Refresh", Rs 10,000 accessories) is both
+# Refresh N10 trims, "N10 BS6.2 - R" and "N10 OPT". December's first read left N10
+# without an offer. The new versions are created after December's first ones on the
+# same date, so they are the ones the deal check reads; nothing else may change.
+DEC_N10_VARIANTS: tuple[str, ...] = (
+    "N10 BS6.2 - R - Refresh (Private)", "N10 BS6.2 - R - Refresh (Commercial)",
+    "N10 OPT BS6.2 - Refresh (Private)", "N10 OPT BS6.2 - Refresh (Commercial)",
+)
+
+
+def reread_december_consumer_tenant(connection: Connection, *, tenant_id: str, tag: str,
+                                    store: bool) -> dict[str, Any]:
+    set_platform_super_admin_context(connection)
+    set_tenant_context(connection, tenant_id)
+    project = connection.execute(text(
+        "SELECT p.oem_id, o.oem_code FROM auditcore.projects p JOIN auditcore.oems o ON o.oem_id = p.oem_id "
+        "WHERE p.tenant_id = :t"), {"t": tenant_id}).mappings().one()
+    actor = f"worker:{tag}"[:160]
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool, expected: Any, actual: Any) -> None:
+        checks.append({"check": name, "ok": bool(ok), "expected": expected, "actual": actual})
+
+    def per_variant(on: date) -> dict[tuple[str, str], dict[str, str]]:
+        out: dict[tuple[str, str], dict[str, str]] = {}
+        for (_, model, variant), benefits in _offers_of(connection, tenant_id, on, ("CONSUMER",)).items():
+            for key, amount, _criteria in benefits:
+                out.setdefault((model, variant), {})[key] = amount
+        return out
+
+    eve = DEC_FROM - timedelta(days=1)
+    before_eve, before = per_variant(eve), per_variant(DEC_CHECK_DATE)
+    uploads = _publish_scheme_file(connection, tenant_id=tenant_id, project=project, kind="CONSUMER_SCHEME",
+                                   relative=DEC_CONSUMER_FILE, start=DEC_FROM, until=DEC_TO, tag=tag, actor=actor,
+                                   store=store, check=check)
+    after = per_variant(DEC_CHECK_DATE)
+    n10 = {("BOLERO NEO", v) for v in DEC_N10_VARIANTS}
+    for key in sorted(n10):
+        check(f"{key[0]} / {key[1]} on {DEC_CHECK_DATE}", after.get(key) == {"ACCESSORIES_KIT": "10000"},
+              {"ACCESSORIES_KIT": "10000"}, after.get(key))
+    moved = sorted(str(k) for k in (before.keys() | after.keys()) - n10 if before.get(k) != after.get(k))
+    check(f"every other variant's December offer as it was on {DEC_CHECK_DATE}", not moved, [], moved[:40])
+    check(f"the offers on {eve} as they were", per_variant(eve) == before_eve, len(before_eve),
+          len(per_variant(eve)))
+    for row in checks:
+        logger.info("oem_master_reload_check", tenant_id=tenant_id, tag=tag, **{k: str(v) for k, v in row.items()})
+    return {"checks": checks, "passed": all(c["ok"] for c in checks), "uploads": uploads,
+            "consumerChanges": _offer_changes(before, after)}
+
+
 # Masters published for dates already past (the October bulletins, live from
 # 5 Nov) leave every deal of those dates on the masters it last read --
 # September's schemes for October and November deals on 5 Nov. After a
@@ -1557,6 +2206,8 @@ def reread_consumer_bulletins_tenant(connection: Connection, *, tenant_id: str, 
 # earliest date the job published for is re-priced (the deal check itself,
 # ``sync_deal_reconciliation``), one Journey per transaction.
 def _job_starts(tag: str) -> date | None:
+    if "-december" in tag or "-decconsumer" in tag:
+        return DEC_FROM
     if "-consumerreread" in tag:
         return min(start for _, start, _, _ in CONSUMER_REREAD_PLAN)
     if "-novconsumer" in tag:
@@ -1667,13 +2318,18 @@ def run_master_reload(engine: Engine, tag: str, *, tenant_ids: list[str] | None 
     "-month" loads the month's book and grid (``load_month_tenant``),
     "-novconsumer" November's consumer bulletin (``load_november_consumer_tenant``),
     "-consumerreread" September's and October's consumer bulletins read again
-    (``reread_consumer_bulletins_tenant``),
+    (``reread_consumer_bulletins_tenant``), "-december" December's grid and
+    consumer bulletin with the other masters continued (``load_december_tenant``),
     "-reprice" only runs the deal check again (``reprice_deals``), any
     other tag the price books."""
     commit = tag.endswith("-commit")
     if "-reprice" in tag:
         return _run_reprice_only(engine, tag, commit=commit, tenant_ids=tenant_ids)
-    if "-consumerreread" in tag:
+    if "-december" in tag:
+        job = load_december_tenant
+    elif "-decconsumer" in tag:
+        job = reread_december_consumer_tenant
+    elif "-consumerreread" in tag:
         job = reread_consumer_bulletins_tenant
     elif "-novconsumer" in tag:
         job = load_november_consumer_tenant
@@ -1712,7 +2368,7 @@ def run_master_reload(engine: Engine, tag: str, *, tenant_ids: list[str] | None 
             finally:
                 connection.close()
             start = _job_starts(tag)
-            if status == "COMMITTED" and start is not None:
+            if status == "COMMITTED" and start is not None and not outcome.get("alreadyLoadedBy"):
                 outcome["reprice"] = reprice_deals(engine, tenant_id=tenant_id, start=start, tag=tag)
             _finish(engine, tag, tenant_id, status, outcome)
             logger.info("oem_master_reload_finished", tenant_id=tenant_id, tag=tag, status=status,
@@ -1730,11 +2386,13 @@ __all__ = [
     "RELOAD_PLAN",
     "SCHEME_RELOAD_PLAN",
     "complete_october_tenant",
+    "load_december_tenant",
     "load_month_tenant",
     "load_november_consumer_tenant",
     "reload_grids_tenant",
     "reload_schemes_tenant",
     "reload_tenant",
     "reread_consumer_bulletins_tenant",
+    "reread_december_consumer_tenant",
     "run_master_reload",
 ]

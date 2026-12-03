@@ -244,7 +244,8 @@ _COPIES_SQL = """
     JOIN auditcore.evidence e
       ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
      AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
-    WHERE f.tenant_id = :t AND CAST(f.journey_id AS text) = ANY(:js) AND f.field_key = ANY(:fks)
+    -- Journeys named as ids, so the index on the Journey is used (3 Dec 2026, see _DATE_COPIES_SQL).
+    WHERE f.tenant_id = :t AND f.journey_id = ANY(CAST(:js AS uuid[])) AND f.field_key = ANY(:fks)
       AND COALESCE(e.document_type_key, f.source_document_type_key) = ANY(:docs)
       AND f.source_canonical_field_id IS NOT NULL AND f.source_fact_version IS NOT NULL
     ORDER BY f.journey_id, f.di_document_id, f.field_key, f.source_fact_version DESC NULLS LAST,

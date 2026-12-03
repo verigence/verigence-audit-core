@@ -336,6 +336,28 @@ def add_receipt_payment(
     return di_document_id
 
 
+def price_master_in_force(connection, journey: P2Journey, *, effective_from: str = "2026-08-01") -> None:
+    """A published price master in force from ``effective_from``, for a test that
+    seeds a standard price by hand: a deal with a pricing date (the earliest money
+    receipt's since 2026-11-29, when no booking date is on file) shows no standard
+    while no price master is in force on that date."""
+    price_list_id = connection.execute(
+        text("INSERT INTO auditcore.price_lists (tenant_id, price_list_code, price_list_name) "
+             "VALUES (:t, :c, 'OEM') RETURNING price_list_id"),
+        {"t": journey.tenant_id, "c": f"PL{uuid4().hex[:8]}"},
+    ).scalar_one()
+    version_id = connection.execute(
+        text("INSERT INTO auditcore.price_list_versions (tenant_id, price_list_id, version_no, lifecycle_status, "
+             "effective_from) VALUES (:t, :pl, 1, 'DRAFT', :ef) RETURNING price_list_version_id"),
+        {"t": journey.tenant_id, "pl": price_list_id, "ef": effective_from},
+    ).scalar_one()
+    connection.execute(
+        text("UPDATE auditcore.price_list_versions SET lifecycle_status='PUBLISHED' "
+             "WHERE tenant_id=:t AND price_list_version_id=:v"),
+        {"t": journey.tenant_id, "v": version_id},
+    )
+
+
 def set_minimum_booking_amount(journey: P2Journey, amount: str) -> None:
     with journey.engine.begin() as connection:
         set_tenant_context(connection, journey.tenant_id)

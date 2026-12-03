@@ -650,3 +650,141 @@ def test_a_veero_trim_names_every_body_and_maxx_hd_2_0_sx_is_the_sxi_ac() -> Non
     assert named("MAXX HD 2.0L Vxi AC") == ["MAXX HD 2.0L VXi AC - BS6.2"]  # word for word, as before
     assert named("MAXX HD 2.0L Mxi") == []
     assert named("MAXX HD 1.7 VXi BS6.2") == []  # not the VXi AC
+
+
+def find_book_sku_for(conn, tenant_id, model, variant, on):
+    from audit_core.oem_price_masters import find_book_sku
+
+    return find_book_sku(conn, tenant_id=tenant_id, model_text=model, variant_text=variant, effective_on=on)
+
+
+def test_december_grid_and_bulletin_stand_on_their_own_and_the_rest_continues(tenant) -> None:
+    """Product owner, 1 Dec 2026: "This is consumer and dealer grid for Dec..
+    whatever not provided will continue from previous.. but Dealer discount
+    grid and consumer will be valid only as per above". From 1 Dec the grid
+    answers only with its own lines (XUV400 and the old Scorpio N, which
+    November gave an earlier grid's line, have none), the consumer offers are
+    December's bulletin alone, and the price book, exchange / scrappage /
+    welcome and corporate masters standing on 30 Nov answer in December as
+    they stood."""
+    from audit_core.oem_price_masters import grid_row_for_model
+
+    engine, tenant_id = tenant
+    tag = _month_history(engine, tenant_id)
+    for suffix in ("-schemes-commit", "-month-commit", "-novconsumer-commit", "-consumerreread-commit"):
+        (result,) = run_master_reload(engine, f"{tag}{suffix}", tenant_ids=[tenant_id])
+        assert result["status"] == "COMMITTED", [c for c in result.get("checks", []) if not c["ok"]] or result
+
+    def standing(on):
+        with engine.begin() as conn:
+            conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
+            return (oem_master_reload._offers_of(conn, tenant_id, on, ("CONSUMER",)),
+                    oem_master_reload._offers_of(conn, tenant_id, on, oem_master_reload.DEC_CONTINUED_CATEGORIES))
+
+    eve_consumer, eve_continued = standing(date(2026, 11, 30))
+    (dry,) = run_master_reload(engine, f"{tag}-december", tenant_ids=[tenant_id])
+    assert dry["status"] == "DRY_RUN_PASSED", [c for c in dry.get("checks", []) if not c["ok"]] or dry.get("error")
+    assert standing(date(2026, 12, 10)) == ({}, {})  # a dry run leaves nothing
+    assert set(dry["modelsWithoutGridLine"]) == {"XUV400", "SCORPIO N", "PICK UP"}  # PICK UP: per variant group
+    assert dry["consumerChanges"]["lost"] == []
+
+    (done,) = run_master_reload(engine, f"{tag}-december-commit", tenant_ids=[tenant_id])
+    assert done["status"] == "COMMITTED", [c for c in done.get("checks", []) if not c["ok"]] or done.get("error")
+    assert done["reprice"]["from"] == "2026-12-01" and done["reprice"]["failed"] == []
+    price = next(u for u in done["uploads"] if u["kind"] == "PRICE_LIST")
+    assert price["effectiveFrom"] == date(2026, 12, 1)
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
+        cng = find_book_sku_for(conn, tenant_id, "XUV 3XO", "AX5 PM CNG MT", date(2026, 12, 10))
+        cng_nov = find_book_sku_for(conn, tenant_id, "XUV 3XO", "AX5 PM CNG MT", date(2026, 11, 20))
+    assert cng["sku"]["ex_showroom"] == Decimal("1119001.05") and cng_nov["sku"] is None
+    (again,) = run_master_reload(engine, f"{tag}-december-commit", tenant_ids=[tenant_id])
+    assert again["status"] == "ALREADY_DONE"
+    # under another tag: December is not loaded a second time
+    (other,) = run_master_reload(engine, f"{tag}-b-december-commit", tenant_ids=[tenant_id])
+    assert other["status"] == "COMMITTED" and other["alreadyLoadedBy"] == f"{tag}-december-commit"
+    assert "reprice" not in other
+
+    assert standing(date(2026, 11, 30)) == (eve_consumer, eve_continued)  # the eve as it was
+    december_consumer, december_continued = standing(date(2026, 12, 31))
+    assert december_continued == eve_continued
+    assert all(code.startswith("MAH_CONSUMER") for code, _, _ in december_consumer)
+    assert standing(date(2027, 1, 1)) == ({}, {})  # the month's masters end with it
+
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
+
+        def line(model, on, variant=None):
+            model_id = conn.execute(text(
+                "SELECT pm.model_id FROM auditcore.product_models pm JOIN auditcore.projects p ON p.oem_id = pm.oem_id "
+                "WHERE p.tenant_id = :t AND pm.model_name = :m"), {"t": tenant_id, "m": model}).scalar_one()
+            return grid_row_for_model(conn, tenant_id=tenant_id, model_id=model_id, effective_on=on,
+                                      variant_name=variant)
+
+        # November: XUV400 takes September's line; December: none
+        assert line("XUV400", date(2026, 11, 20))["carriedFromPreviousGrid"] is True
+        assert line("XUV400", date(2026, 12, 10)) is None
+        assert line("SCORPIO N", date(2026, 12, 10)) is None
+        classic = line("SCORPIO CLASSIC", date(2026, 12, 10))
+        assert classic["raw"]["tiers"] == {
+            "BASE": "5000.00", "WITH_INSURANCE": "7000.00", "WITH_EW_INSURANCE": "10000.00"}
+        assert line("SCORPIO CLASSIC", date(2026, 11, 30))["raw"]["tiers"] == {
+            "BASE": "5000.00", "WITH_INSURANCE": "5000.00", "WITH_EW_INSURANCE": "7000.00"}
+        # a later grid that carries walks back no further than December's
+        (version_no,) = conn.execute(text(
+            "SELECT max(version_no) + 1 FROM auditcore.dealer_discount_grid_versions WHERE tenant_id = :t"),
+            {"t": tenant_id}).one()
+        conn.execute(text(
+            "INSERT INTO auditcore.dealer_discount_grid_versions (tenant_id, version_no, effective_from) "
+            "VALUES (:t, :n, '2027-01-01')"), {"t": tenant_id, "n": version_no})
+        assert line("XUV400", date(2027, 1, 10)) is None
+        assert line("SCORPIO CLASSIC", date(2027, 1, 10))["carriedFromPreviousGrid"] is True
+
+
+def test_decembers_bulletin_read_again_gives_both_n10_trims_their_offer(tenant) -> None:
+    """Product owner, 2 Dec 2026: "N10 R and N10 OPT should be new models" -- the
+    bulletin's Bolero Neo "N10 Refresh" offer is both Refresh N10 trims. Live loaded
+    December before the rule (N10 without an offer); "-decconsumer" reads it again and
+    nothing else moves."""
+    engine, tenant_id = tenant
+    tag = _month_history(engine, tenant_id)
+    for suffix in ("-schemes-commit", "-month-commit", "-novconsumer-commit", "-december-commit"):
+        (result,) = run_master_reload(engine, f"{tag}{suffix}", tenant_ids=[tenant_id])
+        assert result["status"] == "COMMITTED", [c for c in result.get("checks", []) if not c["ok"]] or result
+    (done,) = run_master_reload(engine, f"{tag}-decconsumer-commit", tenant_ids=[tenant_id])
+    assert done["status"] == "COMMITTED", [c for c in done.get("checks", []) if not c["ok"]] or done.get("error")
+    assert done["reprice"]["from"] == "2026-12-01"
+    assert done["consumerChanges"]["lost"] == [] and done["consumerChanges"]["changed"] == []
+
+
+def test_a_note_missing_its_opening_bracket_and_decembers_bulletin_wording() -> None:
+    """December 2026's bulletin prints "Thar\\nDiscontinue Models)" (no "("),
+    "N4/N8/N10/N11 Refresh" and the Veero "V4/V6 & LNT", "1.5 & 1.6 V2 & LNT"."""
+    from uuid import UUID
+
+    from audit_core.oem_master_parsers import close_open_note, parse_model_qualifiers
+    from audit_core.oem_price_masters import _match_variants
+
+    assert close_open_note("Thar Discontinue Models)") == "Thar (Discontinue Models)"
+    assert close_open_note("XUV 3XO (Excluding EDGE & REVX M(O) PM AT )") == "XUV 3XO (Excluding EDGE & REVX M(O) PM AT )"
+    assert close_open_note("REVX M(O)") == "REVX M(O)"
+    assert close_open_note("Foo)") == "Foo)"  # no note word: left as written
+    assert parse_model_qualifiers("Thar Discontinue Models)")[0].strip() == "Thar"
+
+    names = ["1.5XL CBC V2", "1.5XL SD V2 - LNT", "1.5XXL SD V4", "1.5XXL SD V4 - LNT", "1.6XXL SD V6 - LNT",
+             "1.6XXL SD V6", "1.6XL SD V2", "N4 BS6.2 - Refresh (Private)", "N4 BS6.2 - Refresh (Commercial)",
+             "N10 BS6.2 - R - Refresh (Private)", "N10 OPT BS6.2 - Refresh (Private)"]
+    pool = [(name, UUID(int=i)) for i, name in enumerate(names)]
+
+    def named(text_: str) -> list[str]:
+        ((_, ids),) = _match_variants([text_], pool)
+        return sorted(names[i.int] for i in ids)
+
+    assert named("V4 & LNT") == ["1.5XXL SD V4", "1.5XXL SD V4 - LNT"]
+    assert named("V6 & LNT") == ["1.6XXL SD V6", "1.6XXL SD V6 - LNT"]
+    assert named("V4 LNT") == ["1.5XXL SD V4 - LNT"]  # November's wording: the LNT ones only
+    assert named("1.5 & 1.6 V2 & LNT") == ["1.5XL CBC V2", "1.5XL SD V2 - LNT", "1.6XL SD V2"]
+    assert named("1.4XXL SD V2 CNG") == []
+    assert named("N4 Refresh") == ["N4 BS6.2 - Refresh (Commercial)", "N4 BS6.2 - Refresh (Private)"]
+    # product owner, 2 Dec 2026: "N10" is both Refresh N10 trims
+    assert named("N10 Refresh") == ["N10 BS6.2 - R - Refresh (Private)", "N10 OPT BS6.2 - Refresh (Private)"]

@@ -121,6 +121,9 @@ _SEVERITY_BY_BASIS: dict[str, str] = {
     # 20 Nov 2026): not a duplicate booking -- a receipt is unique, so it is
     # reported for the Team Lead to decide which booking it pays for.
     "SHARED_RECEIPT": "MEDIUM",
+    # A paper of one vehicle filed on the booking of another (3 Dec 2026): two vehicles, each
+    # with its own invoice -- not one vehicle on two bookings. The Team Lead moves the paper.
+    "OTHER_VEHICLE_PAPER": "MEDIUM",
     "PAN": "CRITICAL",
     "AADHAAR": "CRITICAL",
     "CUSTOMER_MATCHES_RELATIVE": "MEDIUM",
@@ -148,6 +151,7 @@ _CONFIDENCE_PERCENT_BY_BASIS: dict[str, int] = {
     "OTF": 99,
     "RECEIPT": 95,
     "SHARED_RECEIPT": 95,
+    "OTHER_VEHICLE_PAPER": 95,
     "PAN": 99,
     "AADHAAR": 99,
     "CUSTOMER_MATCHES_RELATIVE": 60,
@@ -182,6 +186,7 @@ _BASIS_LABEL: dict[str, str] = {
     "OTF": "same booking number (OTF)",
     "RECEIPT": "same receipt number",
     "SHARED_RECEIPT": "same receipt on two vehicles",
+    "OTHER_VEHICLE_PAPER": "a paper of another booking's vehicle",
     "PAN": "PAN",
     "AADHAAR": "Aadhaar",
     "CUSTOMER_MATCHES_RELATIVE": "customer name matches a relative on the other booking",
@@ -547,34 +552,26 @@ def _buyer_gstin(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
 _NUMBER_FIELDS: list[str] = ["pan_number", "aadhaar_number", "customer_phone", "address_pincode"]
 _NOT_ASCII_DIGIT = re.compile(r"[^0-9]")
 
-_FIELD_TEXT = "(k.effective_value #>> '{}')"
-_FIELD_DIGITS = f"regexp_replace({_FIELD_TEXT}, '[^0-9]', '', 'g')"
-# COLLATE "C": only A-Z / a-z change case, exactly the letters a surname is made of.
-_FIELD_UPPER = f"upper({_FIELD_TEXT} COLLATE \"C\")"
+# In the function a name is compared in capitals under COLLATE "C": only A-Z / a-z change case,
+# exactly the letters a surname is made of.
 
-_SHARING_JOURNEYS_SQL = f"""
-    SELECT k.journey_id
-    FROM auditcore.journey_document_extracted_fields k
-    WHERE k.tenant_id = :tenant_id AND k.journey_id <> :journey_id
-      AND k.effective_value IS NOT NULL
-      AND (
-           (k.field_key = 'pan_number' AND {_FIELD_DIGITS} = CAST(:pan_digits AS text))
-        OR (k.field_key = 'aadhaar_number' AND {_FIELD_DIGITS} = CAST(:aadhaar AS text))
-        OR (k.field_key = 'customer_phone' AND right({_FIELD_DIGITS}, 10) = CAST(:mobile AS text))
-        OR (k.field_key = ANY(:relationship_fields) AND {_FIELD_UPPER} LIKE CAST(:surname_like AS text))
-        OR (k.field_key = ANY(:name_fields) AND {_FIELD_UPPER} LIKE CAST(:relative_surname_like AS text))
-        OR (k.field_key = 'address_pincode' AND {_FIELD_DIGITS} = CAST(:pincode AS text)
-            AND EXISTS (
-                SELECT 1 FROM auditcore.journey_document_extracted_fields n
-                WHERE n.tenant_id = k.tenant_id AND n.journey_id = k.journey_id
-                  AND n.field_key = ANY(:name_fields) AND n.effective_value IS NOT NULL
-                  AND upper((n.effective_value #>> '{{}}') COLLATE "C") LIKE CAST(:surname_like AS text)))
-        OR (k.field_key = ANY(:number_fields) AND (
-                jsonb_typeof(k.effective_value) IN ('object', 'array')
-                OR (jsonb_typeof(k.effective_value) = 'number' AND strpos({_FIELD_TEXT}, '.') > 0)
-                OR octet_length({_FIELD_TEXT}) <> char_length({_FIELD_TEXT})))
-      )
+# The other bookings sharing a PAN, Aadhaar, mobile, surname or pincode with this one are found
+# by auditcore.duplicate_sharing_journeys (migration 0270), each kind of match through its own
+# index (0269). It is a database function because of row security: under it Postgres will not
+# use a comparison made with regexp_replace, upper or LIKE as an index condition, so the same
+# statement run by the application's role fetched every name, mobile and number row of the
+# Project (130 ms a booking on live, 3 Dec 2026) where the function takes 4 ms. The function
+# keeps the Project itself and refuses any other than the session's. What is compared, and
+# with what, is described above and is unchanged; to change it, replace the function in a new
+# migration (tests/test_duplicate_lookup_indexes.py holds it to these field lists).
+_SHARING_JOURNEYS_SQL = """
+    SELECT journey_id
+    FROM auditcore.duplicate_sharing_journeys(
+        CAST(:tenant_id AS text), CAST(:journey_id AS uuid), CAST(:pan_digits AS text), CAST(:aadhaar AS text),
+        CAST(:mobile AS text), CAST(:pincode AS text), CAST(:surname_like AS text),
+        CAST(:relative_surname_like AS text)) AS shared(journey_id)
 """
+
 
 # How many journeys are read at a time when only "is there anyone to compare
 # with at all" is asked (see _another_journey_is_identified).
@@ -603,9 +600,6 @@ def _sharing_journey_ids(
             "pincode": signals.get("pincode"),
             "surname_like": f"%{surname}%" if surname else None,
             "relative_surname_like": f"%{relative_surname}%" if relative_surname else None,
-            "relationship_fields": list(_RELATIONSHIP_NAME_FIELDS),
-            "name_fields": list(_NAME_FIELDS.values()),
-            "number_fields": _NUMBER_FIELDS,
         },
     ).scalars().all())
     gst_digits = _ascii_digits(signals.get("gst"))
@@ -1087,38 +1081,16 @@ def two_vehicles(left: dict[str, set[str]], right: dict[str, set[str]]) -> bool:
 # booking or receipt number is a dealership's own series: matched within the
 # dealership; a VIN anywhere in the Project.
 _NUMBER_BASES = (("C", "VIN"), ("B", "OTF"), ("R", "RECEIPT"))
+# The other bookings carrying one of this booking's own numbers are found by
+# auditcore.duplicate_shared_numbers (migration 0270): one SELECT a kind of number, each going
+# to these numbers through an index (0269) -- a function for the same reason as
+# duplicate_sharing_journeys above. Until 3 Dec 2026 every booking, receipt and chassis number
+# of the Project was read with its paper and its booking to find the ones equal to these.
 _SHARED_NUMBERS_SQL = """
-    SELECT DISTINCT v.journey_id, v.kind, v.number, v.amount, v.payer
-    FROM (
-        SELECT f.journey_id, j.dealer_id,
-               CASE
-                 WHEN e.document_type_key IN ('booking_docket', 'booking_form')
-                      AND f.field_key = 'booking_reference_number' THEN 'B'
-                 WHEN e.document_type_key IN ('dealer_receipt', 'payment_receipt')
-                      AND f.field_key = 'receipt_number' THEN 'R'
-                 ELSE 'C'
-               END AS kind,
-               upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')) AS number,
-               """ + _RECEIPT_AMOUNT_DATE + """
-        FROM auditcore.journey_document_extracted_fields f
-        JOIN auditcore.evidence e
-          ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id AND e.di_document_id = f.di_document_id
-         AND e.association_status = 'ACTIVE'
-        JOIN auditcore.journeys j ON j.tenant_id = f.tenant_id AND j.journey_id = f.journey_id
-        WHERE f.tenant_id = :tenant_id AND f.journey_id <> :journey_id
-          AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
-          AND (
-            (e.document_type_key IN ('booking_docket', 'booking_form') AND f.field_key = 'booking_reference_number')
-            OR (e.document_type_key IN ('dealer_receipt', 'payment_receipt') AND f.field_key = 'receipt_number')
-            OR (e.document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally', 'insurance_cover',
-                                        'vehicle_rc', 'rto_challan')
-                AND f.field_key IN ('chassis_number', 'vin_number'))
-          )
-          AND """ + _NOT_TAKEN_OUT + """
-    ) v
-    WHERE (v.kind = 'C' AND right(v.number, :tail) = ANY(:chassis))
-       OR (v.kind = 'B' AND v.number = ANY(:bookings) AND v.dealer_id IS NOT DISTINCT FROM :dealer_id)
-       OR (v.kind = 'R' AND v.number = ANY(:receipts) AND v.dealer_id IS NOT DISTINCT FROM :dealer_id)
+    SELECT o_journey_id AS journey_id, o_kind AS kind, o_number AS number, o_amount AS amount, o_payer AS payer
+    FROM auditcore.duplicate_shared_numbers(
+        CAST(:tenant_id AS text), CAST(:journey_id AS uuid), CAST(:dealer_id AS uuid),
+        CAST(:bookings AS text[]), CAST(:receipts AS text[]), CAST(:chassis AS text[]))
 """
 
 
@@ -1134,7 +1106,7 @@ def shared_numbers(connection: Connection, *, tenant_id: str, journey_id: UUID,
     ).scalar_one_or_none()
     rows = connection.execute(
         text(_SHARED_NUMBERS_SQL),
-        {"tenant_id": tenant_id, "journey_id": journey_id, "tail": _CHASSIS_TAIL, "dealer_id": dealer_id,
+        {"tenant_id": tenant_id, "journey_id": journey_id, "dealer_id": dealer_id,
          "chassis": sorted(own["C"]), "bookings": sorted(own["B"]),
          "receipts": sorted({key.split("|")[0] for key in own["R"]})},
     ).mappings().all()
@@ -1401,6 +1373,7 @@ _NUMBER_TITLES = {
     "OTF": "The same booking number is on another booking",
     "RECEIPT": "The same receipt number is on another booking",
     "SHARED_RECEIPT": "The same receipt is on a booking of another vehicle",
+    "OTHER_VEHICLE_PAPER": "A paper of one vehicle is filed on the booking of another",
 }
 
 
@@ -1437,12 +1410,85 @@ def _receipt_remarks(connection: Connection, *, tenant_id: str, journey_id: UUID
     return (text_[:157] + "...") if len(text_) > 160 else (text_ or None)
 
 
+_INVOICE_CHASSIS_SQL = """
+    SELECT DISTINCT right(upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')), :tail)
+    FROM auditcore.journey_document_extracted_fields f
+    JOIN auditcore.evidence e
+      ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id AND e.di_document_id = f.di_document_id
+     AND e.association_status = 'ACTIVE'
+    WHERE f.tenant_id = :t AND f.journey_id = :j AND f.field_key IN ('chassis_number', 'vin_number')
+      AND e.document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally')
+      AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
+      AND """ + _NOT_TAKEN_OUT + """
+"""
+_PAPERS_OF_CHASSIS_SQL = """
+    SELECT DISTINCT e.document_type_key
+    FROM auditcore.journey_document_extracted_fields f
+    JOIN auditcore.evidence e
+      ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id AND e.di_document_id = f.di_document_id
+     AND e.association_status = 'ACTIVE'
+    WHERE f.tenant_id = :t AND f.journey_id = :j AND f.field_key IN ('chassis_number', 'vin_number')
+      AND e.document_type_key IN ('insurance_cover', 'vehicle_rc', 'rto_challan')
+      AND right(upper(regexp_replace(f.effective_value #>> '{}', '[^A-Za-z0-9]', '', 'g')), :tail) = :chassis
+      AND """ + _NOT_TAKEN_OUT + """
+"""
+
+
+def other_vehicle_paper(connection: Connection, *, tenant_id: str, journey_id: UUID, other_journey_id: UUID,
+                        chassis: str) -> dict[str, Any] | None:
+    """A chassis on two bookings that is one vehicle's paper filed on the other vehicle's
+    booking: each booking's own vehicle invoice prints one chassis, the two differ, the chassis
+    in common is one of them, and the other booking carries it only on its insurance, RC or RTO
+    paper. Who owns the vehicle, who holds the paper, the holder's own chassis and the papers;
+    None otherwise (a chassis on both invoices, or a booking with no invoice yet, is still "the
+    same vehicle on another booking").
+
+    3 Dec 2026, ADI-BO-261203-009 and -010 (one customer, two vehicles, invoices ...T1K94012 and
+    ...T5K44202): the RTO receipt of ...T1K94012 was scanned into the other vehicle's file, and
+    the finding said "merge the bookings"."""
+    tail = chassis[-_CHASSIS_TAIL:]
+    own = {j: {str(v) for v in connection.execute(
+        text(_INVOICE_CHASSIS_SQL), {"t": tenant_id, "j": j, "tail": _CHASSIS_TAIL}).scalars().all() if v}
+        for j in (journey_id, other_journey_id)}
+    mine, theirs = own[journey_id], own[other_journey_id]
+    if len(mine) != 1 or len(theirs) != 1 or mine == theirs or tail not in (mine | theirs):
+        return None
+    owner, holder = (journey_id, other_journey_id) if tail in mine else (other_journey_id, journey_id)
+    papers = sorted(str(k) for k in connection.execute(
+        text(_PAPERS_OF_CHASSIS_SQL), {"t": tenant_id, "j": holder, "tail": _CHASSIS_TAIL, "chassis": tail},
+    ).scalars().all())
+    if not papers:
+        return None
+    return {"owner": owner, "holder": holder, "holderChassis": next(iter(own[holder])), "papers": papers}
+
+
+def _other_vehicle_paper_description(connection: Connection, *, tenant_id: str, number: str,
+                                     found: dict[str, Any]) -> str:
+    refs = {UUID(str(r["journey_id"])): str(r["journey_reference"]) for r in connection.execute(
+        text("SELECT journey_id, journey_reference FROM auditcore.journeys WHERE tenant_id=:t "
+             "AND journey_id = ANY(:ids)"), {"t": tenant_id, "ids": [found["owner"], found["holder"]]},
+    ).mappings().all()}
+    owner, holder = refs.get(found["owner"], "the other booking"), refs.get(found["holder"], "the other booking")
+    names = {"rto_challan": "RTO receipt", "insurance_cover": "insurance cover", "vehicle_rc": "RC"}
+    papers = " and ".join(names.get(k, k.replace("_", " ")) for k in found["papers"])
+    return (f"Chassis ...{number} is the vehicle of {owner} (on its invoice). {holder} has its own vehicle "
+            f"(...{found['holderChassis']}, on its invoice) and also holds the {papers} of ...{number}. These are "
+            f"two vehicles and two bookings: move that paper to {owner}. Do not merge the bookings.")
+
+
 def _number_description(connection: Connection, *, tenant_id: str, basis: str, number: str,
                         other_journey_id: UUID, identity: str | None, journey_id: UUID | None = None) -> str:
     other = connection.execute(
         text("SELECT journey_reference FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
         {"t": tenant_id, "j": other_journey_id},
     ).scalar_one_or_none() or "another booking"
+    if basis == "OTHER_VEHICLE_PAPER":
+        found = (other_vehicle_paper(connection, tenant_id=tenant_id, journey_id=journey_id,
+                                     other_journey_id=other_journey_id, chassis=number) if journey_id else None)
+        if found:
+            return _other_vehicle_paper_description(connection, tenant_id=tenant_id, number=number, found=found)
+        return (f"Chassis ...{number} is on a paper of this booking and of {other}, two different vehicles: "
+                "move the paper to the booking of that vehicle. Do not merge the bookings.")
     if basis == "SHARED_RECEIPT":
         bare = number.split(" ")[0]
         this_vehicle = (_vehicle_text(connection, tenant_id=tenant_id, journey_id=journey_id)
@@ -1553,6 +1599,13 @@ def sync_duplicate_booking_detection(
                 # booking, but a receipt is unique -- the Team Lead decides which
                 # booking it pays for, or whether it pays for both.
                 basis, number = "SHARED_RECEIPT", ("SHARED_RECEIPT", number[1])
+            if number is not None and number[0] == "VIN" and other_vehicle_paper(
+                    connection, tenant_id=tenant_id, journey_id=journey_id,
+                    other_journey_id=candidate["journey_id"], chassis=number[1]):
+                # One vehicle's paper filed on the other vehicle's booking (3 Dec 2026): two
+                # vehicles, each with its own invoice -- the Team Lead moves the paper; "merge
+                # the bookings" was wrong advice.
+                basis, number = "OTHER_VEHICLE_PAPER", ("OTHER_VEHICLE_PAPER", number[1])
             if number is None and different_bookings(own_numbers, theirs, by_model=basis in _SAME_CUSTOMER_BASES):
                 continue  # the same customer's other booking; any open finding resolves below
             if number is None and basis == "CUSTOMER_MATCHES_RELATIVE" and not relative_booking(own_numbers, theirs):

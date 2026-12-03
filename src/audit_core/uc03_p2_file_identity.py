@@ -263,6 +263,36 @@ def file_stem(file_name: Any) -> str | None:
     return " ".join(kept) or None
 
 
+_IN_BRACKETS = re.compile(r"\([^)]*\)")
+_EXTENSION = re.compile(r"\.[A-Za-z0-9]{2,5}$")
+_DIGIT_RUN = re.compile(r"\d+")
+
+
+def _is_date_part(run: str, today: datetime) -> bool:
+    """A run of digits that is a date, not a sale's number: this year (or the one before or
+    after) on its own, or eight digits that are a day of those years (20261116, 16112026)."""
+    years = {str(today.year + d) for d in (-1, 0, 1)}
+    if len(run) == 4:
+        return run in years
+    if len(run) == 8:
+        for year, month, day in ((run[:4], run[4:6], run[6:]), (run[4:], run[2:4], run[:2])):
+            if year in years and 1 <= int(month) <= 12 and 1 <= int(day) <= 31:
+                return True
+    return False
+
+
+def name_number(file_name: Any, today: datetime | None = None) -> str | None:
+    """The number a PC writes in a file's name to say which sale the file is of -- the invoice
+    number, the booking (OTF) number, the customer's mobile: "ASHA TRAVELS-3518.pdf" is
+    "3518", "S_KUMAR_AND_COMPANY__R261431998 (4).pdf" is "261431998". Runs of three digits or
+    more; never a copy counter in brackets ("(2)"), a page or part number ("Booking 4"), or a
+    date. None when the name has no such number."""
+    base = _IN_BRACKETS.sub(" ", _EXTENSION.sub("", str(file_name or "").strip()))
+    now = today or datetime.now(UTC)
+    runs = [run for run in _DIGIT_RUN.findall(base) if len(run) >= 3 and not _is_date_part(run, now)]
+    return "-".join(dict.fromkeys(run.lstrip("0") or "0" for run in runs)) or None
+
+
 def _unit_key(stem: str | None, units: dict[str, Any]) -> str | None:
     """The unit a stem joins: one already seen whose words start with this
     stem's, or the reverse, two words at least ("bishnu charan" is "bishnu
@@ -342,6 +372,9 @@ _IDENTITY_FIELDS = (
     "insured_name", "authorized_person_name", "authorizer_name", "chassis_number", "vin_number",
 )
 IDENTITY_FIELDS = _IDENTITY_FIELDS
+# What tells two sales of one customer apart (2026-12-02): the booking (OTF) number on the
+# booking form / docket, with the chassis above. Loaded with the identity fields.
+_SALE_FIELDS = ("booking_reference_number",)
 _INVOICES = frozenset({
     "customer_invoice_dms", "tax_invoice_tally", "accessory_invoice_dms", "accessory_invoice_tally", "credit_note",
     "debit_note", "ew_invoice", "rsa_invoice", "invoice_generic",
@@ -608,6 +641,7 @@ def classify(files: list[FileFacts]) -> JourneyDecision:
     if not voters:
         for unit in units:
             decide(unit, "BELONGS", "NO_IDENTITY", "No PAN, Aadhaar or customer name was read in this file.")
+        _take_other_bookings_out(files, decisions)
         return JourneyDecision(None, None, None, decisions, _checks(files, parties, entities, decisions))
 
     def tally(root: int) -> tuple[int, int, int]:
@@ -764,8 +798,200 @@ def classify(files: list[FileFacts]) -> JourneyDecision:
                                     f"{reason} Decided once every page of the file is read.")
         decide(unit, status, code, reason)
 
+    _take_other_bookings_out(files, decisions)
     return JourneyDecision(customer_name, customer_pan, customer_kind, decisions,
                            _checks(files, parties, entities, decisions))
+
+
+# --------------------------------------------------- the customer's other booking
+
+OTHER_BOOKING = "OTHER_BOOKING"
+_BOOKING_DOCUMENTS = frozenset({"booking_form", "booking_docket"})
+# The papers that name the car being sold, for telling two sales apart: the vehicle documents
+# and the papers written against the invoice. Never the ledger (it can list several cars) or
+# the registration certificate (the exchanged car's).
+_SALE_VEHICLE_DOCUMENTS = _VEHICLE_DOCUMENTS | {"accessory_invoice_dms", "accessory_invoice_tally", "form_21"}
+_SERIAL_LENGTH = 6
+# A page carried from another booking ("insurance_cover from ADI-BO-261202-025 - <file> page
+# 4.pdf", uc03_duplicate_merge): its name is the carry's, not the PC's.
+_CARRIED_NAME = re.compile(r" from [A-Z]{2,5}-[A-Z]{2,3}-\d{6}-\d{3} - ")
+
+
+@dataclass
+class _SaleFacts:
+    """What one file says about which sale it is of."""
+    # booking number as compared -> as printed
+    otfs: dict[str, str] = field(default_factory=dict)
+    # chassis serial (last six characters) -> the documents it is read on
+    serials: dict[str, set[str]] = field(default_factory=dict)
+    # the customer's name in the file's name, and the number written after it
+    name: tuple[str, str] | None = None
+
+
+def _otf_key(value: str) -> tuple[str, str] | None:
+    """A booking number as compared between two files: its longest run of digits when that
+    has five or more ("B-13000222" and "13000222" are one number), else the whole number
+    without its label words. An enquiry number, a placeholder, or a number of fewer than four
+    digits (a docket read as "133") is no booking number here."""
+    from audit_core.uc03_p2_same_file import _otf_core, normalize_booking_reference
+
+    code = normalize_booking_reference(value)
+    if not code:
+        return None
+    core = _otf_core(code)
+    digits = max((run for run in core.split("-") if run.isdigit()), key=len, default="")
+    if len(digits) < 4:
+        return None
+    return (digits if len(digits) >= 5 else core), " ".join(str(value).split())
+
+
+def _sale_facts(file: FileFacts) -> _SaleFacts:
+    out = _SaleFacts()
+    for doc in file.documents:
+        if doc.doc_type in _BOOKING_DOCUMENTS:
+            for value in _strings(doc.fields.get("booking_reference_number", [])):
+                found = _otf_key(value)
+                if found:
+                    out.otfs.setdefault(*found)
+        if doc.doc_type in _SALE_VEHICLE_DOCUMENTS:
+            for value in _strings(doc.fields.get("chassis_number", []) + doc.fields.get("vin_number", [])):
+                key = _vehicle_key(value)
+                if key:
+                    out.serials.setdefault(key[-_SERIAL_LENGTH:], set()).add(doc.document_id)
+    if not _CARRIED_NAME.search(file.file_name):
+        stem, number = file_stem(file.file_name), name_number(file.file_name, file.uploaded_at)
+        if stem and number:
+            out.name = (stem, number)
+    return out
+
+
+@dataclass
+class _Sale:
+    """The files of one sale, and what they give together."""
+    files: list[FileFacts]
+    otfs: dict[str, str]            # as compared -> as printed
+    names: dict[str, set[str]]      # customer name in the file names -> the numbers after it
+    chassis: str | None             # a serial read on two documents at least
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.chassis and (self.otfs or self.names))
+
+    def told_apart_from(self, other: _Sale) -> str | None:
+        """What says the two are two sales, as each is written: both by a booking number, or
+        both by a number the PC wrote after the same customer's name. None when the two are
+        not named in the same way (a booking number on one, a file number on the other):
+        nothing compares them."""
+        if self.otfs and other.otfs:
+            return "booking number"
+        if set(self.names) & set(other.names):
+            return "file number"
+        return None
+
+    def shown(self, how: str, other: _Sale) -> str:
+        if how == "booking number":
+            return next(iter(self.otfs.values()))
+        return min(self.names[min(set(self.names) & set(other.names))])
+
+
+def _sales(files: list[FileFacts]) -> list[_Sale]:
+    """The files joined into sales by what they share -- the same booking number, the same
+    chassis serial on any paper, the same number after the same customer's name -- in upload
+    order of each sale's first file."""
+    ordered = sorted(files, key=lambda f: (f.uploaded_at, f.batch_id))
+    facts = {f.batch_id: _sale_facts(f) for f in ordered}
+    parent = {f.batch_id: f.batch_id for f in ordered}
+
+    def find(batch_id: str) -> str:
+        while parent[batch_id] != batch_id:
+            parent[batch_id] = parent[parent[batch_id]]
+            batch_id = parent[batch_id]
+        return batch_id
+
+    seen: dict[tuple[str, Any], str] = {}
+    for f in ordered:
+        mine = facts[f.batch_id]
+        keys: list[tuple[str, Any]] = [("otf", k) for k in mine.otfs] + [("serial", k) for k in mine.serials]
+        if mine.name:
+            keys.append(("name", mine.name))
+        for key in keys:
+            if key in seen:
+                parent[find(f.batch_id)] = find(seen[key])
+            else:
+                seen[key] = f.batch_id
+    grouped: dict[str, list[FileFacts]] = {}
+    for f in ordered:
+        grouped.setdefault(find(f.batch_id), []).append(f)
+    out: list[_Sale] = []
+    for members in grouped.values():
+        otfs: dict[str, str] = {}
+        names: dict[str, set[str]] = {}
+        serials: dict[str, set[str]] = {}
+        for f in members:
+            mine = facts[f.batch_id]
+            otfs.update({k: v for k, v in mine.otfs.items() if k not in otfs})
+            if mine.name:
+                names.setdefault(mine.name[0], set()).add(mine.name[1])
+            for serial, documents in mine.serials.items():
+                serials.setdefault(serial, set()).update(documents)
+        confirmed = sorted((s for s, documents in serials.items() if len(documents) >= 2),
+                           key=lambda s: (-len(serials[s]), s))
+        out.append(_Sale(members, otfs, names, confirmed[0] if confirmed else None))
+    return out
+
+
+def other_bookings(files: list[FileFacts]) -> dict[str, dict[str, str]]:
+    """The files that are another sale of the same customer, uploaded into this booking
+    (pure). ``{batch_id: {"by", "number", "chassis", "homeNumber", "homeChassis"}}``.
+
+    One customer can have several bookings; then the booking (OTF) number differs (product
+    owner 2026-11-14), and so does the car. Files are joined into sales by what they share
+    (``_sales``). A sale is *complete* when its files give a chassis read on two documents at
+    least (one misread paper is not a second car: 100-odd bookings hold a chassis read two
+    ways) and say which sale they are of: a booking number on the booking form or docket, or
+    the number the PC wrote after the customer's name in the file's name (the invoice number,
+    usually: a delivery file often has no docket in it). Two complete sales told apart in the
+    same way -- two booking numbers, or two file numbers after one name -- are two bookings:
+    the one with the earliest file is this booking's, every file of the other leaves it. A
+    file that shares a number or a chassis with the booking's own sale, or that gives only
+    one of the two, stays.
+
+    Found live 2026-12-02 (ADI-BO-261202-015, -049, -051): one customer's delivery files, each
+    with its own car, were read on one journey; the later file's docket, PAN and GST
+    certificate replaced the first's, the receipts of all the sales counted as one, and the
+    customer's earlier booking of the second car was deleted as a duplicate of the mixed
+    journey."""
+    # Decided once every page is read: a page still being read may be what joins two files.
+    if any(f.busy for f in files):
+        return {}
+    complete = [sale for sale in _sales(files) if sale.complete]
+    if len(complete) < 2:
+        return {}
+    home, *others = complete
+    out: dict[str, dict[str, str]] = {}
+    for sale in others:
+        how = sale.told_apart_from(home)
+        if how is None:
+            continue
+        for f in sale.files:
+            out[f.batch_id] = {"by": how, "number": sale.shown(how, home), "chassis": str(sale.chassis),
+                               "homeNumber": home.shown(how, sale), "homeChassis": str(home.chassis)}
+    return out
+
+
+def _take_other_bookings_out(files: list[FileFacts], decisions: dict[str, FileDecision]) -> None:
+    """A file of the customer's other booking leaves this one, like another customer's file
+    (FOREIGN, reason OTHER_BOOKING); apply_file_identity then sends it to a booking of its
+    own. Only among the files kept so far: a file already another customer's stays so."""
+    kept = [f for f in files if decisions.get(f.batch_id) and decisions[f.batch_id].status == "BELONGS"]
+    for batch_id, sale in other_bookings(kept).items():
+        was = decisions[batch_id]
+        decisions[batch_id] = FileDecision(
+            batch_id, "FOREIGN", OTHER_BOOKING,
+            (f"The customer's other booking ({sale['by']} {sale['number']}, chassis ...{sale['chassis'][-5:]}), "
+             f"not this one ({sale['by']} {sale['homeNumber']}, chassis ...{sale['homeChassis'][-5:]}): "
+             "two sales were uploaded into one booking."),
+            was.person_name, was.masked_pan)
 
 
 def _checks(files: list[FileFacts], parties: list[Party], entities: _Entities,
@@ -855,7 +1081,7 @@ def load_files(connection: Connection, *, tenant_id: str, journey_id: UUID) -> t
               AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
             """
         ),
-        {"t": tenant_id, "j": journey_id, "fields": list(_IDENTITY_FIELDS)},
+        {"t": tenant_id, "j": journey_id, "fields": [*_IDENTITY_FIELDS, *_SALE_FIELDS]},
     ).mappings().all()
     documents: dict[tuple[str, str], DocumentFacts] = {}
     for r in facts:
@@ -1468,7 +1694,96 @@ def apply_file_identity(connection: Connection, *, tenant_id: str, journey_id: U
                         event_type="FILE_IDENTITY_APPLIED" if enforce else "FILE_IDENTITY_SWITCHED_OFF",
                         subject_type="JOURNEY", subject_id=str(journey_id),
                         details={"customer": decision.customer_name, "foreignFiles": target, **counts})
+    if enforce:
+        summary["other_booking_moves"] = plan_other_booking_moves(
+            connection, tenant_id=tenant_id, journey_id=journey_id, decision=decision)
     return summary
+
+
+OTHER_BOOKING_PLANNER = "p2-worker:other-booking"
+_OTHER_BOOKING_PLANNER = OTHER_BOOKING_PLANNER
+_OTHER_BOOKING_LABEL = "other-booking-"
+# A move still planned is asked for again by a later recompute, but not more often than this
+# (a job already waiting or running is never doubled).
+_MOVE_REASK_MINUTES = 30
+
+
+def other_booking_move_tag(tenant_id: str, journey_reference: str) -> str:
+    """The FILE_MOVE job the recompute asks for, for one booking."""
+    return f"{tenant_id}:{_OTHER_BOOKING_LABEL}{journey_reference}-commit"
+
+
+def is_other_booking_move_tag(tag: Any) -> bool:
+    """A FILE_MOVE job the recompute itself asked for (``other_booking_move_tag``). Such a job
+    carries out only the moves the recompute planned (uc03_file_move), and runs without a dry
+    run before it (uc03_p2_worker.dry_run_missing)."""
+    _, sep, label = str(tag or "").partition(":")
+    return bool(sep) and label.startswith(_OTHER_BOOKING_LABEL) and label.endswith("-commit")
+
+
+def plan_other_booking_moves(connection: Connection, *, tenant_id: str, journey_id: UUID,
+                             decision: JourneyDecision) -> int:
+    """A file of the customer's other booking, once taken out of this one, goes to a booking of
+    its own by itself (uc03_file_move, NEW_BOOKING): its move is planned here and the FILE_MOVE
+    job asked for, for this booking only. Another customer's file is still planned by the
+    operator after review; this one is the same customer's, read on the wrong booking, and
+    nothing is asked of the PC (product owner 2026-12-02). Planned once per file (the file's
+    row is unique), so a recompute plans nothing twice; the job is idempotent. The number of
+    moves planned now."""
+    batches = [b for b, d in decision.files.items() if d.status == "FOREIGN" and d.reason_code == OTHER_BOOKING]
+    if not batches:
+        return 0
+    planned = connection.execute(
+        text(
+            """
+            INSERT INTO auditcore.p2_file_moves (tenant_id, source_journey_id, source_batch_id, action,
+                                                 person_name, planned_by)
+            SELECT b.tenant_id, b.journey_id, b.batch_id, 'NEW_BOOKING', CAST(:name AS varchar), :by
+            FROM auditcore.p2_upload_batches b
+            WHERE b.tenant_id=:t AND b.journey_id=:j AND b.batch_id = ANY(CAST(:batches AS uuid[]))
+              AND b.identity_enforced_at_utc IS NOT NULL
+            ON CONFLICT (tenant_id, source_batch_id) DO NOTHING
+            RETURNING move_id
+            """
+        ),
+        {"t": tenant_id, "j": journey_id, "batches": batches, "by": _OTHER_BOOKING_PLANNER,
+         "name": decision.customer_name[:300] if decision.customer_name else None},
+    ).scalars().all()
+    # Asked for when a move was planned now -- and again, by a later recompute, while a move
+    # the recompute planned is still to be carried out (the job found the file not ready, or
+    # was refused or cut short): never while a job for the booking waits or runs, and not
+    # within _MOVE_REASK_MINUTES of the last one.
+    waiting = connection.execute(
+        text("SELECT count(*) FROM auditcore.p2_file_moves WHERE tenant_id=:t AND source_journey_id=:j "
+             "AND planned_by=:by AND status='PLANNED'"),
+        {"t": tenant_id, "j": journey_id, "by": _OTHER_BOOKING_PLANNER},
+    ).scalar_one()
+    if not waiting:
+        return 0
+    reference = connection.execute(
+        text("SELECT journey_reference FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+        {"t": tenant_id, "j": journey_id},
+    ).scalar_one_or_none()
+    if reference:
+        connection.execute(
+            text(
+                """
+                INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by)
+                SELECT 'FILE_MOVE', CAST(:tag AS varchar), CAST(:reports AS text[]), CAST(:by AS varchar)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM auditcore.p2_worker_jobs
+                    WHERE job_kind='FILE_MOVE' AND tag = CAST(:tag AS varchar)
+                      AND (status IN ('PENDING', 'RUNNING')
+                           OR requested_at_utc > now() - make_interval(mins => :reask)))
+                """
+            ),
+            {"tag": other_booking_move_tag(tenant_id, reference), "reports": [reference],
+             "by": _OTHER_BOOKING_PLANNER, "reask": 0 if planned else _MOVE_REASK_MINUTES},
+        )
+    if planned:
+        logger.info("p2_other_booking_move_planned", tenant_id=tenant_id, journey_id=str(journey_id),
+                    journey_reference=reference, files=len(planned))
+    return len(planned)
 
 
 def _shown_identity(row: dict[str, Any]) -> dict[str, Any]:

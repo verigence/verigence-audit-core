@@ -108,7 +108,11 @@ def run_same_sale_settle(engine: Engine, tag: str, reports: list[str]) -> dict[s
         alerts = connection.execute(
             text(
                 """
-                SELECT a.subject_journey_reference AS copy, k.journey_reference AS kept, a.outcome,
+                SELECT a.subject_journey_reference AS copy, k.journey_reference AS kept,
+                       -- 2026-12-03: an alert taken down because the two are the customer's two
+                       -- bookings (uc03_p2_same_file.two_bookings)
+                       CASE WHEN a.payload ? 'retiredReason' AND a.expires_at_utc <= now()
+                            THEN 'TWO_BOOKINGS' ELSE a.outcome END AS outcome,
                        a.payload ->> 'keptReason' AS kept_reason, a.payload -> 'carryDocuments' AS carry
                 FROM auditcore.p2_tenant_alerts a
                 LEFT JOIN auditcore.journeys k ON k.tenant_id = a.tenant_id AND k.journey_id = a.related_journey_id
@@ -134,7 +138,8 @@ def run_same_sale_settle(engine: Engine, tag: str, reports: list[str]) -> dict[s
         connection.close()
     result = {"commit": commit, "journeys": len(rows), "failed": failed, "pairs": pairs,
               "toDelete": sum(1 for p in pairs if p["outcome"] == "PENDING_DELETE"),
-              "kept": sum(1 for p in pairs if p["outcome"] != "PENDING_DELETE")}
+              "twoBookings": sum(1 for p in pairs if p["outcome"] == "TWO_BOOKINGS"),
+              "kept": sum(1 for p in pairs if p["outcome"] not in ("PENDING_DELETE", "TWO_BOOKINGS"))}
     logger.info("same_sale_settle_finished", tag=tag, journeys=len(rows), failed=failed,
                 to_delete=result["toDelete"], kept=result["kept"])
     return result

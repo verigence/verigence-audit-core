@@ -5,11 +5,17 @@ workbooks, with the October 2026 book's model spellings and source-sheet names.
 Usage: python tools/mahindra_consolidate_price_list.py PVCV.xlsx EV.xlsx PREVIOUS_CONSOLIDATED.xlsx OUT.xlsx
 
 Every row must reconcile (components + registration = on-road, both bases) or it stops.
-Built for November 2026 (4 Nov list); a new dealer tab must be added to SHEETS."""
-import re, sys, json
+Built for November 2026 (4 Nov list); December 2026 (1 Dec list) added the "XUV3XO CNG"
+tab. A new dealer tab must be added to SHEETS; a mapped tab a month no longer prints is
+simply absent (the ingest keeps its vehicles at the previous book's figure, not on sale).
+The notes' effective date and sources are read from the workbooks themselves."""
+import json
+import os
+import re
+import sys
 from decimal import Decimal
-from openpyxl import load_workbook, Workbook
 
+from openpyxl import Workbook, load_workbook
 
 PVCV, EV, OCT, OUT = sys.argv[1:5]
 
@@ -28,6 +34,7 @@ SHEETS = {
     "PICK UP": ("PICK UP", "CV", "PICK UP"),
     "XUV400": ("XUV400", "BEV", "XUV400"),
     "XUV3XO D)": ("XUV3XO (D)", "PV", "XUV 3XO"),
+    "XUV3XO CNG": ("XUV3XO CNG", "PV", "XUV 3XO"),  # first printed in December 2026
     "XUV3XO PM": ("XUV3XO PM", "PV", "XUV 3XO"),
     "SCORPIO CLASSIC": ("SCORPIO CLASSIC", "PV", "SCORPIO"),
     "THAR ROXX D": ("THAR ROXX D", "PV", "THAR ROXX"),
@@ -77,6 +84,7 @@ for r in oct_rows[1:]:
         oct_attr[(r[2].upper(), txt(r[3]).upper())] = r[4:9]
 
 out_rows, report = [], {"sheets": {}, "skipped": sorted(SKIPPED), "dropped_dupes": 0}
+wef_by_sheet: dict[str, str] = {}
 for path in (PVCV, EV):
     wb = load_workbook(path, data_only=True, read_only=True)
     for ws in wb.worksheets:
@@ -85,6 +93,12 @@ for path in (PVCV, EV):
             raise SystemExit(f"unmapped sheet {ws.title!r}")
         src, cat, model = SHEETS[ws.title]
         rows = [list(r)[:40] for r in ws.iter_rows(values_only=True)]
+        for r in rows[:6]:
+            m_wef = next((re.search(r"w\.?e\.?f\.?\s*(?:Dt\.?)?\s*(\d{1,2}\.\d{1,2}\.\d{4})", txt(c), re.IGNORECASE)
+                          for c in r if txt(c) and re.search(r"w\.?e\.?f", txt(c), re.IGNORECASE)), None)
+            if m_wef:
+                wef_by_sheet[ws.title] = m_wef.group(1)
+                break
         h = next(i for i, r in enumerate(rows) if any(txt(c) and "EX-SHOWROOM" in txt(c).upper() for c in r))
         sub = rows[h + 1]
         letters = next(i for i in range(h, h + 4) if sum(1 for c in rows[i] if txt(c) and re.match(r"^\([A-Z]\)", txt(c))) >= 3)
@@ -141,6 +155,14 @@ for path in (PVCV, EV):
             n += 1
         report["sheets"][ws.title] = n
 
+wefs = sorted(set(wef_by_sheet.values()), key=lambda d: tuple(reversed(d.split("."))))
+if not wefs:
+    raise SystemExit("no w.e.f. date on any tab")
+effective_note = (f"Every tab is marked w.e.f. {wefs[0]}; the book is loaded effective {wefs[-1]}." if len(wefs) == 1 else
+                  "Tabs are marked w.e.f. " + ", ".join(f"{d} ({', '.join(t for t, w in wef_by_sheet.items() if w == d)})" for d in wefs)
+                  + f"; the book is loaded effective {wefs[-1]}.")
+report["wef"] = wef_by_sheet
+
 wb = Workbook(); ws = wb.active; ws.title = "Price List"
 ws.append(list(oct_rows[0]))
 for i, r in enumerate(out_rows, 1):
@@ -153,8 +175,10 @@ notes = [
     ("Zero cells", "Component not charged on that sheet — BEV sheets bundle RSA and warranty into Essential Accessories, so those columns read 0."),
     ("XUV400", "Sits in the PV/CV source file but is battery-electric, so it is classified BEV here."),
     ("Model names", "Spelt as in the October consolidated book so each vehicle keeps its identity; the old-series SCORPIO N D sheet as September's \"SCORPIO N\"."),
-    ("Effective date", "PV & CV tabs are all marked w.e.f. 04.11.2026. The EV workbook's BE 6 / BE 6 SPORTEQ / XEV 9E / XEV 9S tabs read w.e.f. 02.11.2026 and its XUV 3XO EV tabs 04.11.2026; the whole book is loaded effective 04.11.2026 as instructed."),
-    ("Source", "PV & CV Price List Nov'26.xlsx and EV Price List Nov'26.xlsx. Source Sheet column traces every row to its tab. The EV workbook's 'xuv3XO EV pkl' tab (Panikoili outlet) is not carried; the Cuttack tab 'xuv3XO EVctc' is, as in October."),
+    ("Effective date", effective_note),
+    ("Source", (f"{os.path.basename(PVCV)} and {os.path.basename(EV)}. Source Sheet column traces every row to its tab. "
+                "The EV workbook's 'xuv3XO EV pkl' tab (Panikoili outlet) is not carried; the Cuttack tab 'xuv3XO EVctc' "
+                "is, as in October.")),
     ("Terms & conditions", "Not carried over — refer to the individual source sheets for booking amount, insurance, permit and jurisdiction clauses."),
 ]
 for k, v in notes:

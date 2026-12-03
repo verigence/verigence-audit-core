@@ -162,8 +162,11 @@ def _billing_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     invoices counted on it added up into one entry (2026-10-31): two accessory
     invoices are two bills that together make the line, not two documents
     that disagree (the Deal adds them the same way)."""
+    # A statement's discount total several lines make up together ("total") is not this
+    # line's figure (2026-11-29: UTK-PP-261023-008's NDC Rs 25,000 beside the invoice's
+    # Rs 17,999.72 and Rs 7,000 read "the documents print different figures").
     printed = [s for s in sources if s.get("documentType") in _BILLING_DOCUMENTS and dec(s.get("amount")) is not None
-               and s.get("counted") is not False]
+               and s.get("counted") is not False and not s.get("total")]
     bills = [s for s in printed if s.get("documentType") in _INVOICE_DOCUMENTS]
     if len(bills) < 2:
         return printed
@@ -384,19 +387,54 @@ def conclude_benefit(row: dict[str, Any], *, unknown_results: frozenset[str]) ->
         out.update(conclusion=UNSUPPORTED, rule="AS-05", impact=COMPANY,
                    reason=f"Given, but the {proof.get('document') or 'proof document'} is not on file.")
         return out
-    if entitled is None or eligibility in unknown_results:
+    # Given against its entitlement: the Deal's one judgment of the line
+    # (uc03_discount_given, product owner 2026-11-29). Until then this page compared
+    # the two figures on its own and said "Given more than entitled" of lines the
+    # Excess Discount list judged otherwise (entitlement unknown, an NDC that does
+    # not add up, a higher grid tier with in-house insurance, the scheme's
+    # accessories charged and taken off).
+    del unknown_results  # the judgment knows them (uc03_discount_given.unknown_reason)
+    verdict = _line_verdict(row)
+    status = verdict.get("status") if verdict else None
+    reason = (verdict or {}).get("reason")
+    variance = dec((verdict or {}).get("variance"))
+    out["verdict"] = status
+    if variance is not None:
+        out["difference"] = money(variance)
+    reason = reason.rstrip(". ") if reason else reason
+    if status == "OVER_ENTITLEMENT":
+        out.update(conclusion=EXCEPTION, rule="AS-04", impact=COMPANY,
+                   reason="Given more than entitled" + (f": {reason}." if reason else "."))
+    elif status == "UNDER_ENTITLEMENT":
+        out.update(conclusion=EXCEPTION, rule="AS-04", impact=CUSTOMER, reason="Given less than entitled.")
+    elif status == "WITHIN":
+        out.update(conclusion=OK, rule="AS-04", reason=(reason[:1].upper() + reason[1:] + ".") if reason else None)
+    elif status == "ENTITLEMENT_UNKNOWN":
         out.update(conclusion=CANNOT, rule="AS-04",
-                   reason="The entitlement is not known (" + str(eligibility or "no scheme or policy on record")
-                   .replace("_", " ").lower() + ").")
-        return out
-    diff = given - entitled
-    out["difference"] = money(diff)
-    if abs(diff) <= TOLERANCE:
-        out.update(conclusion=OK, rule="AS-04")
+                   reason="The entitlement is not known" + (f": {reason}." if reason else "."))
+    elif status == "OVER_UNLESS_INHOUSE":
+        out.update(conclusion=CANNOT, rule="AS-04",
+                   reason=f"Above the grid tier it was judged at; {reason}." if reason else "Above its grid tier.")
+    elif status == "READING_IN_DOUBT":
+        out.update(conclusion=CANNOT, rule="AS-04",
+                   reason=f"Above its entitlement, not confirmed: {reason}." if reason else "Above its entitlement, not confirmed.")
     else:
-        out.update(conclusion=EXCEPTION, rule="AS-04", impact=COMPANY if diff > 0 else CUSTOMER,
-                   reason="Given more than entitled." if diff > 0 else "Given less than entitled.")
+        out.update(conclusion=CANNOT, rule="AS-04",
+                   reason="Not judged yet" + (f": {reason}." if reason else "."))
     return out
+
+
+def _line_verdict(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The line's judgment as the Deal stamped it; for a row not built by the
+    Deal, the same judgment made on the row alone."""
+    stamped = row.get("verdict")
+    if isinstance(stamped, dict):
+        return stamped
+    from audit_core import uc03_discount_given as dg
+
+    # A row with no "current" is not the Deal's: what it bills is what it gives.
+    items = dg.assess([row if "current" in row else {**row, "current": row.get("billed")}])
+    return dg.verdict_of(items[0]) if items else None
 
 
 def conclude_product(charge: dict[str, Any], *, on_file: set[str], taken: bool | None) -> dict[str, Any]:

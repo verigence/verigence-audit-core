@@ -36,6 +36,7 @@ from uuid import UUID, uuid4
 import structlog
 from sqlalchemy import Connection, text
 
+from audit_core.shared_reads import shared
 from audit_core.task_closure_roles import can_close_as, roles_closable_by
 from audit_core.uc03_p2_object_keys import IST
 from audit_core.uc03_p2_runtime import claim_scheduled_run
@@ -154,7 +155,16 @@ def known_names(connection: Connection, *, tenant_id: str) -> dict[str, str]:
     """The best known display name of each person of the Project: the name in
     Security (copied by the worker, 2026-10-27), else the name the app last
     reported for them, else the name on what they did (journeys, gate passes,
-    tasks)."""
+    tasks).
+
+    Shared for a short while (shared_reads, 3 Dec 2026): every tracker, task list, report and
+    duty screen asks for it, 4,068 times in under five hours that morning, and each time it
+    read every Journey, gate pass and task of the Project for the names on them (71 MB of pages
+    a call). Each caller gets its own copy."""
+    return dict(shared(("known-names", tenant_id), lambda: _known_names(connection, tenant_id=tenant_id)))
+
+
+def _known_names(connection: Connection, *, tenant_id: str) -> dict[str, str]:
     rows = connection.execute(
         text("""
             SELECT actor_id, display_name, 0 AS rank FROM auditcore.people_names

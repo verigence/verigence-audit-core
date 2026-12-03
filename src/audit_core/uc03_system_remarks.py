@@ -77,8 +77,7 @@ def _deal_remarks(connection: Connection, *, tenant_id: str, journey_id: UUID) -
         remarks.append(_remark("NOT_TAKEN", f"{product} not taken",
                                f"No bill on file charges the {product}{priced}: the customer did not take it, "
                                "so it is not counted as an undercharge.", "Deal"))
-    remarks.extend(scheme_availed_remarks(facts.sheet.get("discounts") or [],
-                                          getattr(facts, "ndc_in_doubt", None)))
+    remarks.extend(scheme_availed_remarks(facts.sheet, getattr(facts, "ndc_in_doubt", None)))
     third_party = third_party_accessories_remark(ndc_charges(connection, tenant_id=tenant_id,
                                                              journey_id=journey_id)[0])
     if third_party is not None:
@@ -110,20 +109,19 @@ def third_party_accessories_remark(ndc: dict[str, Decimal] | None) -> dict[str, 
                    "line under accessories on the Deal.", "Deal")
 
 
-def scheme_availed_remarks(discounts: list[dict[str, Any]], in_doubt: dict[str, str] | None = None
+def scheme_availed_remarks(view: dict[str, Any], in_doubt: dict[str, str] | None = None
                            ) -> list[dict[str, Any]]:
-    """The consumer scheme availed on the deal (product owner 2026-11-21,
-    decision 1: "if it is as per the consumer grid ... it is captured
-    accordingly; we need to capture scheme availed in the system remarks").
-    One remark when the consumer offer given is within the scheme's package
-    (its cash, plus the in-kind accessories / 4th-year warranty taken as cash
-    or taken off on the NDC). A consumer offer above the package is the
-    excess discount check's, not a remark."""
+    """The consumer scheme availed on the deal (product owner 2026-11-21: "we
+    need to capture scheme availed in the system remarks"). One remark when the
+    consumer offer given is within the scheme: its cash, plus the accessories /
+    free warranty the deal charges for and takes off in kind. Cash above the
+    scheme's cash offer is the excess discount check's, not a remark (product
+    owner 2026-11-29). ``view`` is the Deal."""
     from audit_core import uc03_discount_given as dg
     from audit_core.uc03_p2_audit_rules import _rupees, scheme_availed_text
 
     out: list[dict[str, Any]] = []
-    for item in dg.assess(discounts, in_doubt):
+    for item in dg.assess_view(view, in_doubt):
         row = item["row"]
         if row.get("key") != dg.CASH_KEY or item["status"] not in ("WITHIN", dg.UNDER):
             continue

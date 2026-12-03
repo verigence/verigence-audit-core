@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 import random
-from datetime import date
+from datetime import UTC, date, datetime
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from test_uc03_create_booking import uc03_create_booking_setup  # noqa: F401  (fixture)
@@ -232,7 +233,9 @@ def test_counts_with_breakdown_answer_as_before(uc03_create_booking_setup):  # n
                      "VALUES (:t, :j, 'f.pdf', 1, :k, :a, 'FAILED')"),
                 {"t": tenant, "j": journey_id, "k": f"k/{uuid4()}", "a": setup["actor_id"]})
 
-        for month, basis in ((None, None), ("2026-11", None), ("2026-11", "business")):
+        # the month the journeys above were made in (a fixed "2026-11" found none from 1 Dec 2026)
+        this_month = datetime.now(UTC).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m")
+        for month, basis in ((None, None), (this_month, None), (this_month, "business")):
             params = {"tenant_id": tenant, "actor_id": setup["actor_id"], **scope_params(search=None),
                       "month": month, "month_basis": basis, "date_floor": date(1900, 1, 1),
                       "timezone": "Asia/Kolkata"}

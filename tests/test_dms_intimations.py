@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -81,11 +81,33 @@ def setup():
         delete_tenant_data(engine, journey.tenant_id)
 
 
-def _today() -> date:
-    """Today as the Project counts it (its time zone, Asia/Kolkata here), the day the DMS code
-    works by (uc03_p2_dms_dumps._today). Not the database's CURRENT_DATE: that is the UTC day,
-    one day behind from 00:00 to 05:30 IST, when a report "for today" then found no dump."""
+def _real_today() -> date:
+    """Today as the Project counts it (its time zone, Asia/Kolkata here). Not the database's
+    CURRENT_DATE: that is the UTC day, one day behind from 00:00 to 05:30 IST."""
     return datetime.now(UTC).astimezone(ZoneInfo("Asia/Kolkata")).date()
+
+
+def _today() -> date:
+    """The day these tests run as. In a month's first days the dumps here (filed under the month
+    of two days back) would date their rows outside their own period -- every test failed on
+    1 Dec 2026 -- so then the tests run as the last day of the month before."""
+    today = _real_today()
+    return today if today.day >= 4 else today.replace(day=1) - timedelta(days=1)
+
+
+@pytest.fixture(autouse=True)
+def pinned_clock(monkeypatch):
+    """The DMS code's own clock pinned to the tests' day, in every module that reads it."""
+    import audit_core.uc03_p2_dates as dates_module
+
+    day = _today()
+    for module in ("uc03_p2_dms_dumps", "uc03_p2_dms_intimations", "uc03_p2_dms_reports",
+                   "uc03_p2_dms_outlet_report", "uc03_p2_dms_field_sync", "uc03_p2_delivery_dates"):
+        loaded = __import__(f"audit_core.{module}", fromlist=["_today"])
+        if hasattr(loaded, "_today"):
+            monkeypatch.setattr(loaded, "_today", lambda *_args, **_kwargs: day)
+    monkeypatch.setattr(dates_module, "programme_today", lambda *_args, **_kwargs: day)
+    return day
 
 
 def _dump(s, kind: str, rows: list[dict], back: int = 0) -> str:
@@ -485,6 +507,53 @@ def test_the_dms_replay_reads_only_and_names_rows_without_personal_details(setup
     text_ = report.read_text()
     assert "1 row(s) come out differently" in text_ and "MATCHED · BOOKING_NUMBER" in text_
     assert "Replay Person" not in text_ and "9000000055" not in text_
+
+
+def test_the_dms_replay_reads_a_dealership_once_for_all_its_dumps(setup, tmp_path, monkeypatch) -> None:
+    """Found live 3 Dec 2026: the replay read the dealership's every Journey and value again
+    for each dump -- about 95 such reads a pull request, 2.8 GB of pages each on the live
+    database. One read serves all the dumps of a dealership, and each dump comes out as it
+    does when it reads for itself."""
+    import importlib.util
+    import json as _json
+    import os
+
+    s = setup
+    add_read_value(s.journey, field_key="booking_reference_number", value="B-55500021")
+    first = _dump(s, m.BOOKING, [{"booking_number": "B-55500021", "name": "Replay Person", "mobile": "9000000056"}])
+    second = _dump(s, m.BOOKING, [{"booking_number": "B-55500021", "name": "Replay Person", "mobile": "9000000056"},
+                                  {"booking_number": "B-55500099", "name": "Someone Else", "mobile": "9000000057"}],
+                   back=1)
+    spec = importlib.util.spec_from_file_location(
+        "dms_replay", os.path.join(os.path.dirname(__file__), "..", "tools", "dms_replay.py"))
+    replay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(replay)
+    monkeypatch.setenv("FIGURES_DATABASE_URL", str(s.journey.engine.url.render_as_string(hide_password=False)))
+    reads: list[str] = []
+    build = dumps.build_index
+
+    def counted(connection, *, tenant_id, dealer_id):
+        reads.append(str(dealer_id))
+        return build(connection, tenant_id=tenant_id, dealer_id=dealer_id)
+
+    monkeypatch.setattr(dumps, "build_index", counted)
+    shared = tmp_path / "shared.json"
+    assert replay.main(["capture", "--tenant", s.journey.tenant_id, "--out", str(shared)]) == 0
+    captured = _json.loads(shared.read_text())["dumps"]
+    assert {first, second} <= set(captured)
+    assert reads == [str(s.journey.dealer_id)]  # once, however many dumps the dealership has
+    # Each dump on its own (reading the dealership for itself) gives the same rows.
+    monkeypatch.setattr(dumps, "build_index", build)
+    with s.journey.engine.begin() as connection:
+        set_tenant_context(connection, s.journey.tenant_id)
+        refs = dict(connection.execute(text(
+            "SELECT CAST(journey_id AS text), journey_reference FROM auditcore.journeys WHERE tenant_id = :t"),
+            {"t": s.journey.tenant_id}).all())
+        for dump_id in (first, second):
+            plan = dumps.plan_dump(connection, tenant_id=s.journey.tenant_id, dump_id=dump_id)
+            alone = {str(u["n"]): [u["o"], u["b"], refs.get(u["j"] or "", u["j"]), u["dt"]] for u in plan.updates}
+            assert captured[dump_id]["rows"] == alone
+    assert captured[first]["rows"]["1"][0] == "MATCHED"
 
 
 def test_each_pc_against_the_dms_month_shared_locations_count_for_every_pc(setup) -> None:

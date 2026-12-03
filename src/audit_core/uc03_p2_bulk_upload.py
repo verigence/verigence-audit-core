@@ -23,6 +23,10 @@ What happens to each file (job BULK_UPLOAD, then BULK_SETTLE)
        file it is (uc03_p2_file_identity.file_stem; a generic name is a group
        of its own), and each group is read on a journey of its own at the
        outlet, started for the PC as their New booking would be (READING).
+       One customer's files whose names carry different numbers (the invoice
+       or booking number of each sale: "...-3518.pdf", "...-3834.pdf") are a
+       group each: two vehicles are never read on one journey (2026-12-02,
+       ``group_key``).
     3. Once every page of that journey is read (BULK_SETTLE, requested from
        the journey's rule run): when an open booking of the same outlet has
        the same customer -- PAN and/or Aadhaar, one read on both and never
@@ -36,6 +40,14 @@ What happens to each file (job BULK_UPLOAD, then BULK_SETTLE)
     otherwise alert the whole Project about a file the PC was told to drop).
 
 Read-only for the PC after submit; every file says where it went.
+
+An open drop is what the screen works from (product owner 2026-11-28, "these are very normal
+scenarios ... make it stable": 16 files picked on a weak connection, none reached storage, the
+page reopened, the drop left "Not submitted" with no way on). The list says of each file
+whether it is in storage (``uploaded``), which open drop today's upload goes on with
+(``continues``), and how many of its files are in storage (``uploadedCount``); an open drop is
+submitted with what it holds or DISCARDED by its PC (not listed, no notification, its files'
+storage names freed for the same files to be uploaded again).
 
 A drop taken from the Project's Google Drive (uc03_p2_drive_intake, 2026-11-12)
     is the same drop, made for the outlet's PC without the PC. Its files say more than
@@ -88,6 +100,9 @@ _WAITING_UNITS = (
     "CLASSIFYING", "EXTRACTING", "SYNCING_TO_AUDIT_CORE", "RETRY_WAIT",
 )
 _IN_FLIGHT_BATCHES = ("AWAITING_UPLOAD", "UPLOADED", "SPLITTING")
+# A file of several pages whose pages are classified but not yet put together into documents:
+# the documents read once as a whole (the booking form among them) are not read yet.
+_GROUPING_PENDING = ("PENDING", "GROUPING")
 _SETTLED_OUTCOMES = ("EXACT_DUPLICATE", "NEW_BOOKING", "ADDED_TO_BOOKING", "KEPT_FOR_REVIEW", "FAILED", "REPLACED")
 
 
@@ -203,12 +218,45 @@ def _close_files_not_uploaded(connection: Connection, tenant_id: str, bulk_id: U
     )
 
 
-def group_key(filename: str, file_id: str) -> str:
-    """Files whose names say they are one customer's are read together."""
+def name_number(filename: str, today: datetime | None = None) -> str | None:
+    """The number a PC writes in a file's name to say which sale it is of
+    (uc03_p2_file_identity.name_number)."""
+    from audit_core.uc03_p2_file_identity import name_number as number
+
+    return number(filename, today)
+
+
+def sale_numbers(filenames: Any, today: datetime | None = None) -> dict[str, set[str]]:
+    """Per customer name (file_stem), the different numbers the drop's file names carry."""
+    from audit_core.uc03_p2_file_identity import file_stem
+
+    out: dict[str, set[str]] = {}
+    for filename in filenames:
+        stem, number = file_stem(filename), name_number(filename, today)
+        if stem and number:
+            out.setdefault(stem, set()).add(number)
+    return out
+
+
+def group_key(filename: str, file_id: str, numbers: dict[str, set[str]] | None = None,
+              today: datetime | None = None) -> str:
+    """Files whose names say they are one customer's are read together -- unless the names
+    carry different numbers (``numbers``: sale_numbers of the whole drop). One customer buying
+    two vehicles has two files, "ASHA TRAVELS-3518.pdf" and "...-3834.pdf" (the two
+    invoice numbers): each is read on a journey of its own, and a file of that customer with
+    no number in its name on a third (2026-12-02: ADI-BO-261202-015 held both vehicles, the
+    second file's booking docket replaced the first's, and the customer's earlier booking was
+    then deleted as a duplicate of the mixed journey). Where the customer's files carry one
+    number or none, they are one group as before."""
     from audit_core.uc03_p2_file_identity import file_stem
 
     stem = file_stem(filename)
-    return f"stem:{stem}" if stem else f"file:{file_id}"
+    if not stem:
+        return f"file:{file_id}"
+    if numbers and len(numbers.get(stem, ())) > 1:
+        number = name_number(filename, today)
+        return f"stem:{stem}#{number}" if number else f"stem:{stem}"
+    return f"stem:{stem}"
 
 
 # --------------------------------------------------------------------------- API
@@ -245,6 +293,14 @@ def _bulk(connection: Connection, tenant_id: str, bulk_id: UUID, actor_id: str) 
     return dict(row)
 
 
+def _require_open(bulk: dict[str, Any]) -> None:
+    """Files are added to, and submitted from, an open drop only."""
+    if bulk["status"] == "DISCARDED":
+        raise HTTPException(status_code=409, detail="This bulk upload was discarded. Start a new one.")
+    if bulk["status"] != "OPEN":
+        raise HTTPException(status_code=409, detail="This bulk upload is already submitted.")
+
+
 def _public_file(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "fileId": str(row["file_id"]), "filename": row["original_filename"], "sizeBytes": int(row["size_bytes"] or 0),
@@ -255,10 +311,14 @@ def _public_file(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _public_bulk(row: dict[str, Any], files: list[dict[str, Any]]) -> dict[str, Any]:
+def _public_bulk(row: dict[str, Any], files: list[dict[str, Any]], *, continues: bool = False) -> dict[str, Any]:
+    """``uploadedCount``: its files in storage. ``continues``: the open drop a new upload for
+    its outlet goes on with today (the one ``create_bulk_upload`` reuses)."""
     return {
         "bulkId": str(row["bulk_id"]), "outletId": str(row["outlet_id"]), "dealerId": str(row["dealer_id"]),
         "status": row["status"], "folder": row["folder"], "fileCount": int(row["file_count"] or 0),
+        "source": row.get("source") or "WEB", "continues": continues,
+        "uploadedCount": sum(1 for f in files if f["upload_status"] == "UPLOADED"),
         "summary": dict(row["summary"] or {}),
         "createdAtUtc": row["created_at_utc"].isoformat() if row["created_at_utc"] else None,
         "submittedAtUtc": row["submitted_at_utc"].isoformat() if row["submitted_at_utc"] else None,
@@ -328,8 +388,7 @@ def add_bulk_files(
     authorize_p2(connection, tenant_id=tenant_id, journey_id=None, human_principal=principal,
                  authorization_client=client, permission_key=_UPDATE)
     bulk = _bulk(connection, tenant_id, bulk_id, principal.subject)
-    if bulk["status"] != "OPEN":
-        raise HTTPException(status_code=409, detail="This bulk upload is already submitted.")
+    _require_open(bulk)
     count = connection.execute(
         text("SELECT count(*) FROM auditcore.p2_bulk_files WHERE tenant_id=:t AND bulk_id=:b"),
         {"t": tenant_id, "b": bulk_id},
@@ -430,8 +489,7 @@ def submit_bulk_upload(
     authorize_p2(connection, tenant_id=tenant_id, journey_id=None, human_principal=principal,
                  authorization_client=client, permission_key=_UPDATE)
     bulk = _bulk(connection, tenant_id, bulk_id, principal.subject)
-    if bulk["status"] != "OPEN":
-        raise HTTPException(status_code=409, detail="This bulk upload is already submitted.")
+    _require_open(bulk)
     uploaded = connection.execute(
         text("SELECT count(*) FROM auditcore.p2_bulk_files WHERE tenant_id=:t AND bulk_id=:b "
              "AND upload_status='UPLOADED'"), {"t": tenant_id, "b": bulk_id},
@@ -449,6 +507,41 @@ def submit_bulk_upload(
     return _public_bulk(dict(row), _files(connection, tenant_id, [bulk_id])[str(bulk_id)])
 
 
+@router.post("/bulk-uploads/{bulk_id}/discard")
+def discard_bulk_upload(
+    tenant_id: str,
+    bulk_id: UUID,
+    principal: Annotated[HumanPrincipal, Depends(get_human_principal)],
+    client: Annotated[SecurityAuthorizationClient, Depends(get_security_authorization_client)],
+    connection: Annotated[Connection, Depends(get_connection)],
+) -> dict[str, Any]:
+    """Drop an open drop that was never submitted: it is no longer listed and nothing of it is
+    processed. Its files' storage names are freed, so the same files uploaded again keep their
+    own names (no " (2)"); a file that did reach storage stays there until one of the same name
+    is uploaded that day. Asked twice, it answers the same."""
+    authorize_p2(connection, tenant_id=tenant_id, journey_id=None, human_principal=principal,
+                 authorization_client=client, permission_key=_UPDATE)
+    bulk = _bulk(connection, tenant_id, bulk_id, principal.subject)
+    if bulk["status"] == "DISCARDED":
+        return {"bulkId": str(bulk_id), "status": "DISCARDED"}
+    if bulk["status"] != "OPEN":
+        raise HTTPException(status_code=409, detail="This bulk upload is already submitted.")
+    if (bulk.get("source") or "WEB") != "WEB":
+        raise HTTPException(status_code=409, detail="A Google Drive upload is closed by its own run.")
+    connection.execute(
+        text("UPDATE auditcore.p2_bulk_files SET object_key = left('discarded/' || file_id::text || '/' || "
+             "object_key, 1024), updated_at_utc=now() WHERE tenant_id=:t AND bulk_id=:b"),
+        {"t": tenant_id, "b": bulk_id},
+    )
+    connection.execute(
+        text("UPDATE auditcore.p2_bulk_uploads SET status='DISCARDED', updated_at_utc=now() "
+             "WHERE tenant_id=:t AND bulk_id=:b"),
+        {"t": tenant_id, "b": bulk_id},
+    )
+    logger.info("p2_bulk_upload_discarded", tenant_id=tenant_id, bulk_id=str(bulk_id), by=principal.subject)
+    return {"bulkId": str(bulk_id), "status": "DISCARDED"}
+
+
 @router.get("/bulk-uploads")
 def list_bulk_uploads(
     tenant_id: str,
@@ -463,14 +556,26 @@ def list_bulk_uploads(
                  authorization_client=client, permission_key=_READ)
     rows = [dict(r) for r in connection.execute(
         text("SELECT * FROM auditcore.p2_bulk_uploads WHERE tenant_id=:t AND uploaded_by_actor_id=:a "
-             "ORDER BY created_at_utc DESC LIMIT :n"),
+             "AND status <> 'DISCARDED' ORDER BY created_at_utc DESC LIMIT :n"),
         {"t": tenant_id, "a": principal.subject, "n": limit},
     ).mappings().all()]
     files = _files(connection, tenant_id, [r["bulk_id"] for r in rows])
     pc_outlets = [o for o in scope_outlets(connection, tenant_id, principal.subject)
                   if "PC" in {str(r).upper() for r in o.get("roles") or []}]
+    # The open drop of each outlet that today's upload goes on with: the newest one in today's
+    # folder, as create_bulk_upload reuses it.
+    today = {str(o["outlet_id"]): bulk_folder(tenant_id, o["dealer_name"], o["outlet_name"]) for o in pc_outlets}
+    continued: set[str] = set()
+    continues: set[str] = set()
+    for r in rows:  # newest first
+        outlet = str(r["outlet_id"])
+        if (r["status"] == "OPEN" and (r.get("source") or "WEB") == "WEB" and outlet not in continued
+                and today.get(outlet) == r["folder"]):
+            continued.add(outlet)
+            continues.add(str(r["bulk_id"]))
     return {
-        "items": [_public_bulk(r, files[str(r["bulk_id"])]) for r in rows],
+        "items": [_public_bulk(r, files[str(r["bulk_id"])], continues=str(r["bulk_id"]) in continues)
+                  for r in rows],
         "inProgress": sum(1 for r in rows if r["status"] in ("SUBMITTED", "PROCESSING")),
         "multiOutlet": len(pc_outlets) > 1,
     }
@@ -584,6 +689,16 @@ def _open_target(engine: Engine, tenant_id: str, journey_id: Any) -> dict[str, A
     return {"journey_id": me.journey_id, "journey_reference": me.reference}
 
 
+def _group_idempotency_key(bulk_id: Any, key: str) -> str:
+    """One journey per group of a drop. A key too long for the column is cut -- and then ends
+    with a digest of the whole key, so two groups whose keys differ only at the end (the
+    number of the sale) never share a journey."""
+    full = f"p2-bulk:{bulk_id}:{key}"
+    if len(full) <= 200:
+        return full
+    return f"{full[:159]}:{hashlib.sha256(full.encode()).hexdigest()[:40]}"
+
+
 def _journey_for_group(engine: Engine, tenant_id: str, bulk: dict[str, Any], key: str, names: list[str]) -> UUID:
     """The journey a group is read on: the PC's New booking at the outlet (idempotent per group)."""
     from audit_core.uc03_p2_api import start_p2_journey
@@ -593,7 +708,7 @@ def _journey_for_group(engine: Engine, tenant_id: str, bulk: dict[str, Any], key
         created = start_p2_journey(
             connection, tenant_id=tenant_id, actor_id=bulk["uploaded_by_actor_id"], outlet_id=bulk["outlet_id"],
             customer_name=None, created_by_name=bulk["uploaded_by_name"],
-            idempotency_key=f"p2-bulk:{bulk['bulk_id']}:{key}"[:200],
+            idempotency_key=_group_idempotency_key(bulk["bulk_id"], key),
             started_details={"startedBy": "BULK_UPLOAD", "bulkId": str(bulk["bulk_id"]), "files": names[:20]},
         )
     return UUID(created["journeyId"])
@@ -686,6 +801,14 @@ def run_bulk_upload(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
                  "AND upload_status='UPLOADED' ORDER BY created_at_utc, original_filename"),
             {"t": tenant_id, "b": bulk_id},
         ).mappings().all()]
+        # The numbers in the names of every file of the drop (not only those this run reads:
+        # a run after a restart groups the rest as the first run did). A Drive drop's files
+        # carry their customer folder as their group and are not regrouped by name.
+        numbers = sale_numbers(connection.execute(
+            text("SELECT original_filename FROM auditcore.p2_bulk_files WHERE tenant_id=:t AND bulk_id=:b "
+                 "AND upload_status='UPLOADED' AND (group_key IS NULL OR group_key LIKE 'stem:%')"),
+            {"t": tenant_id, "b": bulk_id},
+        ).scalars().all(), today=bulk.get("submitted_at_utc") or bulk.get("created_at_utc"))
     storage = get_p2_document_storage()
     groups: dict[str, list[dict[str, Any]]] = {}
     duplicates = direct = 0
@@ -711,7 +834,9 @@ def run_bulk_upload(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
                           detail=f"Added to {target['journey_reference']}: its customer's folder is this booking's")
                 direct += 1
                 continue
-            key = file.get("group_key") or group_key(file["original_filename"], str(file["file_id"]))
+            key = file.get("group_key") or group_key(
+                file["original_filename"], str(file["file_id"]), numbers,
+                today=bulk.get("submitted_at_utc") or bulk.get("created_at_utc"))
             _set_file(engine, tenant_id, file["file_id"], sha256=file["sha256"], group_key=key)
             groups.setdefault(key, []).append(file)
         except Exception as exc:
@@ -748,24 +873,35 @@ def run_bulk_upload(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
 
 
 def _still_reading(connection: Connection, tenant_id: str, journey_id: UUID) -> bool:
+    """Pages of the journey are still to be read: an upload not yet split, a page or document
+    on its way through Document Intelligence, or -- 3 Dec 2026 -- a file whose classified pages
+    are not yet put together into documents. Between the last page being classified and the
+    documents being made no page is "waiting", and the settle decided in that gap: for
+    ADI-BO-261203-005, -008 and -010 it ran 1 to 44 seconds before their pages were grouped and
+    over a minute before their booking number was read, found "no OTF in common" with the
+    customer's booking, and left them as bookings of their own; the same-file rule then deleted
+    the customer's earlier booking as the smaller copy instead of the file joining it."""
     return bool(connection.execute(
         text(
             """
             SELECT EXISTS (SELECT 1 FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND journey_id=:j
-                           AND batch_status = ANY(:flight))
+                           AND (batch_status = ANY(:flight)
+                                OR (grouping_status = ANY(:grouping) AND batch_status <> 'CANCELLED')))
                 OR EXISTS (SELECT 1 FROM auditcore.p2_document_queue WHERE tenant_id=:t AND journey_id=:j
                            AND queue_status = ANY(:waiting))
             """
         ),
-        {"t": tenant_id, "j": journey_id, "flight": list(_IN_FLIGHT_BATCHES), "waiting": list(_WAITING_UNITS)},
+        {"t": tenant_id, "j": journey_id, "flight": list(_IN_FLIGHT_BATCHES), "waiting": list(_WAITING_UNITS),
+         "grouping": list(_GROUPING_PENDING)},
     ).scalar_one())
 
 
-def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
-    """The open booking of the same outlet with the same customer as the journey read for the
-    drop -- PAN and/or Aadhaar (one read on both and never different), and the same model
-    when both are known -- the earliest when several; None when there is none or the
-    journey has no PAN / Aadhaar read."""
+def _open_bookings_of_customer(connection: Connection, *, tenant_id: str,
+                               journey_id: UUID) -> tuple[Any | None, list[Any]]:
+    """The journey read for the drop, and the open bookings of the same outlet with the same
+    customer -- PAN and/or Aadhaar (one read on both and never different), and the same model
+    when both are known -- earliest first. None and nothing when the journey has no PAN /
+    Aadhaar read."""
     from audit_core.uc03_p2_same_file import (
         _SAME_CUSTOMER_SQL,
         _identities,
@@ -776,7 +912,7 @@ def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
 
     me = _identities(connection, tenant_id=tenant_id, journey_ids=[journey_id]).get(journey_id)
     if me is None or not (me.pan or me.aadhaar):
-        return None
+        return me, []
     ids = [UUID(str(v)) for v in connection.execute(
         text(_SAME_CUSTOMER_SQL), {"tenant_id": tenant_id, "journey_id": journey_id, "pan": me.pan,
                                    "aadhaar": me.aadhaar, "mobile": None, "gstin": None, "dealer_id": None},
@@ -790,7 +926,34 @@ def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) ->
         # Another file of the drop still being read is joined only when it came first.
         and (o.journey_id not in busy or o.order_key < me.order_key)
     ]
-    return min(candidates, key=lambda o: o.order_key) if candidates else None
+    return me, sorted(candidates, key=lambda o: o.order_key)
+
+
+def find_booking(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
+    """The open booking of the customer at the outlet that the journey read for the drop may be
+    of (``_open_bookings_of_customer``); None when there is none.
+    When the customer has several such bookings, the one this file is known to be of (the same
+    booking number, receipt or VIN: ``booking_identified``), else the earliest. 2026-12-02:
+    the customer of ADI-BO-261202-015 had three open bookings at the outlet; the delivery file
+    of the latest was held next to the earliest, "no OTF in common", and never reached its
+    own.
+    2026-12-03: never a booking that is the customer's other booking (``two_bookings``: another
+    booking number on each, nothing in common). UTK-SB-261203-002 and -003, two of one
+    customer's three Drive folders, each under its own OTF, were "kept for review next to"
+    the first."""
+    from audit_core.uc03_p2_same_file import booking_identified, two_bookings
+
+    me, ordered = _open_bookings_of_customer(connection, tenant_id=tenant_id, journey_id=journey_id)
+    ordered = [o for o in ordered if not two_bookings(me, o)]
+    return next((o for o in ordered if booking_identified(me, o)), ordered[0]) if ordered else None
+
+
+def other_bookings_of_customer(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[str]:
+    """The references of the customer's other open bookings at the outlet (``two_bookings``)."""
+    from audit_core.uc03_p2_same_file import two_bookings
+
+    me, ordered = _open_bookings_of_customer(connection, tenant_id=tenant_id, journey_id=journey_id)
+    return [str(o.reference) for o in ordered if two_bookings(me, o)]
 
 
 def find_booking_by_number(connection: Connection, *, tenant_id: str, journey_id: UUID) -> Any | None:
@@ -863,6 +1026,10 @@ _JOIN_REASON = "Bulk upload: read and joined to the customer's booking "
 # Removing the read journey after its pages were carried is tried again at each settle; after
 # this many failed tries the files are recorded on the booking anyway (their pages are there).
 _JOIN_DELETE_TRIES = 5
+# A drop is not settled for ever (28 Nov 2026: two drops were asked to settle every few seconds
+# for more than a day, 5,692 jobs in 24 hours, through the night). After this long since it
+# was submitted, a journey still not settled is recorded as it stands and the drop is closed.
+_SETTLE_GIVE_UP_HOURS = 24
 
 
 def _earlier_join(connection: Connection, tenant_id: str, journey_id: UUID) -> dict[str, Any] | None:
@@ -904,7 +1071,8 @@ def _earlier_join(connection: Connection, tenant_id: str, journey_id: UUID) -> d
 def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = None) -> dict[str, Any]:
     """BULK_SETTLE: each journey of the drop that has finished reading joins the customer's
     booking (its new pages carried, the journey deleted) or stays as the new booking."""
-    from audit_core.uc03_p2_journey_delete import system_delete_journey
+    from audit_core.errors import ConflictError, NotFoundError
+    from audit_core.uc03_p2_journey_delete import removal_refusal, system_delete_journey
     from audit_core.uc03_p2_same_file import (
         _identities,
         booking_identified,
@@ -924,6 +1092,13 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
             text("SELECT DISTINCT journey_id FROM auditcore.p2_bulk_files WHERE tenant_id=:t AND bulk_id=:b "
                  "AND outcome='READING' AND journey_id IS NOT NULL"), {"t": tenant_id, "b": bulk_id},
         ).scalars().all()]
+        # Long enough since it was submitted: whatever is still not settled is recorded as it
+        # stands (never asked again for ever).
+        overdue = bool(connection.execute(
+            text("SELECT COALESCE(submitted_at_utc, created_at_utc) < now() - make_interval(hours => :h) "
+                 "FROM auditcore.p2_bulk_uploads WHERE tenant_id=:t AND bulk_id=:b"),
+            {"h": _SETTLE_GIVE_UP_HOURS, "t": tenant_id, "b": bulk_id},
+        ).scalar_one_or_none())
     settled: dict[str, int] = {}
     files_sql = ("UPDATE auditcore.p2_bulk_files SET outcome=:o, placed_journey_id=:p, placed_reference=:r, "
                  "detail=:d, updated_at_utc=now() WHERE tenant_id=:t AND journey_id=:j AND outcome='READING'")
@@ -963,7 +1138,7 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
                 except Exception:
                     logger.warning("p2_bulk_join_delete_failed", tenant_id=tenant_id, journey_id=str(journey_id),
                                    exc_info=True)
-                    if joined["failed"] + 1 < _JOIN_DELETE_TRIES:
+                    if joined["failed"] + 1 < _JOIN_DELETE_TRIES and not overdue:
                         continue  # tried again at the next settle
             record(journey_id, "ADDED_TO_BOOKING", target_id, target_ref,
                    f"Added to {target_ref}: its pages were carried there"
@@ -971,7 +1146,8 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
             continue
         with engine.begin() as connection:
             set_tenant_context(connection, tenant_id)
-            if _still_reading(connection, tenant_id, journey_id):
+            unread = _still_reading(connection, tenant_id, journey_id)
+            if unread and not overdue:
                 continue
             target = (find_booking(connection, tenant_id=tenant_id, journey_id=journey_id)
                       or find_booking_by_number(connection, tenant_id=tenant_id, journey_id=journey_id))
@@ -984,10 +1160,33 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
             if target is not None and me is not None and not unsure and not (
                     booking_identified(me, target)
                     or _folder_numbers(connection, tenant_id, journey_id) & target.booking_refs):
+                # 2026-12-03: not judged against a booking whose booking number is not read yet
+                # while its own pages are still being read: decided at the next settle.
+                if (not overdue and not target.booking_refs
+                        and _still_reading(connection, tenant_id, target.journey_id)):
+                    continue
                 unsure = "no booking reference number (OTF) in common"
+            # A read journey that may not be deleted (already closed, or its documents marked
+            # reviewed) is not joined: asked before anything is carried, so its pages are not
+            # put on two bookings and the settle is not refused at its last step for ever.
+            if target is not None and me is not None and not unsure:
+                refused = removal_refusal(connection, tenant_id=tenant_id, journey_id=journey_id)
+                if refused:
+                    unsure = f"{refused}, so it stays a booking of its own"
+            # Never joined while pages of it are still not read (it is recorded only because
+            # the drop is overdue): it stays a booking of its own.
+            if unread and target is not None and me is not None and not unsure:
+                unsure = "some of its pages were still not read a day after it was submitted"
         if target is None or me is None:
             outcome, placed, ref = "NEW_BOOKING", journey_id, me.reference if me else None
             detail = "No open booking of this customer at the outlet: a new booking"
+            if me is not None and not unread:
+                with engine.begin() as connection:
+                    set_tenant_context(connection, tenant_id)
+                    apart = other_bookings_of_customer(connection, tenant_id=tenant_id, journey_id=journey_id)
+                if apart:
+                    detail = (f"A new booking: the customer's other booking{'s' if len(apart) > 1 else ''} "
+                              f"({', '.join(apart)}) {'have' if len(apart) > 1 else 'has'} another booking number")
         elif unsure:
             outcome, placed, ref = "KEPT_FOR_REVIEW", journey_id, me.reference
             detail = f"Kept for review next to {target.reference}: {unsure}"
@@ -1003,15 +1202,30 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
                 # The pages are on the booking now. Removing the read journey can fail part way
                 # (Document Intelligence, R2): the files then stay READING, and the next settle
                 # finishes the removal and records them on the booking (_earlier_join).
+                kept = None
                 try:
                     remove_read_journey(journey_id, target.journey_id, target.reference)
+                except NotFoundError:
+                    pass  # already gone: its pages are on the booking
+                except ConflictError as exc:
+                    # Closed or reviewed in the moment between the check above and the deletion:
+                    # refused before any record is written, so trying again would never end.
+                    logger.warning("p2_bulk_join_delete_refused", tenant_id=tenant_id,
+                                   journey_id=str(journey_id), reason=str(getattr(exc, "detail", exc)))
+                    kept = "it was closed or reviewed meanwhile, so it was not removed"
                 except Exception:
                     logger.warning("p2_bulk_join_delete_failed", tenant_id=tenant_id, journey_id=str(journey_id),
                                    exc_info=True)
-                    continue
-                outcome, placed, ref = "ADDED_TO_BOOKING", target.journey_id, target.reference
-                detail = (f"Added to {target.reference}: {', '.join(carried).replace('_', ' ')}" if carried
-                          else f"Nothing new for {target.reference}: every page was already on it")
+                    if not overdue:
+                        continue
+                    kept = "it could not be removed"
+                if kept:
+                    outcome, placed, ref = "KEPT_FOR_REVIEW", journey_id, me.reference
+                    detail = f"Kept for review next to {target.reference}: its pages were added there, but {kept}"
+                else:
+                    outcome, placed, ref = "ADDED_TO_BOOKING", target.journey_id, target.reference
+                    detail = (f"Added to {target.reference}: {', '.join(carried).replace('_', ' ')}" if carried
+                              else f"Nothing new for {target.reference}: every page was already on it")
         record(journey_id, outcome, placed, ref, detail)
     done = _finish_if_settled(engine, tenant_id, bulk_id)
     if not done:

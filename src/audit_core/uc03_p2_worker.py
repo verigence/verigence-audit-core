@@ -59,6 +59,7 @@ from audit_core.di_capture_v2_client import DiCaptureV2Error
 from audit_core.logging_config import configure_logging, exception_summary, redact_text
 from audit_core.otel import install_correlation_propagation
 from audit_core.platform_health import start_heartbeat_thread
+from audit_core.shared_reads import shared
 from audit_core.uc03_db_transient import work_item_scope
 from audit_core.uc03_document_capture_v2 import (
     _DI_AUDIENCE,
@@ -2472,6 +2473,32 @@ def _reconcile_delay(oldest_submitted: datetime | None, now: datetime) -> int:
     return 300
 
 
+# A page that is still not settled this long after it was submitted is not being read: it is
+# stuck (product owner 2026-10-21: "No file should take more than 30 mins"; Drive pages get
+# 60). Found live 2 Dec 2026 (hosting cost): eleven pages carried to a booking on 27 Nov, whose
+# copy was then never deleted, sat in SYNCING_TO_AUDIT_CORE for five days. Their reconcile came
+# back every five minutes for ever, and "a page still being read" kept both workers and the
+# database up through every night's sleep. A stuck page is still looked at, once an hour (it
+# settles by itself the moment what it waits for is done), and it no longer holds the night open.
+_PAGE_STUCK_SECONDS = float(os.environ.get("P2_PAGE_STUCK_MINUTES", "120")) * 60
+_STUCK_RECONCILE_SECONDS = 3600
+
+
+def reconcile_wait_seconds(*, oldest_submitted: datetime | None, newest_submitted: datetime | None,
+                           other_waiting: bool, now: datetime) -> int:
+    """When to look at a Journey's waiting pages again. As before (_reconcile_delay, by the
+    oldest waiting page) while any of them was submitted within _PAGE_STUCK_SECONDS, or while
+    the Journey waits on something else (a fragment to retire, a file to group); once an hour
+    when every page still waiting is stuck."""
+    if (
+        not other_waiting
+        and newest_submitted is not None
+        and (now - newest_submitted).total_seconds() >= _PAGE_STUCK_SECONDS
+    ):
+        return _STUCK_RECONCILE_SECONDS
+    return _reconcile_delay(oldest_submitted, now)
+
+
 # Pages that have not yet been classified by DI; grouping waits for them.
 _PAGE_UNCLASSIFIED_STATES = (
     "QUEUED", "PREPARING_PAGE", "DI_UPLOAD_PREPARING", "DI_UPLOADING",
@@ -2588,7 +2615,9 @@ def _journey_reconcile(engine: Engine, work: WorkItem) -> None:
 
     now = datetime.now(UTC)
     still_waiting = False
+    other_waiting = False  # a fragment to retire or a file to group: never "stuck pages only"
     oldest_waiting: datetime | None = None
+    newest_waiting: datetime | None = None
     facts_changed = False
     unclassified_settled = False
     with engine.begin() as connection:
@@ -2624,13 +2653,16 @@ def _journey_reconcile(engine: Engine, work: WorkItem) -> None:
                 submitted = page["di_submitted_at_utc"] or page["created_at_utc"]
                 if oldest_waiting is None or submitted < oldest_waiting:
                     oldest_waiting = submitted
+                if newest_waiting is None or submitted > newest_waiting:
+                    newest_waiting = submitted
         if fragments:
             facts_changed = _retire_fragments(connection, work=work, fragments=list(fragments)) or facts_changed
-            still_waiting = still_waiting or any(f["retired_at_utc"] is None for f in fragments)
+            if any(f["retired_at_utc"] is None for f in fragments):
+                still_waiting = other_waiting = True
         for batch_id in grouping_due:
             if _start_grouping_when_classified(connection, work=work, batch_id=UUID(str(batch_id))):
                 continue
-            still_waiting = True
+            still_waiting = other_waiting = True
         if facts_changed:
             note_facts_changed(
                 connection,
@@ -2653,9 +2685,15 @@ def _journey_reconcile(engine: Engine, work: WorkItem) -> None:
         sync_processing_failure_tasks(connection, tenant_id=work.tenant_id, journey_id=work.journey_id)
 
     if still_waiting:
+        delay = reconcile_wait_seconds(oldest_submitted=oldest_waiting, newest_submitted=newest_waiting,
+                                       other_waiting=other_waiting, now=now)
+        if delay == _STUCK_RECONCILE_SECONDS:
+            logger.warning("p2_reconcile_pages_stuck", tenant_id=work.tenant_id, journey_id=str(work.journey_id),
+                           newest_submitted=newest_waiting.isoformat() if newest_waiting else None,
+                           next_look_in_seconds=delay)
         raise RescheduleWork(
             "Waiting for Document Intelligence to finish processing.",
-            delay_seconds=_reconcile_delay(oldest_waiting, now),
+            delay_seconds=delay,
         )
 
 
@@ -4934,7 +4972,9 @@ def release_inflight_leases(engine: Engine, items: list[WorkItem] | None = None)
 #
 #   * it sleeps only after a look found nothing to do -- no work waiting or
 #     running and no page still being read (a Drive run that started at 9 pm
-#     and is not through at 12:30 is finished first);
+#     and is not through at 12:30 is finished first). A page that has not
+#     moved for _PAGE_STUCK_SECONDS is stuck, not being read, and does not
+#     keep the worker up (2 Dec 2026);
 #   * the night's own runs -- nightly review, day-end sweep, data archive --
 #     are due by the clock, checked without the database; when one is due the
 #     worker is up, runs it and what it queued, and sleeps again;
@@ -4982,8 +5022,12 @@ def _night_work_due_in(engine: Engine) -> float | None:
                 text(
                     """
                     SELECT
+                      -- still being read: it moved within _PAGE_STUCK_SECONDS. A page untouched
+                      -- for longer is stuck, and a stuck page does not hold the night open
+                      -- (2 Dec 2026); its work, if any is due, still does (due_in below).
                       EXISTS (SELECT 1 FROM auditcore.p2_document_queue
-                              WHERE tenant_id=:tenant_id AND queue_status = ANY(:reading)) AS reading,
+                              WHERE tenant_id=:tenant_id AND queue_status = ANY(:reading)
+                                AND updated_at_utc > now() - make_interval(secs => :stuck_seconds)) AS reading,
                       (SELECT min(CASE WHEN work_status IN ('CLAIMED','PROCESSING') THEN 0
                                        ELSE GREATEST(0, EXTRACT(EPOCH FROM
                                               COALESCE(next_attempt_at_utc, now()) - now())) END)
@@ -4992,7 +5036,8 @@ def _night_work_due_in(engine: Engine) -> float | None:
                          AND work_status IN ('PENDING','RETRY_WAIT','CLAIMED','PROCESSING')) AS due_in
                     """
                 ),
-                {"tenant_id": tenant_id, "reading": list(_PAGE_ACTIVE_STATES)},
+                {"tenant_id": tenant_id, "reading": list(_PAGE_ACTIVE_STATES),
+                 "stuck_seconds": _PAGE_STUCK_SECONDS},
             ).mappings().one()
         if row["reading"]:
             return 0.0
@@ -5054,7 +5099,11 @@ def _asleep_nap() -> bool:
 
 def _claim_free_slots(engine: Engine, free: int) -> list[WorkItem]:
     claimed: list[WorkItem] = []
-    tenants = _active_tenants(engine)
+    # Which Projects are live is read once a minute, not on every look for work (shared_reads,
+    # 3 Dec 2026: 4,903 reads in an hour, each its own transaction). A Project made live is
+    # looked at within a minute; the order is still shuffled on every look, for fairness.
+    tenants = list(shared(("live-projects",), lambda: tuple(_active_tenants(engine))))
+    random.shuffle(tenants)
     _known_tenants[:] = tenants
     for tenant_id in tenants:
         _maybe_sweep(engine, tenant_id)
@@ -5477,6 +5526,12 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # changes or deletes the source file.
         from audit_core.uc03_file_move import run_file_move
         return run_file_move, (engine, tag, reports)
+    if kind == "BULK_JOIN_UNDO":
+        # Pages of several sales carried into one booking by a bulk join are taken
+        # back out and the drop's files read again, one journey per sale
+        # (2026-12-03): see uc03_bulk_join_undo. Dry run unless "-commit".
+        from audit_core.uc03_bulk_join_undo import run_bulk_join_undo
+        return run_bulk_join_undo, (engine, tag, reports)
     if kind == "FILE_MOVE_RESEND":
         # The moved files' pages that failed on our side are sent again
         # (2026-11-01): see uc03_file_move.run_file_move_resend.
@@ -5588,12 +5643,22 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # uc03_dms_rematch. A dry run (rolled back) unless the label ends with "-commit".
         from audit_core.uc03_dms_rematch import run_dms_rematch
         return run_dms_rematch, (engine, tag, reports)
+    if kind == "DMS_SKU_DISCOVERY":
+        # The SKU of a booking no document names, from the DMS dump row matched to it
+        # (2026-11-29): see uc03_dms_sku_discovery. A dry run unless the label ends with "-commit".
+        from audit_core.uc03_dms_sku_discovery import run_dms_sku_discovery
+        return run_dms_sku_discovery, (engine, tag, reports)
     if kind == "DMS_REPORT_REBUILD":
         # DMS reports already generated, counted again by the current rules and corrected in
         # place (2026-11-20): see uc03_dms_report_rebuild. A dry run unless the label ends
         # with "-commit".
         from audit_core.uc03_dms_report_rebuild import run_dms_report_rebuild
         return run_dms_report_rebuild, (engine, tag, reports)
+    if kind == "BANK_RECONCILE":
+        # A dealership's receipts checked against its statements after an upload, off the
+        # request (2026-12-01): see uc03_p2_bank_statements.queue_reconcile. Kept as it runs.
+        from audit_core.uc03_p2_bank_statements import run_bank_reconcile
+        return run_bank_reconcile, (engine, tag, reports)
     if kind == "BANK_REMATCH":
         # The dealerships' current bank statements reconciled again after a reconciliation
         # rule changed (2026-11-17): see uc03_bank_rematch. A dry run (rolled back) unless the
@@ -5612,6 +5677,10 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # ``reports``: see uc03_loan_receipt_resolve. A dry run returns the report.
         from audit_core.uc03_loan_receipt_resolve import run_loan_receipt_resolve
         return run_loan_receipt_resolve, (engine, tag, _active_tenants(engine), reports)
+    if kind == "STATEMENT_REREAD" and reports:
+        # Only the bookings named (2026-12-02); with none, every Project's as before (below).
+        from audit_core.uc03_statement_reread import run_statement_reread
+        return run_statement_reread, (engine, tag, _active_tenants(engine), reports)
     per_tenant = {
         "PAGE_RESEND": ("audit_core.uc03_p2_page_resend", "run_page_resend"),
         "INVOICE_RESCAN": ("audit_core.uc03_invoice_rescan", "run_invoice_rescan"),
@@ -5668,7 +5737,8 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
 
 
 # The variables that start a one-off job when the worker starts (kept: a job
-# can still be started this way, but that restarts the worker).
+# can still be started this way, but that restarts the worker). Each runs to its
+# end once per label, on one worker: run_one_shot_once.
 _ONE_SHOT_VARIABLES = {
     "MASTER_RELOAD": "AUDIT_CORE_MASTER_RELOAD_TAG",
     "PAGE_RESEND": "AUDIT_CORE_PAGE_RESEND_TAG",
@@ -5772,6 +5842,25 @@ def dry_run_missing(connection: Connection, job: dict[str, Any]) -> str | None:
 
     if job.get("job_kind") == failed_resend.JOB and failed_resend.is_daily_tag(job.get("tag")):
         return None
+    # The DMS SKU job a dump's own match queues (product owner 30 Nov 2026, asked whether it
+    # needs a dry run each day: "not every time"): same rule on every dump, a SKU only where
+    # none stands or a tentative one corrected, at the booking form's price. Without this the
+    # job queued by every upload was refused once a day had passed since the last dry run. A
+    # run a person starts still needs its dry run.
+    from audit_core import uc03_dms_sku_discovery as dms_sku
+
+    if job.get("job_kind") == dms_sku.JOB and dms_sku.is_dump_tag(job.get("tag")):
+        return None
+    # The move the recompute itself asks for (3 Dec 2026): a file of the customer's other sale,
+    # taken out of a booking by the file identity rule, goes to a booking of its own. Nobody is
+    # there to check a dry run of it, and without this the job was refused and the file stayed
+    # taken out and nowhere. What it may do is fixed: only moves the recompute planned, only for
+    # the booking it names, each file once, the source file never changed (uc03_file_move). A
+    # FILE_MOVE a person starts still needs its dry run.
+    from audit_core.uc03_p2_file_identity import is_other_booking_move_tag
+
+    if job.get("job_kind") == "FILE_MOVE" and is_other_booking_move_tag(job.get("tag")):
+        return None
     found = connection.execute(
         text(
             """
@@ -5826,16 +5915,158 @@ def _run_job(engine: Engine, job: dict[str, Any]) -> None:
 
 
 def claim_worker_jobs(engine: Engine) -> list[dict[str, Any]]:
-    """Take every pending one-off job (one worker gets each)."""
+    """Take pending one-off jobs (one worker gets each), never a second copy of a job that
+    is running.
+
+    One kind and label is one piece of work, and it runs once at a time (2 Dec 2026, found
+    live). A bulk upload's settle is asked for again by every booking of the drop whose checks
+    finish; a request made while the settle ran was a new pending row, and the other worker
+    (or this one, on another thread) took it and settled the same drop side by side: 93
+    overlapping pairs on two workers in a week, across 32 drops. Both copies carried the same
+    pages and deleted the same read booking; one won and the other failed at the last step,
+    after it had called Document Intelligence and the file store again -- on 2 Dec, 90 failed
+    deletion attempts against 37 that completed. Now the waiting request stays waiting until
+    the running copy has finished (or its heartbeat has stopped: reclaim_stalled_jobs), and of
+    several waiting for one label the oldest goes first."""
     with engine.begin() as connection:
         set_platform_super_admin_context(connection)
+        # One worker at a time decides, so two cannot each take a copy in the same moment.
+        connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('p2-worker-jobs-claim'))"))
         return [dict(r) for r in connection.execute(text("""
             UPDATE auditcore.p2_worker_jobs SET status = 'RUNNING', started_at_utc = now(), worker_id = :w,
                    heartbeat_at_utc = now(), attempts = attempts + 1
-            WHERE job_id IN (SELECT job_id FROM auditcore.p2_worker_jobs WHERE status = 'PENDING'
-                             ORDER BY requested_at_utc FOR UPDATE SKIP LOCKED LIMIT 5)
+            WHERE job_id IN (
+                SELECT p.job_id FROM auditcore.p2_worker_jobs p
+                WHERE p.status = 'PENDING'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auditcore.p2_worker_jobs r
+                      WHERE r.status = 'RUNNING' AND r.job_kind = p.job_kind
+                        AND r.tag IS NOT DISTINCT FROM p.tag
+                        AND COALESCE(r.heartbeat_at_utc, r.started_at_utc)
+                              > now() - make_interval(secs => :stale))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auditcore.p2_worker_jobs e
+                      WHERE e.status = 'PENDING' AND e.job_kind = p.job_kind
+                        AND e.tag IS NOT DISTINCT FROM p.tag
+                        AND (e.requested_at_utc, e.job_id) < (p.requested_at_utc, p.job_id))
+                ORDER BY p.requested_at_utc FOR UPDATE OF p SKIP LOCKED LIMIT 5)
             RETURNING job_id, job_kind, tag, reports
-        """), {"w": _WORKER_ID}).mappings().all()]
+        """), {"w": _WORKER_ID, "stale": _JOB_STALE_SECONDS}).mappings().all()]
+
+
+# A one-off job started by its variable runs to its end once per label (2 Dec 2026, hosting
+# cost). The worker used to start every job whose variable was set each time it started, on
+# every replica, and nothing ever unsets a variable (the deploy copies them, it never removes
+# one). Found live: AUDIT_CORE_ACCOUNT_STATEMENT_TAG and AUDIT_CORE_STATEMENT_REREAD_TAG, both
+# dry runs left set, ran after every deploy on both workers -- every booking's Deal sync run
+# and rolled back, about 37 minutes each time, 32 complete double passes in a week, and 1,710
+# log lines in two seconds (Railway dropped the excess).
+#
+# Now such a job is a row of p2_worker_jobs like one asked for from the Jobs page: a label
+# that has finished (DONE) is not run again -- a new run takes a new label -- and while one
+# worker runs it (a row RUNNING with a live heartbeat) the other leaves it alone. A run cut
+# short by a deploy is closed as interrupted by reclaim_stalled_jobs and starts again at the
+# next start, as before. What the job returned is kept on its row.
+# MASTER_RELOAD and SKU_RUN keep their own once-per-label record (a Project a commit run
+# rolled back is loaded again under the same label) and are started as before.
+_ONE_SHOT_OWN_RECORD = frozenset({"MASTER_RELOAD", "SKU_RUN"})
+_ONE_SHOT_REQUESTED_BY = "worker-variable"
+_ONE_SHOT_TAG_MAX = 160  # p2_worker_jobs.tag
+# A worker that finds the job running elsewhere looks again once that run's heartbeat would be
+# stale. Found live the day this went in: the replica running the account statement job was
+# restarted 24 minutes into it; three seconds later its own new start found its old row still
+# "running" (the heartbeat was seconds old), left the job alone, and nothing ran it again until
+# the next start. Now it looks again and takes the job up once the old run is known to be gone;
+# with the other worker really running it, the look ends when that run is DONE.
+_ONE_SHOT_LOOK_AGAIN_SECONDS = _JOB_STALE_SECONDS + 30
+
+
+def claim_one_shot(engine: Engine, kind: str, tag: str) -> tuple[str, str | None]:
+    """("CLAIMED", job_id) when this worker is to run the job now; ("ALREADY_DONE", None) when
+    the label has finished before; ("RUNNING_ELSEWHERE", None) while another worker runs it."""
+    with engine.begin() as connection:
+        set_platform_super_admin_context(connection)
+        # One worker at a time decides (both replicas start within the same second).
+        connection.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                           {"key": f"p2-one-shot:{kind}:{tag}"})
+        state = connection.execute(
+            text(
+                """
+                SELECT bool_or(status = 'DONE') AS done,
+                       bool_or(status = 'RUNNING' AND COALESCE(heartbeat_at_utc, started_at_utc)
+                                 > now() - make_interval(secs => :stale)) AS running
+                FROM auditcore.p2_worker_jobs WHERE job_kind = :kind AND tag = :tag
+                """
+            ),
+            {"kind": kind, "tag": tag, "stale": _JOB_STALE_SECONDS},
+        ).mappings().one()
+        if state["done"]:
+            return "ALREADY_DONE", None
+        if state["running"]:
+            return "RUNNING_ELSEWHERE", None
+        job_id = connection.execute(
+            text(
+                """
+                INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, status, requested_by, started_at_utc,
+                                                     worker_id, heartbeat_at_utc, attempts)
+                VALUES (:kind, :tag, 'RUNNING', :by, now(), :worker, now(), 1)
+                RETURNING job_id
+                """
+            ),
+            {"kind": kind, "tag": tag, "by": _ONE_SHOT_REQUESTED_BY, "worker": _WORKER_ID},
+        ).scalar_one()
+    return "CLAIMED", str(job_id)
+
+
+def run_one_shot_once(engine: Engine, kind: str, tag: str, *, look_again: bool = True) -> str:
+    """Run the one-off job a variable asks for, unless its label has already finished or
+    another worker is running it. While it runs elsewhere this worker looks again
+    (``look_again``) until that run is DONE or is known to have stopped, and then takes the
+    job up. Returns what was done."""
+    if kind in _ONE_SHOT_OWN_RECORD or len(tag) > _ONE_SHOT_TAG_MAX:
+        target, args = _one_shot_target(kind, engine, tag, [])
+        target(*args)
+        return "RAN"
+    told = False
+    while True:
+        try:
+            outcome, job_id = claim_one_shot(engine, kind, tag)
+        except Exception:  # not knowing is not a reason to run a whole Project's job again
+            logger.warning("p2_one_shot_claim_failed", kind=kind, tag=tag, exc_info=True)
+            return "NOT_CLAIMED"
+        if outcome != "RUNNING_ELSEWHERE":
+            break
+        if not told:
+            told = True
+            logger.info("p2_one_shot_running_elsewhere", kind=kind, tag=tag)
+        if not look_again or _stopping.wait(_ONE_SHOT_LOOK_AGAIN_SECONDS):
+            return outcome
+    if job_id is None:
+        logger.info("p2_one_shot_already_done", kind=kind, tag=tag)
+        return outcome
+    status, detail = "DONE", None
+    done = threading.Event()
+    threading.Thread(target=_beat, args=(engine, job_id, done), name="job-heartbeat", daemon=True).start()
+    logger.info("p2_one_shot_started", job_id=job_id, kind=kind, tag=tag)
+    try:
+        target, args = _one_shot_target(kind, engine, tag, [])
+        result = target(*args)
+        if result is not None:
+            detail = json.dumps(result, default=str)[:_JOB_DETAIL_MAX]
+    except Exception as exc:  # recorded on the row; not DONE, so the next start tries again
+        status, detail = "FAILED", f"{type(exc).__name__}: {exc}"[:1000]
+        logger.warning("p2_one_shot_failed", job_id=job_id, kind=kind, tag=tag, exc_info=True)
+    finally:
+        done.set()
+    with engine.begin() as connection:
+        set_platform_super_admin_context(connection)
+        connection.execute(
+            text("UPDATE auditcore.p2_worker_jobs SET status = :s, finished_at_utc = now(), detail = :d "
+                 "WHERE job_id = CAST(:id AS uuid) AND status = 'RUNNING'"),
+            {"s": status, "d": detail, "id": job_id},
+        )
+    logger.info("p2_one_shot_finished", job_id=job_id, kind=kind, tag=tag, status=status)
+    return status
 
 
 def _watch_worker_jobs(engine: Engine) -> None:
@@ -5976,8 +6207,10 @@ def main() -> None:
     for kind, variable in _ONE_SHOT_VARIABLES.items():
         tag = os.environ.get(variable, "").strip()
         if tag:
-            target, args = _one_shot_target(kind, engine, tag, [])
-            threading.Thread(target=target, args=args, name=kind.lower().replace("_", "-"), daemon=True).start()
+            # Once per label, on one worker (run_one_shot_once): a variable left set does not
+            # run its job again after every deploy.
+            threading.Thread(target=run_one_shot_once, args=(engine, kind, tag),
+                             name=kind.lower().replace("_", "-"), daemon=True).start()
     threading.Thread(target=_watch_worker_jobs, args=(engine,), name="worker-jobs", daemon=True).start()
     threading.Thread(target=_refresh_names_every, args=(engine,), name="people-names", daemon=True).start()
     threading.Thread(target=_build_journey_exports, args=(engine,), name="journey-exports", daemon=True).start()

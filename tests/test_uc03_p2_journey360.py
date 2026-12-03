@@ -14,6 +14,7 @@ from p2_support import (
     add_receipt_payment,
     create_p2_journey,
     database_engine,
+    price_master_in_force,
 )
 from sqlalchemy import text
 
@@ -75,6 +76,18 @@ def _seed_deal(journey):
             ),
             {"t": journey.tenant_id, "j": journey.journey_id},
         )
+        _standard_price(connection, journey, "1005000")
+
+
+def _standard_price(connection, journey, amount: str) -> None:
+    """The price master's price for the vehicle: with the model identified, the deal's
+    discounts are judged (one judgment for the Deal's tag, the Audit Summary and the
+    Excess discount list, 2026-11-29; with no standard price none of them judges)."""
+    connection.execute(
+        text("INSERT INTO auditcore.commercial_lines (tenant_id, journey_id, component_key, standard_amount, "
+             "actual_amount) VALUES (:t, :j, 'ex_showroom_price', :a, :a)"),
+        {"t": journey.tenant_id, "j": journey.journey_id, "a": amount})
+    price_master_in_force(connection, journey)
 
 
 def test_component_categories():
@@ -421,10 +434,12 @@ def test_discount_without_entitlement_is_an_over_grant(journey):
         # Given on a billing document (a booking docket's offer is never
         # measured, 2026-11-02).
         _source(connection, journey, "DISCOUNT", "CORPORATE_PRIVILEGE", "tax_invoice_tally", "5000")
+        _source(connection, journey, "COMMERCIAL", "ex_showroom_price", "tax_invoice_tally", "1000000")
+        _standard_price(connection, journey, "1000000")
         row = next(d for d in deal(connection, tenant_id=journey.tenant_id, journey_id=journey.journey_id)["discounts"]
                    if d["key"] != "MANAGEMENT_REFERRAL")
     assert Decimal(row["entitled"]) == 0 and Decimal(row["variance"]) == 5000
-    assert "OVER_ENTITLEMENT" in row["flags"]
+    assert "OVER_ENTITLEMENT" in row["flags"] and row["verdict"]["status"] == "OVER_ENTITLEMENT"
 
 
 def _confirm_inhouse(journey) -> None:
@@ -751,7 +766,8 @@ def test_opted_lines_read_the_billing_documents_never_the_booking_form(journey):
     assert view["discounts"][0]["opted"] == {"taken": False, "source": None}
     # Not confirmed in-house: shown, kept out of the deal (2026-11-02).
     assert view["insurance"] == {"source": "INHOUSE", "decidedBy": "DEFAULT", "decidedAt": None, "actorId": None,
-                                 "basis": None, "invoiceOnFile": False, "vehicleInvoiced": False, "inDeal": False}
+                                 "basis": None, "invoiceOnFile": False, "vehicleInvoiced": False, "inDeal": False,
+                                 "pcAnswer": None, "pcMayDecide": True}
 
     with journey.engine.begin() as connection:
         set_tenant_context(connection, journey.tenant_id)

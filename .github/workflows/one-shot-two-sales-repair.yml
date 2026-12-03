@@ -1,0 +1,99 @@
+name: One-shot two sales on one booking (DEV)
+
+# The bulk drop of 2 Dec 2026 read one customer's delivery files, one per
+# vehicle, on one journey. The recompute now tells such sales apart and sends
+# the later sale's file to a booking of its own (uc03_p2_file_identity).
+# This asks for that recompute on the bookings named, through the existing
+# FILE_IDENTITY_SCAN job, and reports where each file stands
+# (tools/two_sales_repair.py).
+#   MODE report        reads only.
+#   MODE request-dry-run  the report, then the job as a dry run (the job
+#                      refuses to act unless a dry run finished in the last 24h).
+#   MODE request       the report, then one job row for the bookings that hold
+#                      a file to move. Nothing is deleted; the job never turns
+#                      enforcement on.
+#   MODE undo-dry-run  asks for BULK_JOIN_UNDO as a dry run for REPAIR_UNDO
+#                      (pages of several sales carried into one booking).
+#   MODE undo          the same, to act. Only once that job is deployed.
+#   MODE alerts-dry-run  asks for SAME_SALE_SETTLE as a dry run on the bookings
+#                      of the "the OTF differs" alerts still showing: the job
+#                      row says which come down (a customer's two bookings).
+#   MODE alerts        the same, to act.
+# The log carries journey references, page counts and decisions only -- never
+# a customer's name, a file's name or a number read off a paper.
+# Run again by changing RUN below.
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/one-shot-two-sales-repair.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-two-sales-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUN: '6'
+      MODE: alerts
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      APP_ENV: ci
+      # Mahindra Orissa, the live Project.
+      REPAIR_TENANT_ID: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
+      REPAIR_REFERENCES: ADI-BO-261202-015,ADI-BO-261202-049,ADI-BO-261202-051
+      # <booking> < <the read journey that was joined into it>
+      REPAIR_UNDO: ADI-RD-261103-005<ADI-BO-261202-025,ADI-RD-261026-018<ADI-BO-261202-037
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Audit Core and the Railway CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet .
+          # the CLI's install fetches its binary from GitHub, which fails now and then
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; echo "Railway CLI download failed (attempt $attempt); retrying"; sleep $((attempt * 20)); done
+
+      - name: Resolve the DEV database connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json >"$RUNNER_TEMP/audit-vars.json"
+          raw="$(python - "$RUNNER_TEMP/audit-vars.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          variables = json.loads(Path(sys.argv[1]).read_text())
+          print(variables.get('DATABASE_PUBLIC_URL') or variables.get('DATABASE_URL') or '')
+          PY
+          )"
+          rm -f "$RUNNER_TEMP/audit-vars.json"
+          [[ -n "$raw" ]] || { echo '::error::no DATABASE_URL on the Audit Core service.'; exit 1; }
+          case "$raw" in
+            postgresql+psycopg://*) url="$raw" ;;
+            postgresql+asyncpg://*) url="postgresql+psycopg://${raw#postgresql+asyncpg://}" ;;
+            postgresql://*) url="postgresql+psycopg://${raw#postgresql://}" ;;
+            postgres://*) url="postgresql+psycopg://${raw#postgres://}" ;;
+            *) echo '::error::DATABASE_URL is not a PostgreSQL URL.'; exit 1 ;;
+          esac
+          echo "::add-mask::$url"
+          echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
+
+      - name: Report, or ask for the job MODE names
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/two_sales_repair.py "$MODE"

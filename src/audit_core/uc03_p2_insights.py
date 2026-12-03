@@ -165,7 +165,7 @@ VERDICT_LABELS = {
     OVER: "Over entitlement", KIT_AS_CASH: "Kit given as cash",
     UNLESS_INHOUSE: "Over unless in-house insurance / EW",
     FIGURES_DISAGREE: "Statement and Tally disagree",
-    READING_IN_DOUBT: "NDC reading in doubt",
+    READING_IN_DOUBT: "Excess, not confirmed",
     UNKNOWN: "Entitlement unknown", UNDER: "Under entitlement",
 }
 _DISCOUNT_RULES = ("EXCESS_DISCOUNT", "KIT_GIVEN_AS_CASH")
@@ -492,9 +492,12 @@ def load_facts(connection: Connection, *, tenant_id: str) -> list[dict[str, Any]
             fact["exShowroom"] = fact["sheet"]["ex_showroom_price"]
 
     codes: dict[str, set[str]] = defaultdict(set)
-    for r in _rows(connection, "SELECT dealer_id, normalized_code FROM auditcore.dealer_insurance_codes "
-                               "WHERE tenant_id = :t", t=tenant_id):
+    learned: dict[str, set[str]] = defaultdict(set)  # named as the dealer's by a PC's answer
+    for r in _rows(connection, "SELECT dealer_id, normalized_code, (task_id IS NOT NULL OR journey_id IS NOT NULL) "
+                               "AS learned FROM auditcore.dealer_insurance_codes WHERE tenant_id = :t", t=tenant_id):
         codes[str(r["dealer_id"])].add(str(r["normalized_code"]))
+        if r["learned"]:
+            learned[str(r["dealer_id"])].add(str(r["normalized_code"]))
     for r in _rows(connection, """
         SELECT journey_id, insurer_name, policy_reference, actual_premium_amount, insurance_by, insurance_source,
                agent_intermediary_name, agent_intermediary_code, misp_code, add_ons
@@ -512,7 +515,8 @@ def load_facts(connection: Connection, *, tenant_id: str) -> list[dict[str, Any]
             "mispCode": r["misp_code"], "covers": _covers(r["add_ons"]),
         }
     for fact in facts.values():
-        fact["channel"], fact["dealerCode"] = insurance_channel(fact, codes.get(fact["dealerId"] or "", set()))
+        fact["channel"], fact["dealerCode"] = insurance_channel(
+            fact, codes.get(fact["dealerId"] or "", set()), learned.get(fact["dealerId"] or "", set()))
     # The rule's last word: a premium billed on a dealer invoice. Asked only for the
     # policies nothing else decided, in one statement.
     undecided = [f for f in facts.values() if f["channel"] == OUTSIDE_UNCONFIRMED]
@@ -637,24 +641,30 @@ def _load_payments(connection: Connection, tenant_id: str, facts: dict[str, dict
                 fact["receipts"].append(entry)
 
 
-def insurance_channel(fact: dict[str, Any], dealer_codes: set[str]) -> tuple[str, bool]:
+def insurance_channel(fact: dict[str, Any], dealer_codes: set[str],
+                      learned_codes: set[str] | frozenset[str] = frozenset()) -> tuple[str, bool]:
     """(channel, the policy carries the dealer's code) by the one rule of
-    uc03_insurance_source: the PC's answer, else the premium on the dealer's deal sheet,
-    else the dealer's Agent / MISP code on the policy; a policy with none of these is
-    outside and not confirmed -- unless a dealer invoice bills the premium, which
-    ``load_facts`` asks for those policies alone."""
+    uc03_insurance_source, in its order (2026-11-29: the documents before the PC's
+    answer): the premium on the dealer's deal sheet, the dealer's own Agent / MISP code
+    on the policy; then the PC's answer -- set aside when it says in-house while a
+    statement is on file with no premium; then a code a PC's answer named as the
+    dealer's (``learned_codes``). A policy with none of these is outside and not
+    confirmed -- unless a dealer invoice bills the premium, which ``load_facts`` asks
+    for those policies alone."""
     policy = fact.get("policy") or {}
     on_file = bool(policy.get("insurer") or policy.get("policyNumber") or policy.get("premium"))
-    dealer_code = any(
-        policy.get(key) and normalize_code(policy[key]) in dealer_codes for key in ("mispCode", "agentCode"))
+    carried = {normalize_code(policy[key]) for key in ("mispCode", "agentCode") if policy.get(key)}
+    dealer_code = bool(carried & dealer_codes)
     confirmed = policy.get("confirmed")
-    if confirmed == "INHOUSE":
-        return INHOUSE_CONFIRMED, dealer_code
-    if confirmed:
-        return EXTERNAL_CONFIRMED, dealer_code
     if (fact["sheet"].get("insurance_amount") or 0) > 0:
         return INHOUSE_STATEMENT, dealer_code
-    if dealer_code:
+    if carried & (dealer_codes - learned_codes):
+        return INHOUSE_DEALER_CODE, dealer_code
+    if confirmed == "INHOUSE" and (dealer_code or not fact.get("statement")):
+        return INHOUSE_CONFIRMED, dealer_code
+    if confirmed and confirmed != "INHOUSE":
+        return EXTERNAL_CONFIRMED, dealer_code
+    if dealer_code and not confirmed:
         return INHOUSE_DEALER_CODE, dealer_code
     return (OUTSIDE_UNCONFIRMED if on_file else NO_POLICY), dealer_code
 

@@ -85,8 +85,9 @@ def journey_pricing_date(connection: Connection, *, tenant_id: str, journey_id: 
     rules, R5): the date applied to it (``bookings.pricing_effective_on``:
     the PC's booking/invoice choice or a Team Lead's other-month approval),
     else the booking date on the booking form (as read, or as the PC
-    corrected it), else the booking date entered by hand. Never today: with
-    none of them the deal is not priced yet.
+    corrected it), else the booking date entered by hand, else the date of
+    the earliest money receipt (2026-11-29). Never today: with none of them
+    the deal is not priced yet.
 
     The two read sources are checked against the programme's date floor and
     against today (see ``_priceable``); a date that fails is passed over as
@@ -115,10 +116,22 @@ def journey_pricing_date(connection: Connection, *, tenant_id: str, journey_id: 
                       tenant_id=tenant_id, journey_id=journey_id)
     if read is not None:
         return read
-    if row is None:
-        return None
-    return _priceable(row["booking_date"], source="booking_date",
-                      tenant_id=tenant_id, journey_id=journey_id)
+    entered = _priceable(row["booking_date"], source="booking_date",
+                         tenant_id=tenant_id, journey_id=journey_id) if row is not None else None
+    if entered is not None:
+        return entered
+    # No booking date on the form and none entered (product owner 2026-11-29: "check the
+    # payment receipt date.. if there are multiple payment receipts, pick one which is having
+    # earliest date"): the earliest money receipt's date prices the deal. 105 of the live
+    # Project's 502 bookings without a SKU had no booking date, and so no price list to find
+    # the SKU in. The receipts are the ones the DMS match reads (uc03_booking_day).
+    from audit_core.uc03_booking_day import FIRST_RECEIPT_SQL
+
+    first = connection.execute(
+        text(f"SELECT r.first_receipt FROM ({FIRST_RECEIPT_SQL}) r WHERE r.journey_id = :j"),
+        {"t": tenant_id, "j": journey_id},
+    ).scalar_one_or_none()
+    return _priceable(first, source="first_receipt", tenant_id=tenant_id, journey_id=journey_id)
 
 
 def journey_price_plan(

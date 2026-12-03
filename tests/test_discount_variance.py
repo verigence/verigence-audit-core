@@ -20,11 +20,16 @@ from audit_core.uc03_discount_variance import (
 )
 
 
-def _view(discounts, *, invoice=True, price="1000000", policy="INVOICE", standard="1000000"):
+def _view(discounts, *, invoice=True, price="1000000", policy="INVOICE", standard="1000000", accessories=None,
+          warranty=None):
+    charges = [{"key": "ex_showroom_price", "standard": standard, "current": price}]
+    if accessories is not None:
+        charges.append({"key": "accessories_cost", "standard": None, "current": accessories})
+    if warranty is not None:
+        charges.append({"key": "additional_warranty_amount", "standard": None, "current": warranty})
     return {
         "summary": {"vehicleInvoiceOnFile": invoice, "billedSource": policy},
-        "categories": [{"code": "VEHICLE", "components": [
-            {"key": "ex_showroom_price", "standard": standard, "current": price}]}],
+        "categories": [{"code": "VEHICLE", "components": charges}],
         "discounts": discounts,
     }
 
@@ -228,9 +233,15 @@ def _statement_deal_with_excess(journey):
     # only as a document on file gives it (2026-11-03).
     from test_uc03_account_statement import _ledger, _sync
 
-    _ledger(journey, [{"particulars_raw": "Ex-Showroom", "debit_amount": 1000000},
-                      {"particulars_raw": "Cash Discount", "credit_amount": 30000},
-                      {"particulars_raw": "Corporate Discount", "credit_amount": 13000}])
+    document_id, _ = _ledger(journey, [{"particulars_raw": "Ex-Showroom", "debit_amount": 1000000},
+                                       {"particulars_raw": "Cash Discount", "credit_amount": 30000},
+                                       {"particulars_raw": "Corporate Discount", "credit_amount": 13000}])
+    # Its Net Value has both discounts in it: the page proves them (2026-12-02; without a total
+    # that does, a discount above its entitlement is excess not confirmed).
+    from p2_support import add_extracted_field
+
+    add_extracted_field(journey, di_document_id=document_id, field_key="net_value", value="957000",
+                        document_type="customer_ledger")
     _sync(journey)
     _sql(journey, "INSERT INTO auditcore.commercial_line_source_values (tenant_id, journey_id, line_kind, "
                   "component_key, source_document_type, amount, source_document_id) "
@@ -328,37 +339,115 @@ def _kit(entitled="50000", billed=None, eligibility="ELIGIBLE_UNCLAIMED"):
               eligibility=eligibility)
 
 
-def test_an_unused_accessories_kit_given_as_cash_is_the_scheme_availed_not_listed():
-    """Scorpio Classic: the consumer scheme gives a Rs 50,000 accessories kit,
-    the NDC gives Rs 50,000 cash. Product owner 2026-11-21 (decision 1): as
-    per the consumer scheme, so the scheme availed -- not a breach, not listed."""
+def test_a_kit_taken_as_cash_is_cash_above_the_cash_offer_excess():
+    """Scorpio Classic: the consumer scheme gives a Rs 50,000 accessories kit and
+    no cash; the NDC gives Rs 50,000 cash and charges no accessories. Product
+    owner 2026-11-29 ("cash above the cash offer is excess"), replacing
+    2026-11-21's "scheme availed": excess, the whole amount, saying why."""
     cash = _d("CASH_DISCOUNT", "0", "50000", billed_from="document", eligibility="NOT_ELIGIBLE")
-    assert discount_variance_rows(_view([cash, _kit()])) == []
+    [row] = discount_variance_rows(_view([cash, _kit()]))
+    assert (row["status"], row["entitled"], row["variance"]) == (OVER, "0", "50000")
+    assert row["reason"] == ("cash above the scheme's cash offer of Rs 0; Rs 50,000 of the scheme's Accessories_Kit "
+                             "is not charged on the deal, so it was given as money")
 
 
-def test_only_what_is_above_the_cash_entitlement_and_the_kit_is_over():
+def test_accessories_charged_and_taken_off_are_the_kit_in_kind_not_cash():
+    """Live 29 Nov 2026, UTK-PP-261023-008: the scheme gives Rs 13,000 cash and
+    Rs 5,000 free accessories; the NDC charges accessories Rs 5,565 and takes
+    Rs 18,000 off. The customer got the accessories, not Rs 5,000: within, as the
+    scheme availed (2026-11-22: "5000 to be adjusted and 112 the amount to be
+    paid"). The same Rs 18,000 with no accessories charged is Rs 5,000 excess."""
+    from audit_core import uc03_discount_given as dg
+
+    cash = _d("CASH_DISCOUNT", "13000", "17999.72", billed_from="document", eligibility="ELIGIBLE")
+    charged = _view([cash, _kit("5000")], accessories="5565")
+    assert discount_variance_rows(charged) == []
+    [item] = [i for i in dg.assess_view(charged) if i["row"]["key"] == "CASH_DISCOUNT"]
+    assert item["status"] == "WITHIN" and item["schemeAvailed"]["cash"] == Decimal(13000)
+    assert [(t["key"], t["amount"]) for t in item["schemeAvailed"]["inKind"]] == [("ACCESSORIES_KIT", Decimal("4999.72"))]
+    [row] = discount_variance_rows(_view([cash, _kit("5000")]))
+    assert (row["status"], row["entitled"], row["variance"]) == (OVER, "13000", "4999.72")
+    # Accessories of Rs 3,000 charged: Rs 3,000 of the kit is in kind, the rest is cash.
+    [row] = discount_variance_rows(_view([cash, _kit("5000")], accessories="3000"))
+    assert (row["status"], row["entitled"], row["variance"]) == (OVER, "16000", "1999.72")
+    assert "Rs 2,000 of the scheme's Accessories_Kit is not charged on the deal" in row["reason"]
+
+
+def test_only_what_is_above_the_cash_and_the_kit_charged_is_over():
     cash = _d("CASH_DISCOUNT", "10000", "80000", billed_from="document", eligibility="ELIGIBLE")
-    rows = discount_variance_rows(_view([cash, _kit("50000")]))
+    rows = discount_variance_rows(_view([cash, _kit("50000")], accessories="50000"))
     assert [(r["status"], r["entitled"], r["variance"]) for r in rows] == [(OVER, "60000", "20000")]
 
 
-def test_the_whole_consumer_package_taken_as_cash_is_the_scheme_availed():
+def test_the_whole_consumer_package_charged_and_taken_off_is_the_scheme_availed():
     """Thar Roxx AX7L DAT 2WD (Shivnath, 2026-11-21): the September scheme gives
     accessories Rs 50,001 and the 4th-year warranty Rs 19,999, no cash; the NDC
-    charges both and takes "SCHEME Rs 70,000" off. Within the package: availed,
-    with a system remark naming both."""
+    charges both and takes "SCHEME Rs 70,000" off. Charged and taken off: the
+    scheme availed in kind, with a system remark naming both. With neither
+    charged it is Rs 70,000 of cash (2026-11-29)."""
     from audit_core import uc03_discount_given as dg
     from audit_core.uc03_system_remarks import scheme_availed_remarks
 
     cash = _d("CASH_DISCOUNT", "0", "70000", billed_from="document", eligibility="NOT_ELIGIBLE")
     ew = _d("EXT_WARRANTY_4TH_YR", "19999", None, billed_from=None, eligibility="ELIGIBLE_UNCLAIMED")
     discounts = [cash, _kit("50001"), ew]
-    assert discount_variance_rows(_view(discounts)) == []
-    [item] = [i for i in dg.assess(discounts) if i["row"]["key"] == "CASH_DISCOUNT"]
+    view = _view(discounts, accessories="50001", warranty="19999")
+    assert discount_variance_rows(view) == []
+    [item] = [i for i in dg.assess_view(view) if i["row"]["key"] == "CASH_DISCOUNT"]
     assert item["status"] == "WITHIN" and item["entitled"] == Decimal(70000)
     assert [t["key"] for t in item["schemeAvailed"]["inKind"]] == ["ACCESSORIES_KIT", "EXT_WARRANTY_4TH_YR"]
-    [remark] = scheme_availed_remarks(discounts)
+    [remark] = scheme_availed_remarks(view)
     assert remark["code"] == "CONSUMER_SCHEME_AVAILED" and "₹50,001" in remark["text"] and "₹19,999" in remark["text"]
+    assert discount_variance_rows(_view(discounts))[0]["variance"] == "70000" and scheme_availed_remarks(_view(discounts)) == []
+
+
+def test_every_screen_reads_one_judgment_of_a_discount_line():
+    """Product owner 2026-11-29 ("discounts shown at one place but audit summary it
+    is not"): the Deal's tag, the Audit Summary's conclusion and the Excess Discount
+    list are one judgment. Live that day, on 301 bookings, 51 lines read "More than
+    entitled" on the Deal and were not excess on the list."""
+    from audit_core import uc03_discount_given as dg
+    from audit_core.uc03_masters_alignment import ENTITLEMENT_UNKNOWN_RESULTS
+    from audit_core.uc03_p2_audit_summary import CANNOT, EXCEPTION, OK, conclude_benefit
+
+    statement = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "10000",
+                 "documentId": "doc-1"}
+    consumer = _d("CASH_DISCOUNT", "13000", "18000", billed_from="document", eligibility="ELIGIBLE")
+    dealer = {**_d("ADDITIONAL_DISCOUNT", "5000", "7000", billed_from="document", eligibility="ELIGIBLE"),
+              "grid": {"tier": "BASE", "tiers": {"BASE": "5000", "WITH_INSURANCE": "7000"}}}
+    doubted = {**_d("CORPORATE_PRIVILEGE", "2000", "10000", billed_from="document", eligibility="ELIGIBLE",
+                    sources=[statement]), "flags": ["OVER_ENTITLEMENT"]}
+    untyped = _d("UNCLASSIFIED_DISCOUNT", None, "9000", eligibility=None)
+    aside = {**_d("OTHER_SCHEME", "0", "4000"), "current": None, "flags": ["NOT_ON_STATEMENT", "OVER_ENTITLEMENT"]}
+    over = {**_d("EXCHANGE_BONUS", "20000", "35000", billed_from="document", eligibility="ELIGIBLE"),
+            "evidenceStatus": "VERIFIED", "scheme": {"code": "X"}}
+    view = _view([consumer, _kit("5000"), dealer, doubted, untyped, aside, over], policy="ACCOUNT_STATEMENT",
+                 accessories="5565")
+    dg.stamp(view, {"doc-1": "NDC (page 1): Net Value printed Rs 9,00,000, its rows add up to Rs 9,10,000"})
+    rows = {r["key"]: r for r in view["discounts"]}
+    assert {k: r["verdict"]["status"] for k, r in rows.items()} == {
+        "CASH_DISCOUNT": "WITHIN", "ACCESSORIES_KIT": "NOT_GIVEN", "ADDITIONAL_DISCOUNT": "OVER_UNLESS_INHOUSE",
+        "CORPORATE_PRIVILEGE": "READING_IN_DOUBT", "UNCLASSIFIED_DISCOUNT": "ENTITLEMENT_UNKNOWN",
+        "OTHER_SCHEME": "NOT_COUNTED", "EXCHANGE_BONUS": "OVER_ENTITLEMENT"}
+    # The Deal's tag: "More than entitled" on the excess line only.
+    assert [k for k, r in rows.items() if "OVER_ENTITLEMENT" in r["flags"]] == ["EXCHANGE_BONUS"]
+    # The list: the same statuses, the lines within their entitlement left out.
+    listed = {r["key"]: r["status"] for r in discount_variance_rows(view)}
+    assert listed == {k: r["verdict"]["status"] for k, r in rows.items()
+                      if r["verdict"]["status"] not in ("WITHIN", "NOT_GIVEN", "NOT_COUNTED")}
+    # The Audit Summary: an exception on the excess line only, the reason of each other line said.
+    concluded = {k: conclude_benefit(r, unknown_results=ENTITLEMENT_UNKNOWN_RESULTS) for k, r in rows.items()}
+    assert {k: c["conclusion"] for k, c in concluded.items() if c["conclusion"] in (EXCEPTION, OK, CANNOT)} == {
+        "CASH_DISCOUNT": OK, "ADDITIONAL_DISCOUNT": CANNOT, "CORPORATE_PRIVILEGE": CANNOT,
+        "UNCLASSIFIED_DISCOUNT": CANNOT, "EXCHANGE_BONUS": EXCEPTION}
+    assert "charged on the deal and taken off" in concluded["CASH_DISCOUNT"]["reason"]
+    assert "does not add up" in concluded["CORPORATE_PRIVILEGE"]["reason"]
+    # No standard price on the Deal (the model is not identified): nothing is judged, anywhere.
+    blind = _view([dict(over, flags=["OVER_ENTITLEMENT"])], standard=None)
+    dg.stamp(blind)
+    assert blind["discounts"][0]["verdict"]["status"] == "NOT_JUDGED" and blind["discounts"][0]["flags"] == []
+    assert discount_variance_rows(blind) == []
+    assert conclude_benefit(blind["discounts"][0], unknown_results=ENTITLEMENT_UNKNOWN_RESULTS)["conclusion"] == CANNOT
 
 
 def test_a_kit_an_accessories_invoice_uses_is_not_given_as_cash():
@@ -572,3 +661,205 @@ def test_the_rule_does_not_pass_a_discount_it_could_not_judge():
 
     outcome = excess_discount(_Facts())
     assert outcome.outcome == "SKIPPED" and "Not judged yet" in outcome.reason and "page 2" in outcome.reason
+
+
+def test_a_second_document_giving_the_same_figure_confirms_a_reading_in_doubt():
+    """Product owner 2026-12-01: "read and compare, if you are able to sync, it becomes
+    stronger case"; "we should be able to arrive at excess discounts given.. that is bottom
+    line". A discount above its entitlement on an NDC that does not add up is judged when the
+    invoice, the Tally ledger or a credit note gives the same figure; another figure, the
+    booking form's offer or a second name of the NDC itself confirms nothing."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 3): Net Value printed Rs 12,10,000, its rows add up to Rs 11,46,000"}
+    ndc = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "25000.00",
+           "documentId": "doc-1"}
+
+    def judged(*others: dict) -> dict:
+        row = _d("ADDITIONAL_DISCOUNT", "5000", "25000.00", billed_from="statement", eligibility="ELIGIBLE",
+                 sources=[ndc, *others])
+        [item] = discount_variance_rows(_view([row], policy="ACCOUNT_STATEMENT"), doubt)
+        return item
+
+    assert judged()["status"] == dg.READING_IN_DOUBT
+    invoice = {"document": "Vehicle invoice", "documentType": "vehicle_invoice", "documentId": "inv-1"}
+    assert judged({**invoice, "amount": "25000.40"})["status"] == OVER
+    # the invoice prints the discount before GST as the NDC gives it
+    assert judged({**invoice, "amount": "32000.00", "printedBeforeGst": "25000.00"})["status"] == OVER
+    assert judged({"document": "Customer ledger (Tally)", "documentType": "customer_ledger_tally",
+                   "amount": "25000", "documentId": "led-1"})["status"] == OVER
+    # ADI-RD-261116-040: the invoice gives another figure -- still in doubt
+    assert judged({**invoice, "amount": "7000.00"})["status"] == dg.READING_IN_DOUBT
+    assert judged({"document": "Booking form", "documentType": "booking_form", "amount": "25000",
+                   "documentId": "bk-1"})["status"] == dg.READING_IN_DOUBT
+    assert judged({"document": "NDC", "documentType": "customer_ledger", "amount": "25000",
+                   "documentId": "doc-1"})["status"] == dg.READING_IN_DOUBT
+    # the judgment says what confirmed it
+    row = _d("ADDITIONAL_DISCOUNT", "5000", "25000.00", billed_from="statement", eligibility="ELIGIBLE",
+             sources=[ndc, {**invoice, "amount": "25000.00"}])
+    [item] = dg.assess([row], doubt)
+    assert item["status"] == dg.OVER and item["confirmedBy"] == "the Vehicle invoice gives the same figure"
+    assert dg.verdict_of(item)["confirmedBy"] == item["confirmedBy"]
+    # ... on every screen, beside the line
+    assert dg.verdict_of(item)["reason"] == "the NDC does not add up, but the Vehicle invoice gives the same figure"
+
+
+def test_an_invoice_whose_discounts_add_up_to_the_ndcs_confirms_every_line_of_it():
+    """UTK-RM-261030-007's shape: the NDC's Scheme Rs 18,000 and Other Rs 7,000, the invoice one
+    discount of Rs 25,000 set aside as not the NDC's own. One discount split differently on the
+    two documents: the readings agree."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 2): Net Value printed Rs 10,02,765, its rows add up to Rs 10,07,905"}
+
+    def ndc(amount: str) -> dict:
+        return {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": amount,
+                "documentId": "doc-1"}
+
+    def rows(invoiced: str) -> list[dict]:
+        scheme = _d("CASH_DISCOUNT", "18000", "18000", billed_from="statement", eligibility="ELIGIBLE",
+                    sources=[ndc("18000")])
+        dealer = _d("ADDITIONAL_DISCOUNT", "5000", "7000", billed_from="statement", eligibility="ELIGIBLE",
+                    sources=[ndc("7000")])
+        aside = {**_d("UNCLASSIFIED_DISCOUNT", None, invoiced, eligibility=None), "current": None,
+                 "flags": ["INVOICES_DISAGREE"],
+                 "sources": [{"document": "Vehicle invoice", "documentType": "vehicle_invoice", "amount": invoiced,
+                              "documentId": "inv-1"}]}
+        return [scheme, dealer, aside]
+
+    assert dg.total_confirmed_by(rows("25000.00")) == "Vehicle invoice"
+    by_key = {i["row"]["key"]: i for i in dg.assess(rows("25000.00"), doubt)}
+    assert by_key["ADDITIONAL_DISCOUNT"]["status"] == dg.OVER
+    assert by_key["ADDITIONAL_DISCOUNT"]["variance"] == Decimal(2000)
+    assert by_key["ADDITIONAL_DISCOUNT"]["confirmedBy"] == "the discounts on the Vehicle invoice add up to the NDC's"
+    # another total confirms nothing
+    assert dg.total_confirmed_by(rows("20000.00")) is None
+    by_key = {i["row"]["key"]: i for i in dg.assess(rows("20000.00"), doubt)}
+    assert by_key["ADDITIONAL_DISCOUNT"]["status"] == dg.READING_IN_DOUBT
+    # two invoices are never added together to make the NDC's total
+    two = rows("12500.00")
+    two.append({**two[-1], "key": "OTHER_SCHEME",
+                "sources": [{**two[-1]["sources"][0], "documentId": "inv-2"}]})
+    assert dg.total_confirmed_by(two) is None
+
+
+def test_two_ndc_pages_giving_a_line_different_amounts_put_it_in_doubt():
+    """Product owner 2026-12-01 ("read and compare"). UTK-SU-261020-006, both pages looked at: the
+    Vehicle Account Statement gives Other Discount Rs 7,000, the Final Vehicle Accounts Statement
+    was read Rs 9,000 and still adds up. Which is right is a question for the paper: the line is
+    listed apart with both amounts, unless a second document gives the figure in use."""
+    from audit_core import uc03_discount_given as dg
+    from audit_core.uc03_p2_audit_rules import excess_discount
+
+    ndc = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "9000.00",
+           "documentId": "doc-1"}
+    apart = {"doc-1:ADDITIONAL_DISCOUNT": "Rs 9,000 on the page in use, Rs 7,000 on another"}
+
+    def row(*others: dict) -> dict:
+        return _d("ADDITIONAL_DISCOUNT", "5000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[ndc, *others])
+
+    [item] = dg.assess([row()], apart)
+    assert item["status"] == dg.READING_IN_DOUBT
+    assert item["reason"] == ("the NDC's pages give different amounts: Rs 9,000 on the page in use, "
+                              "Rs 7,000 on another")
+    # another line of the same page, or the same line of another booking's page, is untouched
+    [item] = dg.assess([row()], {"doc-1:CASH_DISCOUNT": "..."})
+    assert item["status"] == dg.OVER
+    [item] = dg.assess([row()], {"doc-9:ADDITIONAL_DISCOUNT": "..."})
+    assert item["status"] == dg.OVER
+    # the invoice gives the figure in use: judged, and the reason says so
+    invoice = {"document": "Vehicle invoice", "documentType": "vehicle_invoice", "documentId": "inv-1",
+               "amount": "9000.00"}
+    [item] = dg.assess([row(invoice)], apart)
+    assert item["status"] == dg.OVER
+    assert item["reason"] == "the NDC's pages give different amounts, but the Vehicle invoice gives the same figure"
+    # within its entitlement nothing is in question
+    within = _d("ADDITIONAL_DISCOUNT", "9000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                sources=[ndc])
+    [item] = dg.assess([within], apart)
+    assert item["status"] == dg.WITHIN
+
+    class _Facts:
+        def __init__(self) -> None:
+            self.sheet = _view([row()], invoice=False, price=None, policy="ACCOUNT_STATEMENT")
+            self.ndc_in_doubt = apart
+
+    outcome = excess_discount(_Facts())
+    assert outcome.outcome == "SKIPPED" and "the NDC's pages give different amounts" in outcome.reason
+
+
+def test_the_pages_that_disagree_on_a_discount_are_read_from_the_copies() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from audit_core import uc03_account_statement as statement
+
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    rows = [{"particulars_raw": "Vehicle cost", "debit_amount": 891000},
+            {"particulars_raw": "Scheme Discount", "credit_amount": 13000}]
+
+    def doc(name: str, other: int, minutes: int) -> tuple[dict, list[dict]]:
+        return ({"documentId": name, "evidenceId": name, "linkedAtUtc": now + timedelta(minutes=minutes), "fields": {}},
+                [*rows, {"particulars_raw": "Other Discount (if any)", "credit_amount": other}])
+
+    _, copies = statement.combine_statements([doc("final", 9000, 30), doc("first", 7000, 0)])
+    assert statement.pages_disagreeing(copies) == {
+        "final:ADDITIONAL_DISCOUNT": "Rs 9,000 on the page in use, Rs 7,000 on another"}
+    # pages that agree, and a line only one page gives, are no disagreement
+    _, copies = statement.combine_statements([doc("final", 7000, 30), doc("first", 7000, 0)])
+    assert statement.pages_disagreeing(copies) == {}
+    _, copies = statement.combine_statements([doc("final", 7000, 30), ({**doc("first", 0, 0)[0]}, rows)])
+    assert statement.pages_disagreeing(copies) == {}
+
+
+def test_a_line_a_printed_total_of_the_page_proves_is_judged_though_the_page_does_not_add_up():
+    """Product owner 2026-12-02: the cash discount counted with the money received is proven by the
+    Total Receipt, whatever a misread charge does to the Net Value. Another line of the page is not."""
+    from audit_core import uc03_discount_given as dg
+
+    doubt = {"doc-1": "NDC (page 3): Net Value printed Rs 26,68,137, its rows add up to Rs 26,68,218",
+             "doc-1:proven": "ADDITIONAL_DISCOUNT"}
+
+    def row(key: str) -> dict:
+        return _d(key, "5000", "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[{"document": "NDC (Account Statement)", "documentType": "account_statement",
+                            "amount": "9000.00", "documentId": "doc-1"}])
+
+    [item] = dg.assess([row("ADDITIONAL_DISCOUNT")], doubt)
+    assert item["status"] == dg.OVER and item["variance"] == Decimal(4000)
+    [item] = dg.assess([row("CASH_DISCOUNT")], doubt)
+    assert item["status"] == dg.READING_IN_DOUBT
+    [item] = dg.assess([row("ADDITIONAL_DISCOUNT")], {"doc-1": doubt["doc-1"]})
+    assert item["status"] == dg.READING_IN_DOUBT
+
+
+def test_an_excess_line_no_total_of_its_page_proves_is_excess_not_confirmed():
+    """Product owner 2026-12-02: "put excess discount which is not confirmed with a added tag not
+    confirmed.. but pls show". The page's charges add up; no total it prints has the discount in
+    it. The line is shown as excess not confirmed with why -- unless a second document gives the
+    same figure, or the line is within its entitlement."""
+    from audit_core import uc03_discount_given as dg
+
+    why = "NDC (page 23): no total the page prints adds up with this discount in it"
+    proofs = {"doc-1:unproven": why}
+    ndc = {"document": "NDC (Account Statement)", "documentType": "account_statement", "amount": "9000.00",
+           "documentId": "doc-1"}
+
+    def row(given: str = "5000", *others: dict) -> dict:
+        return _d("ADDITIONAL_DISCOUNT", given, "9000.00", billed_from="statement", eligibility="ELIGIBLE",
+                  sources=[ndc, *others])
+
+    [item] = dg.assess([row()], proofs)
+    assert item["status"] == dg.READING_IN_DOUBT and item["variance"] == Decimal(4000) and item["reason"] == why
+    # a total of the page proves this line: judged
+    [item] = dg.assess([row()], {**proofs, "doc-1:proven": "ADDITIONAL_DISCOUNT"})
+    assert item["status"] == dg.OVER
+    # the invoice gives the same figure: judged, and it says so
+    invoice = {"document": "Vehicle invoice", "documentType": "vehicle_invoice", "documentId": "inv-1",
+               "amount": "9000.00"}
+    [item] = dg.assess([row("5000", invoice)], proofs)
+    assert item["status"] == dg.OVER
+    assert item["reason"] == "no total of the NDC proves it, but the Vehicle invoice gives the same figure"
+    # within its entitlement nothing is in question
+    [item] = dg.assess([row("9000")], proofs)
+    assert item["status"] == dg.WITHIN

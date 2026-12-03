@@ -400,3 +400,130 @@ def test_uploads_that_follow_one_another_must_continue_the_balance() -> None:
     assert [(b["after"], b["difference"]) for b in breaks] == [("2026-11-03", "150.00")]
     # overlapping uploads (the same days again) are not a break
     assert balance_breaks([_stmt(1, 4, "100", "500"), _stmt(1, 6, "100", "900")]) == []
+
+
+def test_a_six_digit_cheque_number_with_its_leading_zero_ties_the_cheque() -> None:
+    # 2026-11-30: the leading zero was stripped and a five-digit number never compared
+    results = _run([_receipt("r", "512340", 1, mode="CHEQUE", ref="043127")],
+                   [_credit("c1", "512340", "CLG/043127/281026/State Bank/RAMESH KUMAR SA")])
+    assert (results["r"].outcome, results["r"].basis) == (br.MATCHED, br.REFERENCE)
+    column = _credit("c2", "512340", "CLEARING")
+    column.cheque_number = "043127"
+    assert br.reference_hit(_receipt("r", "512340", 1, ref="43127"), column)
+    # a short number is a whole part of the narration, never a piece of a longer one
+    assert not br.reference_hit(_receipt("r", "1", 1, ref="000001"), _credit("c3", "1", "NEFT/HDFC BANK/0001"))
+
+
+def test_a_credit_read_as_own_money_is_the_receipts_on_its_reference_only() -> None:
+    receipt = _receipt("r", "245000", 3, mode="IMPS", ref="621100123456/RAMESHKU/BANKOFBA/Self/9")
+    credit = _credit("c1", "245000", "IMPS/P2A/621100123456/RAMESHKU/B ANKOFBA/Self/91955", day=3)
+    assert credit.kind == br.K_INTERNAL
+    assert _run([receipt], [credit])["r"].outcome == br.MATCHED
+    # without the reference, own money stays own money
+    assert _run([_receipt("r", "245000", 3)], [credit])["r"].outcome == br.NOT_FOUND
+
+
+def test_a_name_the_bank_cut_short_still_names_the_customer() -> None:
+    assert br.name_hit(["RAMESH KUMAR SAHUKAR"], "CLG/043127/281026/State Bank/RAMESH KUMAR SAHU") == br.NAME
+    assert br.name_hit(["RAMESH KUMAR SAHUKAR"], "RTGS/BARBR520261005/RAM ESH KUMAR SAHUK/BANK OF BARODA/") == br.NAME
+    # mid-narration, the cut word must end the field
+    assert br.name_hit(["RAMESH KUMAR SAHUKAR"], "RTGS/X/RAMESH KUMAR SAHU MOTORS/BANK") is None
+    # one RTGS receipted once, paid as two credits: one carries the UTR, the other the cut name
+    results = _run([_receipt("r", "1200000", 1, mode="RTGS", ref="BARBR52026100500910311/RAMESH KUMAR SAHUKA",
+                             names=("RAMESH KUMAR SAHUKAR",))],
+                   [_credit("c1", "950000", "RTGS/BARBR52026100500910311/RAM ESH KUMAR SAHUKA/BANK OF BARODA/", day=1),
+                    _credit("c2", "250000", "RTGS/BARBR52026100500910312/RAM ESH KUMAR SAHUKA/BANK OF BARODA/", day=1)])
+    assert results["r"].outcome == br.MATCHED and sorted(results["r"].credit_keys) == ["c1", "c2"]
+
+
+def test_a_gateway_or_pos_receipt_not_found_is_settled_in_a_batch() -> None:
+    receipt = _receipt("r", "100000", 2)
+    receipt.method = "ICICI BANK POS MACHINE RECEIPTS"
+    phonepe = _receipt("p", "21000", 2, journey="J2")
+    phonepe.method = "PHONE PAY- AMC"
+    plain = _receipt("n", "33000", 2, journey="J3")
+    results = _run([receipt, phonepe, plain], [])
+    assert results["r"].outcome == results["p"].outcome == br.CARD
+    assert results["n"].outcome == br.NOT_FOUND
+    # still tied when the customer's own credit names them
+    named = _receipt("q", "21000", 2, names=("SUNITA BEHERA",))
+    named.method = "PHONE PAY"
+    assert _run([named], [_credit("c", "21000", "UPI/628000000001/SUNITA BEHERA/XX12@ybl/SBI", day=2)]
+                )["q"].outcome == br.MATCHED
+
+
+def test_a_page_footer_is_cut_off_a_narration_read_before_the_fix() -> None:
+    from audit_core.bank_statement_parsers import without_page_footer
+    assert without_page_footer("NEFT CR-KKBK0000958-SAMPLE TRADERS LIMITED this statement will be considered "
+                               "correct if no error is reported within 30 days branch GSTN:21AAAAA0000A1ZZ") \
+        == "NEFT CR-KKBK0000958-SAMPLE TRADERS"
+    assert without_page_footer("KKBK262700000000ofreceiptofstatement.Theaddressonthis400013PageNo.:5") \
+        == "KKBK262700000000"
+    assert without_page_footer("NEFT CR-UNITED TRADERS LIMITED-SAMPLE MOTORS") == "NEFT CR-UNITED TRADERS LIMITED-SAMPLE MOTORS"
+
+
+def test_gateway_money_is_left_to_verify_in_the_rollup_as_in_the_journeys_status() -> None:
+    found = _receipt("a", "21000", 4, journey="J1", ref="SBIN526308595478")
+    gateway = _receipt("g", "40000", 4, journey="J1")
+    gateway.method = "PHONE PAY"
+    results, _ = br.reconcile([found, gateway],
+                              [_credit("c1", "21000", "NEFT/SBIN526308595478/SOMEBODY/STATE BANK")], [STATEMENT])
+    rollup = journey_rollup(results)["J1"]
+    assert (rollup["status"], rollup["verified"], rollup["left"], rollup["card"]) == (
+        "PARTIAL", Decimal(21000), Decimal(40000), Decimal(40000))
+
+
+def test_a_statement_of_another_dealerships_account_is_refused() -> None:
+    from audit_core.uc03_p2_bank_statements import holder_of_another_dealer
+    dealers = [{"dealer_id": "u", "dealer_name": "Utkal Mahindra"}, {"dealer_id": "s", "dealer_name": "Shivnath Motors"},
+               {"dealer_id": "a", "dealer_name": "Aditya Motors"}]
+    assert holder_of_another_dealer("SHIVNATH MOTORS (INDIA) PRIVATE LIMITED", "u", dealers) == "Shivnath Motors"
+    assert holder_of_another_dealer("SHIVNATH MOTORS (INDIA) PRIVATE LIMITED", "s", dealers) is None
+    assert holder_of_another_dealer("ADITYA CAR AUTOMOTIVES PVT LTD", "a", dealers) is None
+    assert holder_of_another_dealer("SOME OTHER TRADERS", "u", dealers) is None
+    assert holder_of_another_dealer(None, "u", dealers) is None
+
+
+def _workbook(sheets: dict[str, list[list]]) -> bytes:
+    from openpyxl import Workbook
+    book = Workbook()
+    book.remove(book.active)
+    for title, rows in sheets.items():
+        sheet = book.create_sheet(title)
+        for row in rows:
+            sheet.append(row)
+    out = io.BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def test_a_workbook_of_accounts_reads_a_statement_a_sheet_from_the_day_receipts_start() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    header = ["DATE", "VALUE DATE", "DESCRIPTION", "REF NO./CHEQUE NO.", "DEBIT", "CREDIT", "BALANCE"]
+    rows = [header,
+            [date(2023, 4, 1), date(2023, 4, 1), "BY TRANSFER-UPI/CR/1/OLD", "", None, 100.0, 100.0],
+            # 3 Oct typed day-first, stored by Excel as 10 Mar; the 25th, not a date to Excel, stays text
+            [date(2026, 3, 10), date(2026, 3, 10), "BY TRANSFER-UPI/CR/2/RAMESH", "", None, 21000.0, 21100.0],
+            ["25-10-2026", "25-10-2026", "BY TRANSFER-NEFT/3/SUNITA", "", None, 50000.0, 71100.0],
+            # 11 Nov stored as 11 Nov is no exchange: day and month alike
+            [date(2026, 11, 11), date(2026, 11, 11), "BY TRANSFER-UPI/CR/4/ANIL", "", None, 5000.0, 76100.0],
+            ["28-11-2026", "28-11-2026", "BY TRANSFER-UPI/CR/5/RAVI", "", None, 1000.0, 77100.0]]
+    data = _workbook({"SBI-788": rows, "AXIS-707": [header, ["15-10-2026", "15-10-2026", "NEFT/X", "", None, 9.0, 9.0]],
+                      "Notes": [["no table here"]]})
+    statements = read_statements(data, "ALL BANK.xlsx", since=date(2026, 9, 1))
+    assert [(s.account_number, s.bank_name) for s in statements] == [("SBI-788", "State Bank of India"),
+                                                                    ("AXIS-707", "Axis Bank")]
+    first = statements[0]
+    assert [t.txn_date for t in first.transactions] == [date(2026, 10, 3), date(2026, 10, 25), date(2026, 11, 11),
+                                                        date(2026, 11, 28)]
+    assert (first.period_from, first.period_to) == (date(2026, 10, 3), date(2026, 11, 28))
+    assert any("exchanged put right" in n for n in first.notes)
+
+
+def test_exchanged_dates_are_put_right_only_between_their_neighbours() -> None:
+    from audit_core.bank_statement_parsers import repaired_dates
+    assert repaired_dates([date(2025, 12, 30), date(2026, 11, 1), date(2026, 1, 14)]) == [
+        date(2025, 12, 30), date(2026, 1, 11), date(2026, 1, 14)]
+    # a date that fits where it stands stays, exchanged or not
+    assert repaired_dates([date(2026, 10, 20), date(2026, 10, 5), date(2026, 10, 25)]) == [
+        date(2026, 10, 20), date(2026, 10, 5), date(2026, 10, 25)]
