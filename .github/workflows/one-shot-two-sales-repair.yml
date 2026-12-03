@@ -15,6 +15,10 @@ name: One-shot two sales on one booking (DEV)
 #   MODE undo-dry-run  asks for BULK_JOIN_UNDO as a dry run for REPAIR_UNDO
 #                      (pages of several sales carried into one booking).
 #   MODE undo          the same, to act. Only once that job is deployed.
+#   MODE alerts-dry-run  asks for SAME_SALE_SETTLE as a dry run on the bookings
+#                      of the "the OTF differs" alerts still showing: the job
+#                      row says which come down (a customer's two bookings).
+#   MODE alerts        the same, to act.
 # The log carries journey references, page counts and decisions only -- never
 # a customer's name, a file's name or a number read off a paper.
 # Run again by changing RUN below.
@@ -37,8 +41,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      RUN: '4'
-      MODE: undo
+      RUN: '5'
+      MODE: alerts-dry-run
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
