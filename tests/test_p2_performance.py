@@ -916,7 +916,11 @@ def test_the_upload_summary_finds_a_bulk_file_through_its_indexes(setup):
         assert answer == rows(as_before)
         channel = {r[0]: r[6] for r in answer}
         assert (channel[direct], channel[by_bulk], channel[carried]) == ("direct", "bulk", "drive")
-        # Before, an index could at most narrow to the Project; now each lookup has its own.
-        before, now_plan = plan(as_before), plan(uk._SQL)
-        for index in ("ix_p2_bulk_files_batch", "ix_p2_bulk_files_journey"):
-            assert index not in before and index in now_plan, index
+        def by_its_upload(sql: str) -> bool:
+            """Whether the bulk file of an upload is gone to through an index on the upload."""
+            return any("Index Cond" in line and "batch_id = up.first_batch" in line for line in plan(sql).splitlines())
+
+        # Before, an index could at most narrow to the Project and the upload was compared row by
+        # row; now the upload is what the index is asked for.
+        assert not by_its_upload(as_before)
+        assert by_its_upload(uk._SQL)
