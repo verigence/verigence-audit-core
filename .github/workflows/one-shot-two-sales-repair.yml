@@ -19,6 +19,10 @@ name: One-shot two sales on one booking (DEV)
 #                      of the "the OTF differs" alerts still showing: the job
 #                      row says which come down (a customer's two bookings).
 #   MODE alerts        the same, to act.
+#   MODE papers-dry-run / papers  asks for VEHICLE_PAPER_MOVE: a paper of one
+#                      vehicle filed on another vehicle's booking goes to its
+#                      own booking. The dry run with no REPAIR_PAPER_REFERENCES
+#                      looks at every booking whose files show two vehicles.
 #   MODE rerun-dry-run / rerun  asks for RULES_RERUN on REPAIR_RERUN_REFERENCES:
 #                      the bookings' own checks run again (a "same vehicle"
 #                      finding between two vehicles is replaced).
@@ -44,8 +48,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      RUN: '8'
-      MODE: rerun
+      RUN: '9'
+      MODE: papers-dry-run
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
