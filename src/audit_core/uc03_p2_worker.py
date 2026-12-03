@@ -5521,6 +5521,12 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # changes or deletes the source file.
         from audit_core.uc03_file_move import run_file_move
         return run_file_move, (engine, tag, reports)
+    if kind == "BULK_JOIN_UNDO":
+        # Pages of several sales carried into one booking by a bulk join are taken
+        # back out and the drop's files read again, one journey per sale
+        # (2026-12-03): see uc03_bulk_join_undo. Dry run unless "-commit".
+        from audit_core.uc03_bulk_join_undo import run_bulk_join_undo
+        return run_bulk_join_undo, (engine, tag, reports)
     if kind == "FILE_MOVE_RESEND":
         # The moved files' pages that failed on our side are sent again
         # (2026-11-01): see uc03_file_move.run_file_move_resend.
