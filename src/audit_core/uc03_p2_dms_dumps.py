@@ -1299,7 +1299,10 @@ _DATE_COPIES_SQL = """
     JOIN auditcore.evidence e
       ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
      AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
-    WHERE f.tenant_id = :t AND CAST(f.journey_id AS text) = ANY(:js) AND f.field_key = :fk
+    -- The Journeys are named as ids, not as text (3 Dec 2026): compared as text the index on the
+    -- Journey could not be used, and each dump read 1.3 GB of the Project's values to find the
+    -- dates of the few hundred Journeys it matched.
+    WHERE f.tenant_id = :t AND f.journey_id = ANY(CAST(:js AS uuid[])) AND f.field_key = :fk
       AND COALESCE(e.document_type_key, f.source_document_type_key) = ANY(:docs)
       AND f.source_canonical_field_id IS NOT NULL AND f.source_fact_version IS NOT NULL
     ORDER BY f.journey_id, f.di_document_id, f.source_fact_version DESC NULLS LAST, f.updated_at_utc DESC
@@ -1317,7 +1320,8 @@ _NEWER_DUMP_DATE_SQL = """
     WHERE r.tenant_id = :t AND u.status = 'ACTIVE' AND u.dump_kind = :k AND u.dump_id <> CAST(:id AS uuid)
       AND (u.business_date > :bd OR (u.business_date = :bd AND u.uploaded_at_utc > :ua))
       AND r.outcome = 'MATCHED' AND r.match_basis = :basis AND r.event_date IS NOT NULL
-      AND CAST(r.journey_id AS text) = ANY(:js)
+      -- By id, and said to be there: the index on the rows' Journey holds only rows that have one.
+      AND r.journey_id IS NOT NULL AND r.journey_id = ANY(CAST(:js AS uuid[]))
 """
 
 
