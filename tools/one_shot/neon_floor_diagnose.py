@@ -183,7 +183,26 @@ def part_four() -> None:
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'audit_core_runtime'""")
 
 
+def part_five() -> None:
+    """The duplicate lookups in real use: the statements before migration 0269 and after."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "duplicate lookups as the application ran them (old and new statements)", """
+            SELECT CASE WHEN s.query ~ 'UNION' THEN 'new' ELSE 'old' END AS statement,
+                   CASE WHEN s.query ~ 'AS kind|v\\.kind' THEN 'same number' ELSE 'same customer' END AS lookup,
+                   s.calls, round(s.total_exec_time / 1000, 1) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   round(s.max_exec_time::numeric) AS worst_ms,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
+                   s.rows / GREATEST(s.calls, 1) AS rows_per_call
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'audit_core_runtime'
+              AND (s.query ~ '^\\s*SELECT DISTINCT v\\.journey_id, v\\.kind, v\\.number'
+                   OR s.query ~ '^\\s*SELECT k\\.journey_id\\s+FROM auditcore\\.journey_document_extracted_fields k')
+            ORDER BY 2, 1""")
+        show(conn, "application totals now", """
+            SELECT now() AS now_utc, sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'audit_core_runtime'""")
+
+
 if __name__ == "__main__":
-    part_four()
-# reading 05:17
-# reading 06:04
+    part_five()
