@@ -263,5 +263,46 @@ def part_seven() -> None:
                    'journey_document_extracted_fields', 'document_field_values', 'p2_control_state')""")
 
 
+def part_eight() -> None:
+    """Document Intelligence: what its deletes and reads scan in full, and which indexes exist."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "foreign keys whose child columns no index starts with (child table over 2 MB)", """
+            SELECT c.conrelid::regclass::text AS child, c.confrelid::regclass::text AS parent, c.conname,
+                   (SELECT string_agg(a.attname, ',' ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) AS child_columns,
+                   c.confdeltype AS on_delete, round(pg_relation_size(c.conrelid) / 1048576.0) AS child_mb
+            FROM pg_constraint c
+            WHERE c.contype = 'f' AND c.connamespace IN (SELECT oid FROM pg_namespace WHERE nspname IN ('docintel', 'auditcore'))
+              AND pg_relation_size(c.conrelid) > 2 * 1048576
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_index i WHERE i.indrelid = c.conrelid AND i.indisvalid AND i.indpred IS NULL
+                    AND (SELECT array_agg(x ORDER BY x) FROM unnest((i.indkey::int2[])[0:cardinality(c.conkey) - 1]) x)
+                        = (SELECT array_agg(x ORDER BY x) FROM unnest(c.conkey) x))
+            ORDER BY pg_relation_size(c.conrelid) DESC LIMIT 40""")
+        show(conn, "indexes on the Document Intelligence tables its deletes name", """
+            SELECT tablename, indexname, regexp_replace(indexdef, '^.* USING ', '') AS definition
+            FROM pg_indexes WHERE schemaname = 'docintel'
+              AND tablename IN ('extracted_facts', 'document_field_values', 'documents', 'document_artifacts',
+                                'processor_invocations', 'processing_runs', 'validation_results', 'document_classifications')
+            ORDER BY 1, 2""")
+        show(conn, "Document Intelligence statements by pages touched (top 18)", """
+            SELECT s.calls, round(s.total_exec_time / 1000) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1048576) AS gb_touched,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 260) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'di_runtime' ORDER BY s.shared_blks_read + s.shared_blks_hit DESC LIMIT 18""")
+        show(conn, "Document Intelligence totals", """
+            SELECT sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'di_runtime'""")
+        show(conn, "full scans of Document Intelligence tables", """
+            SELECT relname, seq_scan, seq_tup_read, idx_scan, round(pg_relation_size(relid) / 1048576.0) AS size_mb, last_seq_scan
+            FROM pg_stat_user_tables WHERE schemaname = 'docintel' ORDER BY seq_tup_read DESC LIMIT 12""")
+        show(conn, "row security on Document Intelligence tables", """
+            SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'docintel' AND c.relkind = 'r' AND c.relname IN ('extracted_facts', 'document_field_values', 'documents')""")
+
+
 if __name__ == "__main__":
-    part_seven()
+    part_eight()
