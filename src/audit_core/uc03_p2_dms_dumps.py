@@ -1320,8 +1320,10 @@ _NEWER_DUMP_DATE_SQL = """
     WHERE r.tenant_id = :t AND u.status = 'ACTIVE' AND u.dump_kind = :k AND u.dump_id <> CAST(:id AS uuid)
       AND (u.business_date > :bd OR (u.business_date = :bd AND u.uploaded_at_utc > :ua))
       AND r.outcome = 'MATCHED' AND r.match_basis = :basis AND r.event_date IS NOT NULL
-      -- By id, and said to be there: the index on the rows' Journey holds only rows that have one.
-      AND r.journey_id IS NOT NULL AND r.journey_id = ANY(CAST(:js AS uuid[]))
+      -- Compared as text on purpose (3 Dec 2026): this read is best made from the newer dumps'
+      -- own rows. Named as ids it went to every dump row of each Journey instead and, measured
+      -- on the live database that day, touched 56 MB a call against 31 MB this way.
+      AND CAST(r.journey_id AS text) = ANY(:js)
 """
 
 
