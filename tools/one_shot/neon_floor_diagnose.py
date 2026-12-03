@@ -207,4 +207,4 @@ def part_five() -> None:
 
 if __name__ == "__main__":
     part_five()
-    part_four()
+    main()
