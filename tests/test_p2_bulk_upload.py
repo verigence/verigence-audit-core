@@ -355,6 +355,37 @@ def test_a_delivery_file_joins_the_customers_booking_and_its_new_pages_are_carri
     assert carried == 1  # only the invoice page; the KYC page was already there
 
 
+def test_a_file_is_not_settled_before_its_pages_are_put_together_into_documents(s):
+    """3 Dec 2026: the settle ran after the last page was classified and before the pages were
+    grouped -- the booking form, read once as a whole document, was not read yet -- found no
+    booking number in common and left the file a booking of its own."""
+    booking = s.journey
+    _identity(booking, otf="047")
+    bulk_id = _drop(s, {"Asha Das delivery.pdf": b"%PDF delivery file"})
+    _run_upload(s, bulk_id)
+    [file] = _files(s, bulk_id)
+    read_on = _read(s, file["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(read_on)  # its PAN is read; its booking form is not yet a document
+
+    def grouping(status: str) -> None:
+        with s.journey.engine.begin() as c:
+            set_tenant_context(c, s.journey.tenant_id)
+            c.execute(text("UPDATE auditcore.p2_upload_batches SET grouping_status=:g WHERE tenant_id=:t "
+                           "AND journey_id=:j"), {"g": status, "t": s.journey.tenant_id, "j": file["journey_id"]})
+
+    for waiting in ("PENDING", "GROUPING"):
+        grouping(waiting)
+        assert _settle(s, bulk_id)["settled"] == {}
+    form = uuid4()
+    add_evidence(read_on, di_document_id=form, document_type_key="booking_form")
+    add_extracted_field(read_on, di_document_id=form, field_key="booking_reference_number", value="047",
+                        document_type="booking_form")
+    grouping("GROUPED")
+    assert _settle(s, bulk_id)["settled"] == {"ADDED_TO_BOOKING": 1}
+    [file] = _files(s, bulk_id)
+    assert file["placed_journey_id"] == booking.journey_id and _exists(s, booking.journey_id)
+
+
 def test_a_file_of_the_customer_with_another_otf_is_not_joined(s):
     """Product owner 2026-11-14: one customer can have several bookings; then only the OTF
     differs. The read journey stays a booking of its own and is never deleted."""

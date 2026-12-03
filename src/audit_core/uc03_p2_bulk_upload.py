@@ -100,6 +100,9 @@ _WAITING_UNITS = (
     "CLASSIFYING", "EXTRACTING", "SYNCING_TO_AUDIT_CORE", "RETRY_WAIT",
 )
 _IN_FLIGHT_BATCHES = ("AWAITING_UPLOAD", "UPLOADED", "SPLITTING")
+# A file of several pages whose pages are classified but not yet put together into documents:
+# the documents read once as a whole (the booking form among them) are not read yet.
+_GROUPING_PENDING = ("PENDING", "GROUPING")
 _SETTLED_OUTCOMES = ("EXACT_DUPLICATE", "NEW_BOOKING", "ADDED_TO_BOOKING", "KEPT_FOR_REVIEW", "FAILED", "REPLACED")
 
 
@@ -870,16 +873,26 @@ def run_bulk_upload(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
 
 
 def _still_reading(connection: Connection, tenant_id: str, journey_id: UUID) -> bool:
+    """Pages of the journey are still to be read: an upload not yet split, a page or document
+    on its way through Document Intelligence, or -- 3 Dec 2026 -- a file whose classified pages
+    are not yet put together into documents. Between the last page being classified and the
+    documents being made no page is "waiting", and the settle decided in that gap: for
+    ADI-BO-261203-005, -008 and -010 it ran 1 to 44 seconds before their pages were grouped and
+    over a minute before their booking number was read, found "no OTF in common" with the
+    customer's booking, and left them as bookings of their own; the same-file rule then deleted
+    the customer's earlier booking as the smaller copy instead of the file joining it."""
     return bool(connection.execute(
         text(
             """
             SELECT EXISTS (SELECT 1 FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND journey_id=:j
-                           AND batch_status = ANY(:flight))
+                           AND (batch_status = ANY(:flight)
+                                OR (grouping_status = ANY(:grouping) AND batch_status <> 'CANCELLED')))
                 OR EXISTS (SELECT 1 FROM auditcore.p2_document_queue WHERE tenant_id=:t AND journey_id=:j
                            AND queue_status = ANY(:waiting))
             """
         ),
-        {"t": tenant_id, "j": journey_id, "flight": list(_IN_FLIGHT_BATCHES), "waiting": list(_WAITING_UNITS)},
+        {"t": tenant_id, "j": journey_id, "flight": list(_IN_FLIGHT_BATCHES), "waiting": list(_WAITING_UNITS),
+         "grouping": list(_GROUPING_PENDING)},
     ).scalar_one())
 
 
