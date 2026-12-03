@@ -335,7 +335,31 @@ def part_nine() -> None:
             FROM pg_indexes WHERE schemaname = 'auditcore' AND tablename = 'p2_work_queue' ORDER BY 1""")
 
 
+def part_ten() -> None:
+    """After #1023: the dump reads, the names read and the upload summary, each statement text on its own."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "dump reads, names and upload summary by statement text and role", """
+            SELECT r.rolname AS role,
+                   CASE WHEN s.query ~ 'people_names' THEN 'names of people'
+                        WHEN s.query ~ '^\\s*WITH up AS' THEN 'upload summary' || CASE WHEN s.query ~ 'UNION ALL' THEN ' (by index)' ELSE ' (before)' END
+                        WHEN s.query ~ 'DISTINCT ON \\(f\\.journey_id, f\\.di_document_id, f\\.field_key\\)' THEN 'dump field copies'
+                        WHEN s.query ~ 'DISTINCT ON \\(f\\.journey_id, f\\.di_document_id\\)\\s+CAST' THEN 'dump date copies'
+                        ELSE 'newer dump dates' END
+                     || CASE WHEN s.query ~ 'p2_dms|source_canonical_field_id' THEN CASE WHEN s.query ~ 'uuid\\[\\]' THEN ' (by id)' ELSE ' (as text)' END ELSE '' END AS statement,
+                   s.calls, round(s.total_exec_time / 1000) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE s.query ~ 'FROM auditcore\\.people_names WHERE actor_id IN' OR s.query ~ '^\\s*WITH up AS'
+               OR (s.query ~ 'DISTINCT ON \\(f\\.journey_id, f\\.di_document_id' AND s.query ~ 'source_canonical_field_id, f\\.source_fact_version')
+               OR s.query ~ 'SELECT DISTINCT CAST\\(r\\.journey_id AS text\\) AS journey_id\\s+FROM auditcore\\.p2_dms_dump_rows'
+            ORDER BY 2, 1, 3 DESC""")
+        show(conn, "totals by role", """
+            SELECT r.rolname AS role, now() AS now_utc, sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid GROUP BY 1 ORDER BY 4 DESC LIMIT 4""")
+
+
 if __name__ == "__main__":
     part_five()
     part_six()
-    part_nine()
+    part_ten()
