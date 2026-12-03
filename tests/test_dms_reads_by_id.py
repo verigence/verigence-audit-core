@@ -1,6 +1,6 @@
 """A DMS dump's reads of the Journeys it matched go to those Journeys by id (3 Dec 2026).
 
-Found live that day: the three reads named the Journeys as text (CAST(journey_id AS text) =
+Found live that day: the two reads of the Project's values named the Journeys as text (CAST(journey_id AS text) =
 ANY(...)), so the index on the Journey could not be used. Each dump read 1.3 GB of the Project's
 values for the dates and fields of the few hundred Journeys it matched -- and the pull-request
 check replays every dump in use, twice, on every pull request: 1,986 such reads and 930 s of
@@ -30,10 +30,9 @@ def _as_before(sql: str) -> str:
 def test_the_reads_name_the_journeys_as_ids() -> None:
     for sql in (dumps._DATE_COPIES_SQL, field_sync._COPIES_SQL):
         assert _AS_ID in sql and "CAST(f.journey_id AS text) =" not in sql
-    assert "r.journey_id = ANY(CAST(:js AS uuid[]))" in dumps._NEWER_DUMP_DATE_SQL
-    assert "CAST(r.journey_id AS text) =" not in dumps._NEWER_DUMP_DATE_SQL
-    # The index on a dump row's Journey holds only rows that have one: the read says so.
-    assert "r.journey_id IS NOT NULL" in dumps._NEWER_DUMP_DATE_SQL
+    # The newer-dump read stays as it was: it is cheaper from the newer dumps' own rows (measured
+    # live 3 Dec 2026: 31 MB a call as text, 56 MB by id).
+    assert "CAST(r.journey_id AS text) = ANY(:js)" in dumps._NEWER_DUMP_DATE_SQL
 
 
 def test_they_return_the_rows_they_returned_from_those_journeys_pages(project) -> None:  # noqa: F811
@@ -58,14 +57,3 @@ def test_they_return_the_rows_they_returned_from_those_journeys_pages(project) -
                     == [tuple(r) for r in c.execute(text(_as_before(sql)), everyone).all()])
             # One Journey of fourteen: a third of the pages at most (live, a hundredth).
             assert _pages(c, sql, params) * 3 < _pages(c, _as_before(sql), params), (role, sql[:60])
-
-
-def test_a_newer_dumps_dates_are_found_by_the_journeys_too(project) -> None:  # noqa: F811
-    c, tenant, journeys = project
-    now = dumps._NEWER_DUMP_DATE_SQL
-    before = now.replace("r.journey_id IS NOT NULL AND r.journey_id = ANY(CAST(:js AS uuid[]))",
-                         "CAST(r.journey_id AS text) = ANY(:js)")
-    assert before != now
-    params = {"t": tenant, "k": "BOOKING", "id": "00000000-0000-0000-0000-000000000000", "bd": "2026-11-01",
-              "ua": None, "basis": "BOOKING_NUMBER", "js": [j for j, _ in journeys]}
-    assert c.execute(text(now), params).all() == c.execute(text(before), params).all()
