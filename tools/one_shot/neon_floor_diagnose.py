@@ -231,6 +231,37 @@ def part_six() -> None:
             FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1 ORDER BY 2 DESC""")
 
 
+def part_seven() -> None:
+    """Who reads whole tables: full scans by table, and statements by pages touched, any role."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "tables by rows read in full scans (since the database woke)", """
+            SELECT schemaname || '.' || relname AS relation, seq_scan, seq_tup_read, idx_scan,
+                   round(pg_relation_size(relid) / 1048576.0) AS size_mb, n_live_tup, n_dead_tup, last_seq_scan
+            FROM pg_stat_user_tables ORDER BY seq_scan * pg_relation_size(relid) DESC LIMIT 16""")
+        show(conn, "statements by pages touched, any role (top 26)", """
+            SELECT r.rolname AS role, s.calls, round(s.total_exec_time / 1000) AS total_s, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1048576) AS gb_touched,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
+                   round(s.shared_blks_read * 8.0 / 1024) AS mb_from_outside,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 300) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            ORDER BY s.shared_blks_read + s.shared_blks_hit DESC LIMIT 26""")
+        show(conn, "statements naming the activity events or the DI field values, by pages touched", """
+            SELECT r.rolname AS role, s.calls, round(s.mean_exec_time::numeric, 1) AS mean_ms,
+                   round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 300) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE s.query ~* 'p2_activity_events|document_field_values'
+              AND (s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1) > 20
+            ORDER BY s.shared_blks_read + s.shared_blks_hit DESC LIMIT 16""")
+        show(conn, "sizes: tables with dead rows or bloat signs", """
+            SELECT schemaname || '.' || relname AS relation, round(pg_relation_size(relid) / 1048576.0) AS size_mb,
+                   n_live_tup, n_dead_tup, round(pg_relation_size(relid) / GREATEST(n_live_tup, 1)::numeric) AS bytes_per_row,
+                   last_autovacuum
+            FROM pg_stat_user_tables WHERE relname IN ('p2_work_queue', 'p2_tasks', 'p2_document_queue', 'p2_activity_events',
+                   'journey_document_extracted_fields', 'document_field_values', 'p2_control_state')""")
+
+
 if __name__ == "__main__":
-    part_five()
-    part_six()
+    part_seven()
