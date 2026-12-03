@@ -112,7 +112,7 @@ def _holds(connection: Connection, tenant_id: str, journey_id: UUID, kind: str) 
 
 
 def _copy_unit(engine: Engine, tenant_id: str, keep: dict[str, Any], copy: dict[str, Any], unit: dict[str, Any],
-               *, tag: str, now: datetime) -> UUID:
+               *, tag: str, now: datetime, why: str | None = None) -> UUID:
     from audit_core.uc03_p2_object_keys import original_key, upload_labels
     from audit_core.uc03_p2_runtime import enqueue_work, record_activity
     from audit_core.uc03_p2_storage import get_p2_document_storage
@@ -168,7 +168,7 @@ def _copy_unit(engine: Engine, tenant_id: str, keep: dict[str, Any], copy: dict[
         )
         details = {"documentType": unit["document_type_key"], "pages": pages, "fileName": filename,
                    "from": copy["journey_reference"], "to": keep["journey_reference"], "by": "Verigence",
-                   "why": "Duplicate booking merged: the document only the copy held", "job": tag}
+                   "why": why or "Duplicate booking merged: the document only the copy held", "job": tag}
         record_activity(
             connection, tenant_id=tenant_id, journey_id=keep["journey_id"], event_type="DOCUMENT_COPIED_FROM_DUPLICATE",
             subject_type="UPLOAD_BATCH", subject_id=str(batch_id), details=details, correlation_id=correlation,

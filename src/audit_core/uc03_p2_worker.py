@@ -5526,6 +5526,12 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # changes or deletes the source file.
         from audit_core.uc03_file_move import run_file_move
         return run_file_move, (engine, tag, reports)
+    if kind == "VEHICLE_PAPER_MOVE":
+        # A paper of one vehicle scanned into another vehicle's file goes to its own
+        # vehicle's booking (2026-12-03): see uc03_vehicle_paper_move. Dry run unless
+        # "-commit"; the duplicate check asks for it by itself.
+        from audit_core.uc03_vehicle_paper_move import run_vehicle_paper_move
+        return run_vehicle_paper_move, (engine, tag, reports)
     if kind == "BULK_JOIN_UNDO":
         # Pages of several sales carried into one booking by a bulk join are taken
         # back out and the drop's files read again, one journey per sale
@@ -5860,6 +5866,16 @@ def dry_run_missing(connection: Connection, job: dict[str, Any]) -> str | None:
     from audit_core.uc03_p2_file_identity import is_other_booking_move_tag
 
     if job.get("job_kind") == "FILE_MOVE" and is_other_booking_move_tag(job.get("tag")):
+        return None
+    # The move of a misfiled vehicle paper the duplicate check itself asks for (product owner
+    # 3 Dec 2026: the system moves it, not the Team Lead). Nobody is there to read a dry run.
+    # What it may do is fixed (uc03_vehicle_paper_move): only for the booking it names, only a
+    # paper whose chassis is another booking's invoiced vehicle and clearly not this booking's
+    # own; the page is voided on the holder, never deleted. A run a person starts (any other
+    # label, or the scan of the Project) still needs its dry run.
+    from audit_core import uc03_vehicle_paper_move as vehicle_paper
+
+    if job.get("job_kind") == vehicle_paper.JOB and vehicle_paper.is_system_move_tag(job.get("tag")):
         return None
     found = connection.execute(
         text(
