@@ -100,7 +100,9 @@ _SQL = f"""
     -- The two ways a bulk file is found are asked one after the other (3 Dec 2026). Asked as one
     -- condition ("this upload's file OR a file read on that Journey") neither index on the bulk
     -- files could be used, and every bulk file of the Project was read once for each row of the
-    -- answer: 4,083 times for 35 days of uploads, 8.3 of the 8.7 GB of pages the read touched.
+    -- answer: 4,083 times for 35 days of uploads, 4.4 of the 8.7 GB of pages the read touched.
+    -- Another 3.9 GB was the copy event below, found by reading every activity event of the
+    -- Journey; it has its own index by Journey and upload since migration 0271.
     LEFT JOIN LATERAL (
         SELECT CASE WHEN bool_or(x.source = 'DRIVE') THEN 'drive' ELSE 'bulk' END AS channel
         FROM (
