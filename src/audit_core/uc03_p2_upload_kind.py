@@ -41,6 +41,7 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
+from audit_core.shared_reads import shared
 from audit_core.uc03_delivery_start import DELIVERY_STARTED_SQL
 
 BOOKING, DELIVERY, UPDATED = "booking", "delivery", "updated"
@@ -119,7 +120,15 @@ def upload_days(connection: Connection, *, tenant_id: str, start: datetime, end:
     (``kind``: booking, delivery or updated), the ``files`` that came in, the ``channel``
     (direct, bulk, drive) of the first of them and when the last came in (``last_at``), and
     whether the Journey is new that day (``new_journey``: also true for a Journey booked and
-    delivered the same day, which counts as a delivery). ``actor_id``: only that person's uploads."""
-    return [dict(r) for r in connection.execute(
-        text(_SQL), {"t": tenant_id, "s": start, "e": end, "tz": tz, "me": actor_id},
-    ).mappings()]
+    delivered the same day, which counts as a delivery). ``actor_id``: only that person's uploads.
+
+    One read for everyone asking for the same Project, days and person within a minute
+    (shared_reads, 3 Dec 2026): My Day's upload duty, the Project Tracker and the team screens
+    ask for the same days, and each of them read the Project's every upload for itself."""
+    def read() -> list[dict[str, Any]]:
+        return [dict(r) for r in connection.execute(
+            text(_SQL), {"t": tenant_id, "s": start, "e": end, "tz": tz, "me": actor_id},
+        ).mappings()]
+
+    rows = shared(("upload-days", tenant_id, start, end, tz, actor_id), read)
+    return [dict(r) for r in rows]  # the caller's own copies: what is shared is never changed

@@ -41,6 +41,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, text
 
+from audit_core.shared_reads import shared
 from audit_core.uc03_delivery_commands import _machine_flag
 from audit_core.uc03_manual_verification import _resolve_finding
 from audit_core.uc03_review_confidence import REVIEW_THRESHOLD_PERCENT
@@ -302,14 +303,20 @@ def _resolve_if_open(
 
 
 def _minimum_booking_amount(connection: Connection, *, tenant_id: str) -> Decimal:
-    value = connection.execute(
-        text(
-            "SELECT minimum_booking_amount FROM auditcore.tenant_rule_config "
-            "WHERE tenant_id=:tenant_id"
-        ),
-        {"tenant_id": tenant_id},
-    ).scalar_one_or_none()
-    return Decimal(str(value)) if value is not None else _DEFAULT_MINIMUM_BOOKING_AMOUNT
+    """The Project's minimum booking amount. Read once a minute, not once per booking checked
+    (shared_reads, 3 Dec 2026: 5,841 reads in an hour): a changed amount is used by the checks
+    within a minute."""
+    def read() -> Decimal:
+        value = connection.execute(
+            text(
+                "SELECT minimum_booking_amount FROM auditcore.tenant_rule_config "
+                "WHERE tenant_id=:tenant_id"
+            ),
+            {"tenant_id": tenant_id},
+        ).scalar_one_or_none()
+        return Decimal(str(value)) if value is not None else _DEFAULT_MINIMUM_BOOKING_AMOUNT
+
+    return shared(("minimum-booking-amount", tenant_id), read)
 
 
 def evaluate_minimum_booking_payment(

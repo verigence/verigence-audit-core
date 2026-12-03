@@ -59,6 +59,7 @@ from audit_core.di_capture_v2_client import DiCaptureV2Error
 from audit_core.logging_config import configure_logging, exception_summary, redact_text
 from audit_core.otel import install_correlation_propagation
 from audit_core.platform_health import start_heartbeat_thread
+from audit_core.shared_reads import shared
 from audit_core.uc03_db_transient import work_item_scope
 from audit_core.uc03_document_capture_v2 import (
     _DI_AUDIENCE,
@@ -5098,7 +5099,11 @@ def _asleep_nap() -> bool:
 
 def _claim_free_slots(engine: Engine, free: int) -> list[WorkItem]:
     claimed: list[WorkItem] = []
-    tenants = _active_tenants(engine)
+    # Which Projects are live is read once a minute, not on every look for work (shared_reads,
+    # 3 Dec 2026: 4,903 reads in an hour, each its own transaction). A Project made live is
+    # looked at within a minute; the order is still shuffled on every look, for fairness.
+    tenants = list(shared(("live-projects",), lambda: tuple(_active_tenants(engine))))
+    random.shuffle(tenants)
     _known_tenants[:] = tenants
     for tenant_id in tenants:
         _maybe_sweep(engine, tenant_id)

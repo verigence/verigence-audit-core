@@ -28,6 +28,7 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
+from audit_core.shared_reads import shared
 from audit_core.uc03_p2_object_keys import IST
 
 # What counts as a person working on a task, and closing one: the Project Tracker's own
@@ -134,7 +135,9 @@ def check_vehicle_photos(connection: Connection, tenant_id: str, items: list[dic
     counts by the delivery review's rule (live, not an Extras page)."""
     outlets, first, last = _span(items)
     delivered: dict[tuple[str, date], set[str]] = {}
-    for r in connection.execute(
+    # One read a minute for everyone of the same outlets and days (shared_reads, 3 Dec 2026):
+    # each opening of My Day read the Project's every gate pass date for itself, 0.8 s a time.
+    for r in shared(("gate-pass-deliveries", tenant_id, tuple(sorted(outlets)), first, last), lambda: [dict(x) for x in connection.execute(
         text("""
             WITH dated AS (
                 SELECT DISTINCT ON (f.journey_id, f.di_document_id) f.journey_id, j.outlet_id::text AS outlet_id,
@@ -155,7 +158,7 @@ def check_vehicle_photos(connection: Connection, tenant_id: str, items: list[dic
             WHERE v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND v BETWEEN :a AND :b
         """),
         {"t": tenant_id, "o": outlets, "a": first.isoformat(), "b": last.isoformat()},
-    ).mappings().all():
+    ).mappings().all()]):
         try:
             day = date.fromisoformat(r["v"])
         except ValueError:
