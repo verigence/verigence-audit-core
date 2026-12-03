@@ -160,6 +160,26 @@ def test_the_upload_summary_is_read_once_for_everyone_asking_for_the_same_days(m
     assert connection.statements == 4
 
 
+def test_the_peoples_names_are_read_once_a_minute_not_once_per_screen(monkeypatch) -> None:
+    """Found live 3 Dec 2026: 4,068 reads in under five hours, each going through every Journey,
+    gate pass and task of the Project for the names on them (71 MB of pages a read)."""
+    from audit_core.task_manager import known_names
+
+    monkeypatch.setenv("SHARED_READ_SECONDS", "60")
+    connection = _Connection([{"actor_id": "pc-1", "display_name": "Asha", "rank": 2},
+                              {"actor_id": "pc-1", "display_name": "Asha Rani Das", "rank": 0},
+                              {"actor_id": "tl-1", "display_name": " Bikash ", "rank": 1}])
+    first = known_names(connection, tenant_id="p1")
+    assert first == {"pc-1": "Asha Rani Das", "tl-1": "Bikash"}
+    assert known_names(_Connection([{"actor_id": "x", "display_name": "never read", "rank": 0}]), tenant_id="p1") == first
+    assert connection.statements == 1
+    # Each caller has its own copy, and another Project its own read.
+    first["pc-1"] = "changed by a caller"
+    assert known_names(connection, tenant_id="p1")["pc-1"] == "Asha Rani Das"
+    known_names(connection, tenant_id="p2")
+    assert connection.statements == 2
+
+
 def test_the_minimum_booking_amount_is_read_once_a_minute_not_once_per_booking(monkeypatch) -> None:
     from audit_core.uc03_booking_confirmation_rules import _minimum_booking_amount
 
