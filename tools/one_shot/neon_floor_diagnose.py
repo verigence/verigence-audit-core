@@ -586,3 +586,4 @@ def part_fifteen() -> None:
 
 if __name__ == "__main__":
     part_fifteen()
+# second reading after the one look
