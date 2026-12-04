@@ -29,6 +29,7 @@ from typing import Any
 from sqlalchemy import Connection, text
 
 from audit_core.shared_reads import shared
+from audit_core.uc03_p2_gate_pass import GATE_PASS_DATED_SQL
 from audit_core.uc03_p2_object_keys import IST
 
 # What counts as a person working on a task, and closing one: the Project Tracker's own
@@ -139,23 +140,12 @@ def check_vehicle_photos(connection: Connection, tenant_id: str, items: list[dic
     # each opening of My Day read the Project's every gate pass date for itself, 0.8 s a time.
     for r in shared(("gate-pass-deliveries", tenant_id, tuple(sorted(outlets)), first, last), lambda: [dict(x) for x in connection.execute(
         text("""
-            WITH dated AS (
-                SELECT DISTINCT ON (f.journey_id, f.di_document_id) f.journey_id, j.outlet_id::text AS outlet_id,
-                       f.effective_value #>> '{}' AS v
-                FROM auditcore.journey_document_extracted_fields f
-                JOIN auditcore.journeys j
-                  ON j.tenant_id = f.tenant_id AND j.journey_id = f.journey_id
-                 AND j.outlet_id = ANY(CAST(:o AS uuid[]))
-                JOIN auditcore.evidence e
-                  ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
-                 AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
-                WHERE f.tenant_id = :t AND f.field_key = 'delivery_date'
-                  AND COALESCE(e.document_type_key, f.source_document_type_key) = 'gate_pass'
-                ORDER BY f.journey_id, f.di_document_id, f.source_fact_version DESC NULLS LAST,
-                         f.updated_at_utc DESC
-            )
-            SELECT DISTINCT journey_id::text AS journey_id, outlet_id, v FROM dated
-            WHERE v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND v BETWEEN :a AND :b
+            WITH """ + GATE_PASS_DATED_SQL + """
+            SELECT DISTINCT d.journey_id::text AS journey_id, j.outlet_id::text AS outlet_id, d.v
+            FROM dated d
+            JOIN auditcore.journeys j
+              ON j.tenant_id = :t AND j.journey_id = d.journey_id AND j.outlet_id = ANY(CAST(:o AS uuid[]))
+            WHERE d.v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND d.v BETWEEN :a AND :b
         """),
         {"t": tenant_id, "o": outlets, "a": first.isoformat(), "b": last.isoformat()},
     ).mappings().all()]):
