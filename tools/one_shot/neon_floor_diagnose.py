@@ -531,5 +531,41 @@ def part_fourteen() -> None:
         show(conn, "prepared statements held by this kind of connection", "SELECT count(*) AS mine FROM pg_prepared_statements")
 
 
+def part_fifteen() -> None:
+    """The worker's look for work (4 Dec 2026): how many Projects it looks at, how often, and the
+    queue's indexes. Counts only."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        with conn.transaction():
+            conn.execute("SELECT set_config('app.platform_super_admin', 'true', true)")
+            r = conn.execute("""
+                SELECT count(DISTINCT tenant_id) FILTER (WHERE project_status = 'ACTIVE') AS live_projects,
+                       count(DISTINCT tenant_id) AS projects FROM auditcore.projects""").fetchone()
+            print("\n===== Projects the worker looks at:", " | ".join(f"{k}={v}" for k, v in r.items()))
+            for r in conn.execute("""
+                    SELECT dense_rank() OVER (ORDER BY count(*) DESC, tenant_id) AS project_no, count(*) AS queue_rows,
+                           count(*) FILTER (WHERE work_status IN ('PENDING','RETRY_WAIT','CLAIMED','PROCESSING')) AS waiting_or_running,
+                           count(*) FILTER (WHERE queued_at_utc > now() - interval '24 hours') AS queued_last_24h
+                    FROM auditcore.p2_work_queue GROUP BY tenant_id ORDER BY 2 DESC""").fetchall():
+                print(" | ".join(f"{k}={v}" for k, v in r.items()))
+        show(conn, "the look for work and its wrappers since the database woke (application role)", """
+            SELECT CASE WHEN s.query ~ '^\\s*WITH inflight AS' THEN 'look for work'
+                        WHEN s.query ~* '^\\s*BEGIN' THEN 'BEGIN' WHEN s.query ~* '^\\s*COMMIT' THEN 'COMMIT'
+                        WHEN s.query ~* '^\\s*ROLLBACK' THEN 'ROLLBACK'
+                        WHEN s.query ~ 'set_config' THEN 'set_config' ELSE 'everything else' END AS kind,
+                   sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s,
+                   round(sum(s.shared_blks_hit + s.shared_blks_read) * 8.0 / 1048576) AS gb_touched
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'audit_core_runtime' GROUP BY 1 ORDER BY 2 DESC""")
+        show(conn, "seconds since the database woke", "SELECT round(extract(epoch FROM now() - pg_postmaster_start_time())) AS s, now() AS now_utc")
+        show(conn, "indexes on the work queue", """
+            SELECT indexname, regexp_replace(indexdef, '^.* USING ', '') AS definition,
+                   pg_size_pretty(pg_relation_size((schemaname || '.' || indexname)::regclass)) AS size
+            FROM pg_indexes WHERE schemaname = 'auditcore' AND tablename = 'p2_work_queue' ORDER BY 1""")
+        show(conn, "row security on the work queue", """
+            SELECT polname, pg_get_expr(polqual, polrelid) AS using_expr FROM pg_policy
+            WHERE polrelid = 'auditcore.p2_work_queue'::regclass""")
+
+
 if __name__ == "__main__":
-    part_fourteen()
+    part_fifteen()
