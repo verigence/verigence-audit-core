@@ -38,13 +38,14 @@ _CUSTOMER = """
     JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
 """
 
-# (name, what must hold, SQL selecting the rows that break it: file, row, detail)
+# (name, what must hold, SQL selecting the rows that break it: file, row, detail). The name
+# checks show the booking and the field, never the customer's name: the logs are public.
 CHECKS: list[tuple[str, str, str]] = [
     (
         "kyc-name-not-its-own-relative",
         ("A booking's KYC name is never the relative printed on the same KYC page (product owner 2026-12-04, "
          "UTK-SB-261204-006: the father's name read as the Aadhaar holder)."),
-        f"""SELECT j.journey_reference, 'KYC name', c.legal_name {_CUSTOMER}
+        f"""SELECT j.journey_reference, 'KYC name', 'a relative on the same page' {_CUSTOMER}
             WHERE c.legal_name_status = 'VERIFIED' AND EXISTS (
                 SELECT 1 FROM auditcore.evidence e
                 JOIN auditcore.journey_document_extracted_fields f
@@ -57,7 +58,7 @@ CHECKS: list[tuple[str, str, str]] = [
         "entered-name-not-a-relative",
         ("A booking's entered name is not a relative printed on its KYC while the KYC names the customer "
          "otherwise (product owner 2026-12-04, UTK-SB-261204-006: the father's name kept as the entered name)."),
-        f"""SELECT j.journey_reference, 'entered name', c.display_name {_CUSTOMER}
+        f"""SELECT j.journey_reference, 'entered name', 'a relative on the KYC' {_CUSTOMER}
             WHERE c.legal_name_status = 'VERIFIED' AND position('XX' in upper(c.legal_name)) = 0
               AND {_norm("c.display_name")} <> {_norm("c.legal_name")}
               AND EXISTS ({_RELATIVES} AND {_norm("f.effective_value #>> '{}'")} = {_norm("c.display_name")})""",
@@ -66,7 +67,7 @@ CHECKS: list[tuple[str, str, str]] = [
         "file-identity-customer-not-a-relative",
         ("File identity does not name a booking's customer by a relative printed on its KYC while the KYC "
          "names the customer otherwise (product owner 2026-12-04, UTK-SB-261204-006)."),
-        f"""SELECT j.journey_reference, 'file identity', fi.customer_name {_CUSTOMER}
+        f"""SELECT j.journey_reference, 'file identity', 'a relative on the KYC' {_CUSTOMER}
             JOIN auditcore.p2_journey_file_identity fi ON fi.tenant_id = j.tenant_id AND fi.journey_id = j.journey_id
             WHERE c.legal_name_status = 'VERIFIED' AND position('XX' in upper(c.legal_name)) = 0
               AND {_norm("fi.customer_name")} <> {_norm("c.legal_name")}
