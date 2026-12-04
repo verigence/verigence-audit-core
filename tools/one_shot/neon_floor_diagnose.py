@@ -454,6 +454,47 @@ def part_twelve() -> None:
             ORDER BY s.calls DESC""")
 
 
+def part_thirteen() -> None:
+    """Who holds the connections (4 Dec 2026): by role, application and client, counts only.
+    A client address is shown as a short hash, to tell processes apart without naming them."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "connections by role", """
+            SELECT usename AS role, count(*) AS n, count(*) FILTER (WHERE state = 'active') AS active,
+                   count(*) FILTER (WHERE state LIKE 'idle in transaction%') AS in_transaction,
+                   count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '1 minute') AS idle_over_1_min,
+                   count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '5 minutes') AS idle_over_5_min,
+                   count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '30 minutes') AS idle_over_30_min,
+                   count(DISTINCT client_addr) AS clients,
+                   round(avg(extract(epoch FROM now() - backend_start)) / 60) AS mean_age_min,
+                   round(max(extract(epoch FROM now() - backend_start)) / 60) AS oldest_min
+            FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1 ORDER BY 2 DESC""")
+        show(conn, "connections by role, application and client", """
+            SELECT usename AS role, COALESCE(NULLIF(application_name, ''), '(none)') AS application,
+                   left(md5(COALESCE(host(client_addr), 'local')), 6) AS client, count(*) AS n,
+                   count(*) FILTER (WHERE state = 'active') AS active,
+                   count(*) FILTER (WHERE state = 'idle' AND state_change < now() - interval '5 minutes') AS idle_over_5_min,
+                   round(min(extract(epoch FROM now() - state_change))) AS freshest_s,
+                   round(max(extract(epoch FROM now() - backend_start)) / 60) AS oldest_min
+            FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
+            GROUP BY 1, 2, 3 ORDER BY 1, 4 DESC""")
+        show(conn, "what the longest-idle connections last ran (statement heads, no values)", """
+            SELECT usename AS role, count(*) AS n, left(regexp_replace(query, '\\s+', ' ', 'g'), 70) AS last_statement
+            FROM pg_stat_activity
+            WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND state = 'idle'
+              AND state_change < now() - interval '5 minutes'
+            GROUP BY 1, 3 ORDER BY 2 DESC LIMIT 12""")
+        show(conn, "working set and compute size", """
+            SELECT now() AS now_utc, round(public.approximate_working_set_size_seconds(300) * 8 / 1024.0) AS last_5_min_mb,
+                   round(public.approximate_working_set_size_seconds(3600) * 8 / 1024.0) AS last_60_min_mb,
+                   current_setting('neon.file_cache_size_limit') AS cache_limit,
+                   current_setting('shared_buffers') AS shared_buffers, current_setting('max_connections') AS max_connections,
+                   current_setting('work_mem') AS work_mem""")
+        try:
+            show(conn, "processors now (neon_utils)", "SELECT public.num_cpus() AS cpus")
+        except Exception as exc:  # noqa: BLE001
+            print("processors now: not available:", type(exc).__name__, str(exc)[:100])
+
+
 if __name__ == "__main__":
-    part_twelve()
-# idle sample 22:50 IST
+    part_thirteen()
