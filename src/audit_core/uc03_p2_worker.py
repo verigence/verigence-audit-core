@@ -5136,12 +5136,38 @@ def _claim_free_slots(engine: Engine, free: int) -> list[WorkItem]:
     tenants = list(shared(("live-projects",), lambda: tuple(_active_tenants(engine))))
     random.shuffle(tenants)
     _known_tenants[:] = tenants
+    # One look across the Projects for which of them have work waiting (4 Dec 2026), then the
+    # claim only there. Each Project was asked in a transaction of its own about once a second:
+    # 121,275 looks in six hours at four live Projects, one of which had work -- with their
+    # wrappers a third of everything the application sent to the database.
+    ready = _tenants_with_ready_work(engine) if free > 0 and tenants else None
     for tenant_id in tenants:
         _maybe_sweep(engine, tenant_id)
         remaining = free - len(claimed)
-        if remaining > 0 and not _stopping.is_set():
+        if remaining > 0 and not _stopping.is_set() and (ready is None or tenant_id in ready):
             claimed.extend(_claim_for_tenant(engine, tenant_id, remaining))
     return claimed
+
+
+_READY_WORK_SQL = text("SELECT auditcore.p2_tenants_with_ready_work()")
+
+
+def _tenants_with_ready_work(engine: Engine) -> set[str] | None:
+    """The Projects with an item that could be taken now (migration 0272): one statement, sent
+    on its own, for all of them. None when it cannot be asked -- then every Project is looked
+    at, as before, so a fault here costs calls and never work."""
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            return {str(tenant_id) for tenant_id in connection.execute(_READY_WORK_SQL).scalars()}
+    except Exception as exc:  # noqa: BLE001 - the look is a saving, the claim is the work
+        now = time.monotonic()
+        if now - _ready_look_warned.get("at", -3600.0) >= 300:
+            _ready_look_warned["at"] = now
+            logger.warning("p2_worker_ready_look_failed", **exception_summary(exc))
+        return None
+
+
+_ready_look_warned: dict[str, float] = {}
 
 
 def run_forever(engine: Engine, *, stop: threading.Event | None = None, max_idle_cycles: int | None = None) -> None:
