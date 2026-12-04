@@ -549,7 +549,8 @@ def part_fifteen() -> None:
                     FROM auditcore.p2_work_queue GROUP BY tenant_id ORDER BY 2 DESC""").fetchall():
                 print(" | ".join(f"{k}={v}" for k, v in r.items()))
         show(conn, "the look for work and its wrappers since the database woke (application role)", """
-            SELECT CASE WHEN s.query ~ '^\\s*WITH inflight AS' THEN 'look for work'
+            SELECT CASE WHEN s.query ~ 'p2_tenants_with_ready_work' THEN 'one look for every Project'
+                        WHEN s.query ~ '^\\s*WITH inflight AS' THEN 'look for work'
                         WHEN s.query ~* '^\\s*BEGIN' THEN 'BEGIN' WHEN s.query ~* '^\\s*COMMIT' THEN 'COMMIT'
                         WHEN s.query ~* '^\\s*ROLLBACK' THEN 'ROLLBACK'
                         WHEN s.query ~ 'set_config' THEN 'set_config' ELSE 'everything else' END AS kind,
@@ -558,6 +559,22 @@ def part_fifteen() -> None:
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
             WHERE r.rolname = 'audit_core_runtime' GROUP BY 1 ORDER BY 2 DESC""")
         show(conn, "seconds since the database woke", "SELECT round(extract(epoch FROM now() - pg_postmaster_start_time())) AS s, now() AS now_utc")
+        with conn.transaction():
+            conn.execute("SELECT set_config('app.platform_super_admin', 'true', true)")
+            r = conn.execute("""
+                SELECT count(*) FILTER (WHERE work_status IN ('PENDING','RETRY_WAIT')
+                                          AND COALESCE(next_attempt_at_utc, queued_at_utc) <= now()) AS due_now,
+                       count(*) FILTER (WHERE work_status IN ('PENDING','RETRY_WAIT')
+                                          AND COALESCE(next_attempt_at_utc, queued_at_utc) <= now() - interval '1 minute') AS due_over_a_minute,
+                       count(*) FILTER (WHERE work_status IN ('CLAIMED','PROCESSING')) AS running,
+                       count(*) FILTER (WHERE work_status = 'COMPLETED' AND updated_at_utc > now() - interval '10 minutes') AS completed_last_10_min,
+                       count(*) FILTER (WHERE queued_at_utc > now() - interval '10 minutes') AS queued_last_10_min
+                FROM auditcore.p2_work_queue""").fetchone()
+            print("\n===== is work picked up:", " | ".join(f"{k}={v}" for k, v in r.items()))
+            try:
+                print("the one look names:", len(conn.execute("SELECT auditcore.p2_tenants_with_ready_work()").fetchall()), "Projects")
+            except Exception as exc:  # noqa: BLE001
+                print("the one look: not available:", type(exc).__name__, str(exc)[:120])
         show(conn, "indexes on the work queue", """
             SELECT indexname, regexp_replace(indexdef, '^.* USING ', '') AS definition,
                    pg_size_pretty(pg_relation_size((schemaname || '.' || indexname)::regclass)) AS size
