@@ -5691,6 +5691,11 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # uc03_gst_trade_name. A dry run unless the label ends with "-commit".
         from audit_core.uc03_gst_trade_name import run_gst_trade_name
         return run_gst_trade_name, (engine, tag, reports)
+    if kind == "RELATIVE_NAME_FIX":
+        # Bookings carrying a relative's name as the customer's (2026-12-04): see
+        # uc03_relative_name_fix. A dry run unless the label ends with "-commit".
+        from audit_core.uc03_relative_name_fix import run_relative_name_fix
+        return run_relative_name_fix, (engine, tag, reports)
     if kind == "RULES_RERUN":
         # Every booking's checks run again after a rule changes (2026-11-03):
         # see uc03_rules_rerun. A dry run unless the label ends with "-commit".

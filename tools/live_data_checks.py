@@ -22,8 +22,66 @@ _ACTIVE = """
     WHERE u.status = 'ACTIVE'
 """
 
-# (name, what must hold, SQL selecting the rows that break it: file, row, detail)
+# A name as compared: trimmed, single-spaced, any case.
+def _norm(column: str) -> str:
+    return f"lower(regexp_replace(btrim({column}), '\\s+', ' ', 'g'))"
+
+
+# The relatives the booking's KYC prints (S/O, D/O, W/O, a PAN's father's name), any copy.
+_RELATIVES = """
+    SELECT 1 FROM auditcore.journey_document_extracted_fields f
+    WHERE f.tenant_id = j.tenant_id AND f.journey_id = j.journey_id
+      AND f.field_key IN ('aadhaar_relationship_name', 'pan_father_name', 'pan_relationship_name')
+"""
+_CUSTOMER = """
+    FROM auditcore.journeys j
+    JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
+"""
+
+# (name, what must hold, SQL selecting the rows that break it: file, row, detail). The name
+# checks show the booking and the field, never the customer's name: the logs are public.
 CHECKS: list[tuple[str, str, str]] = [
+    (
+        "kyc-name-not-its-own-relative",
+        ("A booking's KYC name is never the relative printed on the same KYC page (product owner 2026-12-04, "
+         "UTK-SB-261204-006: the father's name read as the Aadhaar holder)."),
+        f"""SELECT j.journey_reference, 'KYC name', 'a relative on the same page' {_CUSTOMER}
+            WHERE c.legal_name_status = 'VERIFIED' AND EXISTS (
+                SELECT 1 FROM auditcore.evidence e
+                JOIN auditcore.journey_document_extracted_fields f
+                  ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
+                WHERE e.tenant_id = c.tenant_id AND e.evidence_id = c.legal_name_source_evidence_id
+                  AND f.field_key IN ('aadhaar_relationship_name', 'pan_father_name', 'pan_relationship_name')
+                  AND {_norm("f.effective_value #>> '{}'")} = {_norm("c.legal_name")})
+              -- unless the booking's own papers name that person (the relative was misread)
+              AND NOT EXISTS (
+                SELECT 1 FROM auditcore.evidence e
+                JOIN auditcore.journey_document_extracted_fields f
+                  ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
+                WHERE e.tenant_id = j.tenant_id AND e.journey_id = j.journey_id AND e.association_status = 'ACTIVE'
+                  AND f.field_key IN ('customer_name', 'buyer_name', 'insured_name')
+                  AND replace({_norm("f.effective_value #>> '{}'")}, ' ', '')
+                      LIKE '%' || replace({_norm("c.legal_name")}, ' ', '') || '%')""",
+    ),
+    (
+        "entered-name-not-a-relative",
+        ("A booking's entered name is not a relative printed on its KYC while the KYC names the customer "
+         "otherwise (product owner 2026-12-04, UTK-SB-261204-006: the father's name kept as the entered name)."),
+        f"""SELECT j.journey_reference, 'entered name', 'a relative on the KYC' {_CUSTOMER}
+            WHERE c.legal_name_status = 'VERIFIED' AND position('XX' in upper(c.legal_name)) = 0
+              AND {_norm("c.display_name")} <> {_norm("c.legal_name")}
+              AND EXISTS ({_RELATIVES} AND {_norm("f.effective_value #>> '{}'")} = {_norm("c.display_name")})""",
+    ),
+    (
+        "file-identity-customer-not-a-relative",
+        ("File identity does not name a booking's customer by a relative printed on its KYC while the KYC "
+         "names the customer otherwise (product owner 2026-12-04, UTK-SB-261204-006)."),
+        f"""SELECT j.journey_reference, 'file identity', 'a relative on the KYC' {_CUSTOMER}
+            JOIN auditcore.p2_journey_file_identity fi ON fi.tenant_id = j.tenant_id AND fi.journey_id = j.journey_id
+            WHERE c.legal_name_status = 'VERIFIED' AND position('XX' in upper(c.legal_name)) = 0
+              AND {_norm("fi.customer_name")} <> {_norm("c.legal_name")}
+              AND EXISTS ({_RELATIVES} AND {_norm("f.effective_value #>> '{}'")} = {_norm("fi.customer_name")})""",
+    ),
     (
         "delivery-booking-date-read",
         "A delivery row whose sheet prints a BOOKING DATE has it stored (it decides Inscope / Outscope).",

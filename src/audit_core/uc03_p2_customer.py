@@ -53,7 +53,9 @@ from uuid import UUID
 from sqlalchemy import Connection, text
 
 from audit_core.uc03_p2_names import (
+    RELATIVE_FIELDS,
     is_masked,
+    is_relatives_name,
     masked_matches,
     masked_resembles,
     person_tokens,
@@ -164,6 +166,14 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
         ),
         {"t": tenant_id, "j": journey_id, "types": sorted(_KYC_NAME_FIELDS), "replaced": list(_REPLACED)},
     ).mappings().all()
+    # A KYC holder name that is the page's own relative (S/O, father's name) names nobody --
+    # unless the booking's own papers name that person: then the relative was misread, not
+    # the holder (DI copied the holder's name into the father's line).
+    relatives: dict[object, list[object]] = {}
+    for r in rows:
+        if r["field_key"] in RELATIVE_FIELDS:
+            relatives.setdefault(r["evidence_id"], []).append(r["effective_value"])
+    papers = _papers_names(connection, tenant_id=tenant_id, journey_id=journey_id) if relatives else []
     # A GST certificate names the customer only when it carries a GSTIN.
     gstins: dict[object, object] = {}
     trade_names: dict[object, object] = {}
@@ -179,6 +189,9 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
         doc_type = str(row["document_type_key"])
         if doc_type == "gst_certificate" and row["evidence_id"] not in gstins:
             continue
+        if name and is_relatives_name(name, relatives.get(row["evidence_id"], [])) \
+                and not any(same_person(name, paper) for paper in papers):
+            continue
         if str(row["field_key"]) in _KYC_NAME_FIELDS.get(doc_type, ()) and name and doc_type not in best:
             if doc_type == "gst_certificate":
                 # A sole proprietor's certificate names the business when the papers do (2026-11-25).
@@ -193,6 +206,14 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
     if kyc is None:
         if customer["source_status"] == "FOREIGN" and customer["legal_name"]:
             return _clear_foreign_name(connection, tenant_id=tenant_id, journey_id=journey_id, customer=customer)
+        if customer["legal_name"] and is_relatives_name(customer["legal_name"], [
+                v for vs in relatives.values() for v in vs]) \
+                and not any(same_person(customer["legal_name"], paper) for paper in papers):
+            # Set by the DI acceptance trigger (migration 0018) from a page read as its own
+            # relative, and no KYC on file names the customer: the name goes (2026-12-04).
+            return _clear_foreign_name(connection, tenant_id=tenant_id, journey_id=journey_id, customer=customer,
+                                       reason="A relative's name (S/O, D/O, W/O or father's name) read as the "
+                                              "KYC holder.")
         return "NO_NAME"
     from_gst = kyc is best.get("gst_certificate")
     if is_masked(kyc["name"]):
@@ -222,6 +243,24 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
          "actor": _MACHINE_ACTOR},
     )
     return "VERIFIED"
+
+
+def _papers_names(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[str]:
+    """The customer names the booking's own papers print (booking form, invoices,
+    receipts, insurance, cost sheet), less an appended PAN or number."""
+    return [" ".join(person_tokens(v)) for v in connection.execute(
+        text(
+            """
+            SELECT f.effective_value #>> '{}'
+            FROM auditcore.evidence e
+            JOIN auditcore.journey_document_extracted_fields f
+              ON f.tenant_id=e.tenant_id AND f.journey_id=e.journey_id AND f.di_document_id=e.di_document_id
+            WHERE e.tenant_id=:t AND e.journey_id=:j AND e.association_status='ACTIVE'
+              AND e.document_type_key = ANY(:types) AND f.field_key = ANY(:fields)
+            """
+        ),
+        {"t": tenant_id, "j": journey_id, "types": list(_NAMING_DOCUMENTS), "fields": list(_NAMING_FIELDS)},
+    ).scalars() if isinstance(v, str) and v.strip()]
 
 
 def _papers_in_trade_name(connection: Connection, *, tenant_id: str, journey_id: UUID, trade: str,
@@ -283,7 +322,8 @@ def _full_name_fitting(connection: Connection, *, tenant_id: str, journey_id: UU
     return None
 
 
-def _clear_foreign_name(connection: Connection, *, tenant_id: str, journey_id: UUID, customer: Any) -> str:
+def _clear_foreign_name(connection: Connection, *, tenant_id: str, journey_id: UUID, customer: Any,
+                        reason: str = "Read from another customer's file, taken out of this booking.") -> str:
     """The name was read from another customer's file, since taken out, and
     no KYC of the booking's own names the customer: the name goes, until one
     does (2026-11-01)."""
@@ -304,7 +344,7 @@ def _clear_foreign_name(connection: Connection, *, tenant_id: str, journey_id: U
     record_activity(connection, tenant_id=tenant_id, journey_id=journey_id, event_type="CUSTOMER_NAME_CLEARED",
                     subject_type="JOURNEY", subject_id=str(journey_id),
                     details={"name": customer["legal_name"], "by": _MACHINE_ACTOR,
-                             "reason": "Read from another customer's file, taken out of this booking."})
+                             "reason": reason})
     return "CLEARED"
 
 
@@ -321,7 +361,11 @@ def follow_entered_name(connection: Connection, *, tenant_id: str, journey_id: U
 
     Also (2026-11-01): an entered name set from a masked PAN ("KXXXXXI RXXT")
     follows the full name the booking now has for the same customer, when the
-    masked letters fit it ("KALANDI ROUT")."""
+    masked letters fit it ("KALANDI ROUT").
+
+    Also (2026-12-04): an entered name that is a relative printed on the
+    booking's KYC -- an S/O, D/O, W/O or a PAN's father's name, read as the
+    holder -- follows the verified KYC name."""
     row = connection.execute(
         text(
             """
@@ -351,7 +395,19 @@ def follow_entered_name(connection: Connection, *, tenant_id: str, journey_id: U
     # name while their KYC had verified the full one).
     masked_self = is_masked(entered) and (
         masked_matches(entered, customer) or (legal is not None and masked_resembles(entered, customer)))
-    if not masked_self:
+    # An entered name that is a relative printed on this booking's KYC (an S/O or a
+    # father's name, read as the holder) follows the verified KYC name (2026-12-04,
+    # UTK-SB-261204-006: "Sunil Kumar", Kanishk's father, from his Aadhaar's address side).
+    relative = not masked_self and legal is not None and not is_masked(legal) and is_relatives_name(entered, connection.execute(
+        text(
+            """
+            SELECT f.effective_value #>> '{}' FROM auditcore.journey_document_extracted_fields f
+            WHERE f.tenant_id=:t AND f.journey_id=:j AND f.field_key = ANY(:fields)
+            """
+        ),
+        {"t": tenant_id, "j": journey_id, "fields": list(RELATIVE_FIELDS)},
+    ).scalars().all())
+    if not masked_self and not relative:
         people = [p for p in connection.execute(
             text(
                 """
@@ -388,5 +444,8 @@ def follow_entered_name(connection: Connection, *, tenant_id: str, journey_id: U
                     details={"from": entered, "to": customer, "by": _MACHINE_ACTOR,
                              "reason": ("The entered name was the masked PAN name of the same customer."
                                         if masked_self else
+                                        "The entered name was a relative's (S/O, D/O, W/O or father's name) "
+                                        "printed on the customer's KYC."
+                                        if relative else
                                         "The entered name was another customer's, whose file was taken out.")})
     return customer

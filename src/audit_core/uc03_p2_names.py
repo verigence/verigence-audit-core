@@ -436,3 +436,22 @@ def is_firm_name(value: Any) -> bool:
 def display_name(value: Any) -> str:
     """The name as printed, trimmed, for a task the PC reads."""
     return " ".join(str(value or "").split()) or "blank"
+
+
+# The relative a KYC page prints beside its holder: the Aadhaar's S/O, D/O or W/O name, the
+# PAN's father's (or other relationship) name (2026-12-04).
+RELATIVE_FIELDS = ("aadhaar_relationship_name", "pan_father_name", "pan_relationship_name")
+
+
+def is_relatives_name(name: object, relatives: object) -> bool:
+    """Whether a name read as a KYC page's holder is the relative that page prints
+    beside the holder (2026-12-04, UTK-SB-261204-006): the address side of Kanishk's
+    Aadhaar was read as holder "Sunil Kumar", S/O "Sunil Kumar" -- his father. Such a
+    holder name names nobody: the same words as the relative's, exactly (a son and a
+    father one letter apart, Rajesh and Ramesh, are two people, so no spelling slack)."""
+    words = person_tokens(name) if isinstance(name, str) else []
+    if not words:
+        return False
+    if isinstance(relatives, str) or not isinstance(relatives, list | tuple | set | frozenset):
+        relatives = [relatives]
+    return any(isinstance(r, str) and person_tokens(r) == words for r in relatives)
