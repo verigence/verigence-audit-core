@@ -496,7 +496,40 @@ def part_thirteen() -> None:
             print("processors now: not available:", type(exc).__name__, str(exc)[:100])
 
 
+def part_fourteen() -> None:
+    """Egress (4 Dec 2026): what the services send to the database. Railway bills what a service
+    sends out; to Neon that is the text of every statement and its values. Statement text sent =
+    calls x length of the statement (when it is not prepared); values written show as WAL bytes."""
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        show(conn, "statement text sent since the database woke, by role", """
+            SELECT r.rolname AS role, now() AS now_utc, sum(s.calls) AS calls,
+                   round(sum(s.calls * octet_length(s.query)) / 1048576.0) AS text_mb_if_sent_each_time,
+                   round(sum(s.calls * octet_length(s.query)) / GREATEST(sum(s.calls), 1)) AS mean_text_bytes,
+                   round(sum(s.wal_bytes) / 1048576.0) AS wal_mb,
+                   round(sum(s.rows) / 1000.0) AS rows_thousand
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid GROUP BY 1 ORDER BY 4 DESC LIMIT 5""")
+        show(conn, "application statements by text sent (calls x length), top 24", """
+            SELECT s.calls, octet_length(s.query) AS text_bytes,
+                   round(s.calls * octet_length(s.query) / 1048576.0) AS text_mb,
+                   round(s.wal_bytes / 1048576.0) AS wal_mb, round(s.wal_bytes / GREATEST(s.calls, 1)) AS wal_bytes_per_call,
+                   round(s.rows / GREATEST(s.calls, 1)::numeric, 1) AS rows_per_call,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 150) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'audit_core_runtime' ORDER BY s.calls * octet_length(s.query) DESC LIMIT 24""")
+        show(conn, "application statements by values written (WAL), top 12", """
+            SELECT s.calls, round(s.wal_bytes / 1048576.0) AS wal_mb, round(s.wal_bytes / GREATEST(s.calls, 1)) AS wal_bytes_per_call,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 150) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'audit_core_runtime' ORDER BY s.wal_bytes DESC LIMIT 12""")
+        show(conn, "Document Intelligence statements by text sent, top 10", """
+            SELECT s.calls, octet_length(s.query) AS text_bytes, round(s.calls * octet_length(s.query) / 1048576.0) AS text_mb,
+                   round(s.wal_bytes / 1048576.0) AS wal_mb,
+                   left(regexp_replace(s.query, '\\s+', ' ', 'g'), 130) AS statement
+            FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
+            WHERE r.rolname = 'di_runtime' ORDER BY s.calls * octet_length(s.query) DESC LIMIT 10""")
+        show(conn, "prepared statements held by this kind of connection", "SELECT count(*) AS mine FROM pg_prepared_statements")
+
+
 if __name__ == "__main__":
-    part_six()
-    part_thirteen()
-    part_four()
+    part_fourteen()
