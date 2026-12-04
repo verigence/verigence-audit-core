@@ -497,4 +497,6 @@ def part_thirteen() -> None:
 
 
 if __name__ == "__main__":
+    part_six()
     part_thirteen()
+    part_four()
