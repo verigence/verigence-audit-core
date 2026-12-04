@@ -31,28 +31,34 @@ NOW = """
     WHERE v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND v BETWEEN :a AND :b
 """
 
-ARM = """
-        SELECT f.journey_id, f.di_document_id, j.outlet_id::text AS outlet_id, f.effective_value #>> '{{}}' AS v,
-               f.source_fact_version, f.updated_at_utc
-        FROM auditcore.evidence e
-        JOIN auditcore.journeys j
-          ON j.tenant_id = e.tenant_id AND j.journey_id = e.journey_id
-         AND j.outlet_id = ANY(CAST(:o AS uuid[]))
-        JOIN auditcore.journey_document_extracted_fields f
-          ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id
-         AND f.di_document_id = e.di_document_id AND f.field_key = 'delivery_date'
-        WHERE e.tenant_id = :t AND e.association_status = 'ACTIVE' AND {which}
+DATED = "found AS (\n        SELECT f.journey_id, f.di_document_id, f.effective_value #>> '{}' AS v,\n               f.source_fact_version, f.updated_at_utc\n        FROM auditcore.evidence e\n        JOIN auditcore.journey_document_extracted_fields f\n          ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id\n         AND f.di_document_id = e.di_document_id AND f.field_key = 'delivery_date'\n        WHERE e.tenant_id = :t AND e.association_status = 'ACTIVE' AND e.document_type_key = 'gate_pass'\n        UNION ALL\n        SELECT f.journey_id, f.di_document_id, f.effective_value #>> '{}' AS v,\n               f.source_fact_version, f.updated_at_utc\n        FROM auditcore.evidence e\n        JOIN auditcore.journey_document_extracted_fields f\n          ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id\n         AND f.di_document_id = e.di_document_id AND f.field_key = 'delivery_date'\n        WHERE e.tenant_id = :t AND e.association_status = 'ACTIVE' AND e.document_type_key IS NULL AND f.source_document_type_key = 'gate_pass'\n    ), dated AS (\n        SELECT DISTINCT ON (journey_id, di_document_id) journey_id, v\n        FROM found\n        ORDER BY journey_id, di_document_id, source_fact_version DESC NULLS LAST, updated_at_utc DESC\n    )\n"
+BY_PAPER = "WITH " + DATED + """
+    SELECT DISTINCT d.journey_id::text AS journey_id, j.outlet_id::text AS outlet_id, d.v
+    FROM dated d
+    JOIN auditcore.journeys j
+      ON j.tenant_id = :t AND j.journey_id = d.journey_id AND j.outlet_id = ANY(CAST(:o AS uuid[]))
+    WHERE d.v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND d.v BETWEEN :a AND :b
 """
-BY_PAPER = ("""
-    WITH found AS (""" + ARM.format(which="e.document_type_key = 'gate_pass'") + """
-        UNION ALL""" + ARM.format(which="e.document_type_key IS NULL AND f.source_document_type_key = 'gate_pass'") + """
-    ), dated AS (
-        SELECT DISTINCT ON (journey_id, di_document_id) journey_id, outlet_id, v
-        FROM found ORDER BY journey_id, di_document_id, source_fact_version DESC NULLS LAST, updated_at_utc DESC
-    )
-    SELECT DISTINCT journey_id::text AS journey_id, outlet_id, v FROM dated
-    WHERE v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND v BETWEEN :a AND :b
-""")
+REGISTER_TAIL = """
+    SELECT CAST(d.v AS date) AS day, j.outlet_id, COUNT(DISTINCT d.journey_id) AS n
+    FROM dated d
+    JOIN auditcore.journeys j ON j.tenant_id = :t AND j.journey_id = d.journey_id
+    WHERE d.v ~ '^\\d{4}-\\d{2}-\\d{2}$' AND j.outlet_id = ANY(CAST(:o AS uuid[]))
+      AND CAST(d.v AS date) BETWEEN CAST(:a AS date) AND CAST(:b AS date)
+    GROUP BY 1, 2
+"""
+REGISTER_NOW = """
+    WITH dated AS (
+        SELECT DISTINCT ON (f.journey_id, f.di_document_id) f.journey_id, f.effective_value #>> '{}' AS v
+        FROM auditcore.journey_document_extracted_fields f
+        JOIN auditcore.evidence e
+          ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
+         AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
+        WHERE f.tenant_id = :t AND f.field_key = 'delivery_date'
+          AND COALESCE(e.document_type_key, f.source_document_type_key) = 'gate_pass'
+        ORDER BY f.journey_id, f.di_document_id, f.source_fact_version DESC NULLS LAST, f.updated_at_utc DESC
+    )""" + REGISTER_TAIL
+REGISTER_BY_PAPER = "WITH " + DATED + REGISTER_TAIL
 
 SCAN = re.compile(r"(Seq Scan|Index Only Scan|Index Scan|Bitmap Index Scan|Bitmap Heap Scan)"
                   r"(?: using (\S+))?(?: on (\S+))?.*?actual rows=([\d.]+) loops=(\d+)")
@@ -123,6 +129,11 @@ def main() -> None:
             print(f"\n{label}: {len(o)} outlets | rows as it is={len(before)} | by paper={len(after)} | same rows={before == after}")
             report(c, f"as it is ({label})", NOW, params)
             report(c, f"by paper ({label})", BY_PAPER, params)
+            r_before = sorted(tuple(r) for r in c.execute(text(REGISTER_NOW), params).all())
+            r_after = sorted(tuple(r) for r in c.execute(text(REGISTER_BY_PAPER), params).all())
+            print(f"gate register count, {label}: rows as it is={len(r_before)} | by paper={len(r_after)} | same rows={r_before == r_after}")
+            report(c, f"register as it is ({label})", REGISTER_NOW, params)
+            report(c, f"register by paper ({label})", REGISTER_BY_PAPER, params)
 
 
 if __name__ == "__main__":
