@@ -52,7 +52,16 @@ CHECKS: list[tuple[str, str, str]] = [
                   ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
                 WHERE e.tenant_id = c.tenant_id AND e.evidence_id = c.legal_name_source_evidence_id
                   AND f.field_key IN ('aadhaar_relationship_name', 'pan_father_name', 'pan_relationship_name')
-                  AND {_norm("f.effective_value #>> '{}'")} = {_norm("c.legal_name")})""",
+                  AND {_norm("f.effective_value #>> '{}'")} = {_norm("c.legal_name")})
+              -- unless the booking's own papers name that person (the relative was misread)
+              AND NOT EXISTS (
+                SELECT 1 FROM auditcore.evidence e
+                JOIN auditcore.journey_document_extracted_fields f
+                  ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
+                WHERE e.tenant_id = j.tenant_id AND e.journey_id = j.journey_id AND e.association_status = 'ACTIVE'
+                  AND f.field_key IN ('customer_name', 'buyer_name', 'insured_name')
+                  AND replace({_norm("f.effective_value #>> '{}'")}, ' ', '')
+                      LIKE '%' || replace({_norm("c.legal_name")}, ' ', '') || '%')""",
     ),
     (
         "entered-name-not-a-relative",

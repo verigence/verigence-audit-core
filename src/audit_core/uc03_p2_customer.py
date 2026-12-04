@@ -166,11 +166,14 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
         ),
         {"t": tenant_id, "j": journey_id, "types": sorted(_KYC_NAME_FIELDS), "replaced": list(_REPLACED)},
     ).mappings().all()
-    # A KYC holder name that is the page's own relative (S/O, father's name) names nobody.
+    # A KYC holder name that is the page's own relative (S/O, father's name) names nobody --
+    # unless the booking's own papers name that person: then the relative was misread, not
+    # the holder (DI copied the holder's name into the father's line).
     relatives: dict[object, list[object]] = {}
     for r in rows:
         if r["field_key"] in RELATIVE_FIELDS:
             relatives.setdefault(r["evidence_id"], []).append(r["effective_value"])
+    papers = _papers_names(connection, tenant_id=tenant_id, journey_id=journey_id) if relatives else []
     # A GST certificate names the customer only when it carries a GSTIN.
     gstins: dict[object, object] = {}
     trade_names: dict[object, object] = {}
@@ -186,7 +189,8 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
         doc_type = str(row["document_type_key"])
         if doc_type == "gst_certificate" and row["evidence_id"] not in gstins:
             continue
-        if name and is_relatives_name(name, relatives.get(row["evidence_id"], [])):
+        if name and is_relatives_name(name, relatives.get(row["evidence_id"], [])) \
+                and not any(same_person(name, paper) for paper in papers):
             continue
         if str(row["field_key"]) in _KYC_NAME_FIELDS.get(doc_type, ()) and name and doc_type not in best:
             if doc_type == "gst_certificate":
@@ -203,7 +207,8 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
         if customer["source_status"] == "FOREIGN" and customer["legal_name"]:
             return _clear_foreign_name(connection, tenant_id=tenant_id, journey_id=journey_id, customer=customer)
         if customer["legal_name"] and is_relatives_name(customer["legal_name"], [
-                v for vs in relatives.values() for v in vs]):
+                v for vs in relatives.values() for v in vs]) \
+                and not any(same_person(customer["legal_name"], paper) for paper in papers):
             # Set by the DI acceptance trigger (migration 0018) from a page read as its own
             # relative, and no KYC on file names the customer: the name goes (2026-12-04).
             return _clear_foreign_name(connection, tenant_id=tenant_id, journey_id=journey_id, customer=customer,
@@ -238,6 +243,24 @@ def sync_customer_name(connection: Connection, *, tenant_id: str, journey_id: UU
          "actor": _MACHINE_ACTOR},
     )
     return "VERIFIED"
+
+
+def _papers_names(connection: Connection, *, tenant_id: str, journey_id: UUID) -> list[str]:
+    """The customer names the booking's own papers print (booking form, invoices,
+    receipts, insurance, cost sheet), less an appended PAN or number."""
+    return [" ".join(person_tokens(v)) for v in connection.execute(
+        text(
+            """
+            SELECT f.effective_value #>> '{}'
+            FROM auditcore.evidence e
+            JOIN auditcore.journey_document_extracted_fields f
+              ON f.tenant_id=e.tenant_id AND f.journey_id=e.journey_id AND f.di_document_id=e.di_document_id
+            WHERE e.tenant_id=:t AND e.journey_id=:j AND e.association_status='ACTIVE'
+              AND e.document_type_key = ANY(:types) AND f.field_key = ANY(:fields)
+            """
+        ),
+        {"t": tenant_id, "j": journey_id, "types": list(_NAMING_DOCUMENTS), "fields": list(_NAMING_FIELDS)},
+    ).scalars() if isinstance(v, str) and v.strip()]
 
 
 def _papers_in_trade_name(connection: Connection, *, tenant_id: str, journey_id: UUID, trade: str,

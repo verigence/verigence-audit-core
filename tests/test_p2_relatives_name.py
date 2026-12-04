@@ -150,3 +150,20 @@ def test_the_fix_job_names_old_bookings_again_and_a_dry_run_changes_nothing(jour
     assert done["changing"] == 1 and done["settleRequested"] == 1 and done["failed"] == 0
     assert _customer(journey) == {"display_name": "KANISHK", "legal_name": "KANISHK",
                                   "legal_name_status": "VERIFIED"}
+
+
+def test_a_holder_the_papers_name_stands_though_its_relative_reads_the_same(journey, monkeypatch):
+    """The other misread: DI copies the holder's name into the father's line. The booking's
+    own docket names the holder, so the holder stands."""
+    monkeypatch.delenv("P2_FILE_IDENTITY_ENFORCE", raising=False)
+    requirements = fid._requirements(journey)
+    fid._upload(journey, requirements, "Kanishk.pdf", 0, [
+        ("pan_card", "pan_card", {"pan_number": "GHKPK9416H", "pan_name": "KANISHK", "pan_father_name": "KANISHK"}),
+        ("booking_docket", "booking_docket", {"customer_name": "Mr. Kanishk"}),
+    ])
+    fid._settle(journey)
+    assert _customer(journey)["legal_name"] == "KANISHK"
+    files = [fid._file("k", "Kanishk.pdf", 0,
+                       ("pan_card", {"pan_number": "GHKPK9416H", "pan_name": "KANISHK", "pan_father_name": "KANISHK"}),
+                       ("booking_docket", {"customer_name": "Mr. Kanishk"}))]
+    assert classify(files).customer_name == "KANISHK"

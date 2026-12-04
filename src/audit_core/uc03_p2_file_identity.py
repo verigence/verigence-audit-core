@@ -442,8 +442,21 @@ class _Builder:
         return key
 
 
+# The booking's own papers that name the customer (a holder name equal to its page's relative
+# stands when one of them names that person: the relative was misread, not the holder).
+_PAPERS = frozenset({"booking_form", "dealer_receipt", *_INVOICES, "insurance_cover"})
+
+
+def _papers_names(files: list[FileFacts]) -> list[str]:
+    return [n for file in files for doc in file.documents
+            if _CANONICAL.get(doc.doc_type, doc.doc_type) in _PAPERS
+            for key in ("customer_name", "buyer_name", "insured_name")
+            for n in _strings(doc.fields.get(key, []))]
+
+
 def _parties(files: list[FileFacts]) -> _Builder:
     out = _Builder()
+    papers = _papers_names(files)
     for file in files:
         for doc in file.documents:
             doc_type = _CANONICAL.get(doc.doc_type, doc.doc_type)
@@ -458,7 +471,9 @@ def _parties(files: list[FileFacts]) -> _Builder:
 
             def holder(key: str, kin: list[str] = relatives) -> str | None:
                 name = first(key)
-                return None if is_relatives_name(name, kin) else name
+                if is_relatives_name(name, kin) and not any(names_match(name, paper) for paper in papers):
+                    return None
+                return name
 
             if doc_type == "pan_card":
                 pan = normalise_pan(first("pan_number"))
