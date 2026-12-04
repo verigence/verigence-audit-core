@@ -562,6 +562,48 @@ def _photo(p, journey, at: datetime, view_code: str | None = None) -> None:
             {"t": p.tenant, "j": journey, "k": f"k/{uuid4().hex}", "a": p.people["PC"], "at": at, "v": view_code})
 
 
+def test_gate_pass_dates_are_found_from_the_gate_passes_with_the_same_answer(project):
+    """Found live 4 Dec 2026: both reads of the gate pass dates (My Day's vehicle photos and the
+    gate register's count) took every delivery date of the Project and then asked whether its
+    paper was a gate pass -- the whole table of document values each time (352 MB). They now
+    start from the gate passes on file. The rule for "a gate pass" is the same, so the rows are."""
+    from audit_core.uc03_p2_gate_pass import GATE_PASS_DATED_SQL
+
+    as_before = """
+        dated AS (
+            SELECT DISTINCT ON (f.journey_id, f.di_document_id) f.journey_id, f.effective_value #>> '{}' AS v
+            FROM auditcore.journey_document_extracted_fields f
+            JOIN auditcore.evidence e
+              ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
+             AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
+            WHERE f.tenant_id = :t AND f.field_key = 'delivery_date'
+              AND COALESCE(e.document_type_key, f.source_document_type_key) = 'gate_pass'
+            ORDER BY f.journey_id, f.di_document_id, f.source_fact_version DESC NULLS LAST, f.updated_at_utc DESC
+        )"""
+    p = project
+    by_paper = _delivery(p, MON)                       # the paper says gate pass
+    by_reading, plain, not_one, taken_off = (_delivery(p, d) for d in (TUE, WED, MON, SAT))
+    with _Db(p) as c:
+        # A paper that names no kind, read as a gate pass: a gate pass by its values.
+        c.execute(text("UPDATE auditcore.evidence SET document_type_key = NULL WHERE tenant_id = :t AND journey_id = :j"),
+                  {"t": p.tenant, "j": by_reading})
+        # A paper of another kind with a delivery date on it is no gate pass, whatever it was read as.
+        c.execute(text("UPDATE auditcore.evidence SET document_type_key = 'tax_invoice' WHERE tenant_id = :t AND journey_id = :j"),
+                  {"t": p.tenant, "j": not_one})
+        # A gate pass taken off the Journey no longer counts.
+        c.execute(text("UPDATE auditcore.evidence SET association_status = 'VOIDED' WHERE tenant_id = :t AND journey_id = :j"),
+                  {"t": p.tenant, "j": taken_off})
+        rows = {}
+        for name, dated in (("before", as_before), ("now", GATE_PASS_DATED_SQL)):
+            rows[name] = sorted((str(r[0]), r[1]) for r in c.execute(
+                text("WITH " + dated + " SELECT journey_id, v FROM dated"), {"t": p.tenant}).all())
+        assert rows["now"] == rows["before"]
+        mine = {j: v for j, v in rows["now"]}
+        assert mine[str(by_paper)] == MON.isoformat() and mine[str(by_reading)] == TUE.isoformat()
+        assert mine[str(plain)] == WED.isoformat()
+        assert str(not_one) not in mine and str(taken_off) not in mine
+
+
 def test_physical_delivery_verification_is_read_from_the_vehicle_photos(project):
     p = project
     _on(p)

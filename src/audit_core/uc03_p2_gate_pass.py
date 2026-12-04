@@ -217,6 +217,40 @@ def _day_info(day: date | None) -> dict[str, Any] | None:
             "dueAtUtc": gate_pass_due(day).isoformat()}
 
 
+# The delivery date read on each vehicle gate pass on file, newest reading first (a reviewer's
+# correction wins): ``dated`` gives one row a gate pass, (journey_id, v). Needs :t.
+#
+# Found from the gate passes themselves (4 Dec 2026). Asked the other way round -- every
+# delivery date of the Project, then "is its paper a gate pass" -- the read went through the
+# whole table of document values each time: measured on the live database for a Team Lead's
+# fifteen outlets, 392 MB of pages and 414 ms, of which 352 MB was that table read end to end
+# for the 1,407 gate passes among 6,280 delivery dates. From the gate passes it is 23 ms and
+# the same rows. A paper is a gate pass by the kind on the paper, or by the kind its values
+# were read as when the paper names none -- the same rule as before, in two lookups.
+_GATE_PASS_FOUND_SQL = """
+        SELECT f.journey_id, f.di_document_id, f.effective_value #>> '{{}}' AS v,
+               f.source_fact_version, f.updated_at_utc
+        FROM auditcore.evidence e
+        JOIN auditcore.journey_document_extracted_fields f
+          ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id
+         AND f.di_document_id = e.di_document_id AND f.field_key = 'delivery_date'
+        WHERE e.tenant_id = :t AND e.association_status = 'ACTIVE' AND {gate_pass}
+"""
+GATE_PASS_DATED_SQL = (
+    "found AS ("
+    + _GATE_PASS_FOUND_SQL.format(gate_pass="e.document_type_key = 'gate_pass'")
+    + "        UNION ALL"
+    + _GATE_PASS_FOUND_SQL.format(
+        gate_pass="e.document_type_key IS NULL AND f.source_document_type_key = 'gate_pass'")
+    + """    ), dated AS (
+        SELECT DISTINCT ON (journey_id, di_document_id) journey_id, v
+        FROM found
+        ORDER BY journey_id, di_document_id, source_fact_version DESC NULLS LAST, updated_at_utc DESC
+    )
+"""
+)
+
+
 def vehicle_gate_pass_deliveries(connection: Connection, tenant_id: str, outlet_ids: list[str],
                                  first: date, last: date) -> dict[tuple[date, str], int]:
     """Delivery Journeys per (Daily Gate Pass day, outlet) that carry the vehicle's own
@@ -233,17 +267,7 @@ def vehicle_gate_pass_deliveries(connection: Connection, tenant_id: str, outlet_
     for r in connection.execute(
         text(
             """
-            WITH dated AS (
-                SELECT DISTINCT ON (f.journey_id, f.di_document_id) f.journey_id, f.effective_value #>> '{}' AS v
-                FROM auditcore.journey_document_extracted_fields f
-                JOIN auditcore.evidence e
-                  ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
-                 AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
-                WHERE f.tenant_id = :t AND f.field_key = 'delivery_date'
-                  AND COALESCE(e.document_type_key, f.source_document_type_key) = 'gate_pass'
-                ORDER BY f.journey_id, f.di_document_id, f.source_fact_version DESC NULLS LAST,
-                         f.updated_at_utc DESC
-            )
+            WITH """ + GATE_PASS_DATED_SQL + """
             SELECT CAST(d.v AS date) AS day, j.outlet_id, COUNT(DISTINCT d.journey_id) AS n
             FROM dated d
             JOIN auditcore.journeys j ON j.tenant_id = :t AND j.journey_id = d.journey_id
