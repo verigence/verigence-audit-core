@@ -56,8 +56,10 @@ import structlog
 from sqlalchemy import Connection, text
 
 from audit_core.uc03_p2_names import (
+    RELATIVE_FIELDS,
     is_firm_name,
     is_masked,
+    is_relatives_name,
     masked_matches,
     person_tokens,
     same_organisation,
@@ -450,11 +452,19 @@ def _parties(files: list[FileFacts]) -> _Builder:
             def first(key: str, values: dict[str, list[str]] = f) -> str | None:
                 return values.get(key, [None])[0] if values.get(key) else None
 
+            # A holder name that is the page's own relative (S/O, father's name) names
+            # nobody; the page still counts by its number (2026-12-04, UTK-SB-261204-006).
+            relatives = [v for k in RELATIVE_FIELDS for v in f.get(k, [])]
+
+            def holder(key: str, kin: list[str] = relatives) -> str | None:
+                name = first(key)
+                return None if is_relatives_name(name, kin) else name
+
             if doc_type == "pan_card":
                 pan = normalise_pan(first("pan_number"))
-                out.add(file, doc, doc_type, "KYC", first("pan_name"), pan, identity=True, weight=2)
+                out.add(file, doc, doc_type, "KYC", holder("pan_name"), pan, identity=True, weight=2)
             elif doc_type == "aadhaar":
-                out.add(file, doc, doc_type, "KYC", first("aadhaar_name"), None,
+                out.add(file, doc, doc_type, "KYC", holder("aadhaar_name"), None,
                         normalise_aadhaar(first("aadhaar_number")), identity=True, weight=2, org=False)
             elif doc_type == "customer_kyc":
                 number = first("id_number")
@@ -564,9 +574,18 @@ class _Entities:
 _NAME_PRIORITY = {"GST": 0, "KYC": 1, "DOCKET": 2, "INVOICE": 3, "RECEIPT": 4, "APPLICANT": 5, "WEAK": 6}
 
 
+def _agreement(party: Party, parties: list[Party]) -> int:
+    """How much of the papers name the same person as this party (their weights)."""
+    return sum(p.weight for p in parties if p.name and (p.name == party.name or same_person(p.name, party.name)))
+
+
 def _best(parties: list[Party]) -> tuple[str | None, str | None]:
+    # The most trusted kind of paper names them, as before (a GST certificate, then a KYC);
+    # between two of the same kind, the name more of the papers agree on: one misread KYC
+    # copy does not outweigh the PAN, the Aadhaar, the receipt and the docket that all name
+    # the customer (2026-12-04, UTK-SB-261204-006).
     named = sorted((p for p in parties if p.name),
-                   key=lambda p: (is_masked(p.name), _NAME_PRIORITY.get(p.role, 9), p.key))
+                   key=lambda p: (is_masked(p.name), _NAME_PRIORITY.get(p.role, 9), -_agreement(p, parties), p.key))
     pans = sorted((p for p in parties if p.pan and _PAN_SHAPE.fullmatch(p.pan)),
                   key=lambda p: (_NAME_PRIORITY.get(p.role, 9), p.key))
     pans = pans or [p for p in parties if p.pan]
@@ -1086,7 +1105,7 @@ def load_files(connection: Connection, *, tenant_id: str, journey_id: UUID) -> t
               AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
             """
         ),
-        {"t": tenant_id, "j": journey_id, "fields": [*_IDENTITY_FIELDS, *_SALE_FIELDS]},
+        {"t": tenant_id, "j": journey_id, "fields": [*_IDENTITY_FIELDS, *_SALE_FIELDS, *RELATIVE_FIELDS]},
     ).mappings().all()
     documents: dict[tuple[str, str], DocumentFacts] = {}
     for r in facts:
