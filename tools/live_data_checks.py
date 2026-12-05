@@ -80,7 +80,19 @@ CHECKS: list[tuple[str, str, str]] = [
             JOIN auditcore.p2_journey_file_identity fi ON fi.tenant_id = j.tenant_id AND fi.journey_id = j.journey_id
             WHERE c.legal_name_status = 'VERIFIED' AND position('XX' in upper(c.legal_name)) = 0
               AND {_norm("fi.customer_name")} <> {_norm("c.legal_name")}
-              AND EXISTS ({_RELATIVES} AND {_norm("f.effective_value #>> '{}'")} = {_norm("fi.customer_name")})""",
+              AND EXISTS ({_RELATIVES} AND {_norm("f.effective_value #>> '{}'")} = {_norm("fi.customer_name")})
+              -- A relative the booking's own papers name (the docket, a receipt in the husband's
+              -- or father's name, a proprietor's GST certificate) is a party of the sale, not a
+              -- misread: who buys, and whether the trade name or the owner, are other rules.
+              AND NOT EXISTS (
+                SELECT 1 FROM auditcore.evidence e
+                JOIN auditcore.journey_document_extracted_fields f
+                  ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id AND f.di_document_id = e.di_document_id
+                WHERE e.tenant_id = j.tenant_id AND e.journey_id = j.journey_id AND e.association_status = 'ACTIVE'
+                  AND f.field_key IN ('customer_name', 'buyer_name', 'insured_name',
+                                      'organisation_legal_name', 'legal_name')
+                  AND replace({_norm("f.effective_value #>> '{}'")}, ' ', '')
+                      LIKE '%' || replace({_norm("fi.customer_name")}, ' ', '') || '%')""",
     ),
     (
         "delivery-booking-date-read",
