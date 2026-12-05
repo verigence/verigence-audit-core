@@ -981,6 +981,9 @@ def journey_for_folder(connection: Connection, tenant_id: str, folder: dict[str,
     key, outlet_id = folder["number_key"], folder["outlet_id"]
     if not key or not outlet_id:
         return None
+    # Another customer's folder carries the same number: it names no one booking (2026-12-05).
+    if number_in_doubt(connection, tenant_id, folder):
+        return None
     from audit_core.uc03_p2_same_file import _identities
 
     ids = {UUID(str(j)) for j in connection.execute(
@@ -1140,13 +1143,73 @@ def _storage_key(connection: Connection, tenant_id: str, outlet: dict[str, Any],
     return key
 
 
-def _group_key(file: dict[str, Any], folder: dict[str, Any] | None) -> str | None:
+# Other customer folders of the outlet filed under this folder's number, with their customer names.
+_SAME_NUMBER_FOLDERS_SQL = """
+    SELECT drive_folder_id, customer_name FROM auditcore.p2_drive_folders
+    WHERE tenant_id=:t AND outlet_id=:o AND folder_kind='CUSTOMER' AND number_key=:k
+      AND drive_folder_id <> :f AND gone_at_utc IS NULL
+"""
+# The customers the dealership's own register (the DMS dumps) gives under a booking number.
+_REGISTER_NAMES_SQL = """
+    SELECT DISTINCT r.customer_name FROM auditcore.p2_dms_dump_rows r
+    WHERE r.tenant_id=:t AND r.dealer_id=:d AND r.customer_name IS NOT NULL
+      AND regexp_replace(COALESCE(r.booking_number, ''), '[^0-9]', '', 'g') = :digits
+"""
+
+
+def _names_share(left: Any, right: Any) -> bool:
+    """Two names with a word of three letters or more in common: may be one person."""
+    def words(value: Any) -> set[str]:
+        return {w for w in re.sub(r"[^a-z]+", " ", str(value or "").lower()).split() if len(w) >= 3}
+
+    return bool(words(left) & words(right))
+
+
+def number_in_doubt(connection: Connection, tenant_id: str, folder: dict[str, Any] | None) -> bool:
+    """The folder's number names no one booking: another customer folder of the outlet is filed
+    under it with another customer's name (``names_differ``). One of the two numbers was typed
+    wrong; the number then joins neither folder to the other.
+
+    5 Dec 2026, ADI-SJ-261204-005: two customer folders of one outlet and day, each named with
+    its customer and the same booking number. The register gives that number to the first
+    customer; the second customer's own booking has another number. Grouped by the number alone,
+    both delivery files were read on one booking (55 documents), which a Reviewer deleted."""
+    if folder is None or not folder.get("number_key") or not folder.get("outlet_id"):
+        return False
+    others = connection.execute(
+        text(_SAME_NUMBER_FOLDERS_SQL),
+        {"t": tenant_id, "o": folder["outlet_id"], "k": folder["number_key"], "f": folder["drive_folder_id"]},
+    ).mappings().all()
+    return any(names_differ(folder.get("customer_name"), other["customer_name"]) for other in others)
+
+
+def folder_number(connection: Connection, tenant_id: str, folder: dict[str, Any] | None) -> str | None:
+    """The number the folder's files are filed under. When it is in doubt (``number_in_doubt``),
+    only if the dealership's register gives that number to this folder's customer; else none --
+    the papers' own booking number decides."""
+    if folder is None or not folder.get("booking_number"):
+        return None
+    if not number_in_doubt(connection, tenant_id, folder):
+        return str(folder["booking_number"])
+    digits = max(re.findall(r"[0-9]+", str(folder["booking_number"])), key=len, default="")
+    if not digits or not folder.get("dealer_id"):
+        return None
+    names = connection.execute(
+        text(_REGISTER_NAMES_SQL), {"t": tenant_id, "d": folder["dealer_id"], "digits": digits},
+    ).scalars().all()
+    customer = folder.get("customer_name")
+    return str(folder["booking_number"]) if any(
+        _names_share(customer, name) and not names_differ(customer, name) for name in names) else None
+
+
+def _group_key(file: dict[str, Any], folder: dict[str, Any] | None, *, in_doubt: bool = False) -> str | None:
     """Files read together: a customer's folder -- and another folder of the outlet with the
-    same number, which is the same customer's. A file in no customer's folder is grouped by
-    its name, as the web's bulk upload groups it."""
+    same number, which is the same customer's, unless that number is in doubt (another
+    customer's folder carries it too: ``number_in_doubt``). A file in no customer's folder is
+    grouped by its name, as the web's bulk upload groups it."""
     if folder is None:
         return None
-    if folder["number_key"]:
+    if folder["number_key"] and not in_doubt:
         return f"drive:{file['outlet_id']}:{folder['number_key']}"[:300]
     return f"drive:{folder['drive_folder_id']}"
 
@@ -1185,6 +1248,8 @@ def _take_documents(engine: Engine, tenant_id: str, run: dict[str, Any], client:
                     out["held"] += 1
                     continue
                 key = _storage_key(connection, tenant_id, outlet, file, folder["folder_name"] if folder else None)
+                in_doubt = number_in_doubt(connection, tenant_id, folder)
+                filed_number = folder_number(connection, tenant_id, folder)
             payload = client.download(str(file["drive_file_id"]))
             # Only once the file is in storage is anything else done with it (2026-11-02).
             storage.put_object(key, payload, content_type=str(file["mime_type"]))
@@ -1200,8 +1265,8 @@ def _take_documents(engine: Engine, tenant_id: str, run: dict[str, Any], client:
                     ),
                     {"t": tenant_id, "b": bulk["bulk_id"], "name": _plain(file["file_name"], "document"),
                      "ct": str(file["mime_type"]).lower(), "size": len(payload), "k": key,
-                     "g": _group_key(file, folder), "target": journey["journey_id"] if journey else None,
-                     "number": folder["booking_number"] if folder else None},
+                     "g": _group_key(file, folder, in_doubt=in_doubt),
+                     "target": journey["journey_id"] if journey else None, "number": filed_number},
                 ).scalar_one()
                 _set_file(connection, tenant_id, file["file_row_id"], file_status="TAKEN", object_key=key,
                           sha256=hashlib.sha256(payload).hexdigest(), bulk_id=bulk["bulk_id"],
