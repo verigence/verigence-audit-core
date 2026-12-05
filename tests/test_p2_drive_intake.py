@@ -575,6 +575,44 @@ def test_a_folder_made_again_with_the_same_number_is_the_same_journey(s):
     assert file["group_key"] == f"drive:{s.journey.outlet_id}:112233"
 
 
+def test_two_customers_folders_under_one_number_are_read_apart(s):
+    """Live 5 Dec 2026: two customer folders of one outlet and day typed with one booking number
+    under two customers' names. Grouped by the number, both delivery files were read on one
+    booking. The number names no one booking: each folder is read on its own, and the number is
+    kept only for the customer the dealership's register gives it to."""
+    outlet = _tree(s)
+    first = s.fake.folder("Asha Das /B-13546065", outlet)
+    second = s.fake.folder("Ravi Kumar Nayak/B-13546065", outlet)
+    s.fake.put("Delivery file of Asha Das.pdf", first, b"%PDF asha delivery")
+    s.fake.put("Delivery file of Ravi Kumar Nayak.pdf", second, b"%PDF ravi delivery")
+    dump_id = uuid4()
+    _exec(s, "INSERT INTO auditcore.p2_dms_dumps (tenant_id, dump_id, dump_kind, dealer_id, business_date, period_month, "
+             "file_name, file_format, row_count, uploaded_by) VALUES (:t, :id, 'BOOKING', :d, '2026-12-03', "
+             "'2026-12-01', 'Booking.xlsx', 'DMS', 1, 'u')", id=dump_id, d=s.journey.dealer_id)
+    _exec(s, "INSERT INTO auditcore.p2_dms_dump_rows (tenant_id, dump_id, row_no, dump_kind, dealer_id, booking_number, "
+             "customer_name, outcome) VALUES (:t, :id, 1, 'BOOKING', :d, 'B-13546065', 'ASHA DAS', 'MISSING')",
+          id=dump_id, d=s.journey.dealer_id)
+    _run(s)
+    files = {f["original_filename"]: f for f in _bulk_files(s)}
+    asha, ravi = files["Delivery file of Asha Das.pdf"], files["Delivery file of Ravi Kumar Nayak.pdf"]
+    assert asha["group_key"] == f"drive:{first}" and ravi["group_key"] == f"drive:{second}"
+    assert asha["booking_number"] == "13546065" and ravi["booking_number"] is None   # as the folder gives it
+    bulk_upload.run_bulk_upload(s.engine, f"{s.t}:{asha['bulk_id']}")
+    files = {f["original_filename"]: f for f in _bulk_files(s)}
+    assert files["Delivery file of Asha Das.pdf"]["journey_id"] != files["Delivery file of Ravi Kumar Nayak.pdf"]["journey_id"]
+    # A later folder of the same customer under that number still joins the customer's folder.
+    with s.engine.begin() as c:
+        set_tenant_context(c, s.t)
+        assert drive.number_in_doubt(c, s.t, drive._folder(c, s.t, first))
+    again = s.fake.folder("Chitra-112233", outlet)
+    later = s.fake.folder("Chitra Sahu 112233", outlet)
+    _sync(s)
+    with s.engine.begin() as c:
+        set_tenant_context(c, s.t)
+        assert not drive.number_in_doubt(c, s.t, drive._folder(c, s.t, later))
+        assert drive.folder_number(c, s.t, drive._folder(c, s.t, again)) == "112233"
+
+
 def test_a_booking_uploaded_in_the_app_is_found_by_its_booking_number_or_the_mobile(s):
     docket = uuid4()
     add_evidence(s.journey, di_document_id=docket, document_type_key="booking_docket")
@@ -1091,3 +1129,62 @@ def test_a_lost_approval_is_kept_and_nothing_else_breaks(s, monkeypatch):
     [person] = _rows(s, "SELECT * FROM auditcore.p2_drive_people WHERE tenant_id=:t AND actor_id=:a", a=s.journey.actor_id)
     assert person["link_status"] == "LOST" and "invalid_grant" in person["link_error"]
     assert s.client.get(f"{s.base}/drive/free-up").json()["myLink"]["status"] == "LOST"
+
+
+def test_a_deleted_booking_of_two_customers_folders_is_read_again_apart_from_the_drop(s):
+    """Live 5 Dec 2026, ADI-SJ-261204-005: two customers' Drive folders typed with one number, read
+    on one booking, deleted by a Reviewer. DROP_REREAD reads each delivery file again from the
+    drop's own copy, each folder on its own; the folder's photo waits for the new booking."""
+    from audit_core.uc03_drop_reread import run_drop_reread
+
+    outlet = _tree(s)
+    first = s.fake.folder("Asha Das /B-13546065", outlet)
+    second = s.fake.folder("Ravi Kumar Nayak/B-13546065", outlet)
+    s.fake.put("Delivery file of Asha Das.pdf", first, b"%PDF asha delivery")
+    s.fake.put("Delivery file of Ravi Kumar Nayak.pdf", second, b"%PDF ravi delivery")
+    _run(s)
+    # As it was on 4 Dec: both read on one booking, the folders and a photo pointing at it.
+    merged = s.journey.journey_id
+    _exec(s, "UPDATE auditcore.p2_bulk_files SET outcome='NEW_BOOKING', group_key='drive:x:13546065', "
+             "booking_number='13546065', journey_id=:j, placed_journey_id=:j, placed_reference='MERGED-REF' "
+             "WHERE tenant_id=:t", j=merged)
+    _exec(s, "UPDATE auditcore.p2_bulk_uploads SET status='DONE', finished_at_utc=now() WHERE tenant_id=:t")
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET journey_id=:j WHERE tenant_id=:t AND drive_folder_id = ANY(:f)",
+          j=merged, f=[first, second])
+    [photo_row] = _rows(s, "SELECT file_row_id FROM auditcore.p2_drive_files WHERE tenant_id=:t LIMIT 1")
+    _exec(s, "UPDATE auditcore.p2_drive_files SET journey_id=:j WHERE tenant_id=:t", j=merged)
+    _exec(s, "UPDATE auditcore.p2_drive_files SET lane='PHOTO', file_status='TAKEN' WHERE tenant_id=:t AND file_row_id=:r",
+          r=photo_row["file_row_id"])
+    _exec(s, "INSERT INTO auditcore.p2_journey_deletions (deletion_id, tenant_id, journey_id, journey_reference, "
+             "dealer_id, outlet_id, current_stage, journey_created_at_utc, document_count, reason, deleted_by_actor_id, "
+             "deleted_by_role, deletion_status, completed_at_utc) VALUES (gen_random_uuid(), :t, :j, 'MERGED-REF', :d, :o, "
+             "'DELIVERY', now(), 55, 'Multiple files uploaded', 'reviewer', 'REVIEWER', 'COMPLETED', now())",
+          j=merged, d=s.journey.dealer_id, o=s.journey.outlet_id)
+
+    look = run_drop_reread(s.engine, f"{s.t}:look", ["MERGED-REF", "NEVER-DELETED"])
+    assert (look["would_reread"], look["not_found"], look["reread"]) == (1, 1, 0)
+    assert next(i for i in look["items"] if i["deleted"] == "MERGED-REF")["files"] == 2
+
+    out = run_drop_reread(s.engine, f"{s.t}:look-commit", ["MERGED-REF"])
+    assert (out["reread"], out["files"], out["failed"]) == (1, 2, 0)
+    files = {f["original_filename"]: f for f in _bulk_files(s)}
+    asha, ravi = files["Delivery file of Asha Das.pdf"], files["Delivery file of Ravi Kumar Nayak.pdf"]
+    assert {asha["outcome"], ravi["outcome"]} == {"PENDING"} and asha["journey_id"] is None
+    assert (asha["group_key"], ravi["group_key"]) == (f"drive:{first}", f"drive:{second}")
+    assert asha["booking_number"] is None and ravi["booking_number"] is None     # no register: neither is trusted
+    assert asha["bulk_status"] == "SUBMITTED"
+    assert _rows(s, "SELECT count(*) AS n FROM auditcore.p2_worker_jobs WHERE job_kind='BULK_UPLOAD' "
+                    "AND tag=:tag AND status='PENDING'", tag=f"{s.t}:{asha['bulk_id']}")[0]["n"] == 1
+    assert {r["journey_id"] for r in _rows(s, "SELECT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t "
+                                              "AND drive_folder_id = ANY(:f)", f=[first, second])} == {None}
+    [photo] = _rows(s, "SELECT file_status, journey_id, photo_id FROM auditcore.p2_drive_files WHERE tenant_id=:t "
+                       "AND file_row_id=:r", r=photo_row["file_row_id"])
+    assert (photo["file_status"], photo["journey_id"], photo["photo_id"]) == ("WAITING", None, None)
+
+    bulk_upload.run_bulk_upload(s.engine, f"{s.t}:{asha['bulk_id']}")
+    files = {f["original_filename"]: f for f in _bulk_files(s)}
+    one, two = files["Delivery file of Asha Das.pdf"], files["Delivery file of Ravi Kumar Nayak.pdf"]
+    assert one["outcome"] == two["outcome"] == "READING" and one["journey_id"] != two["journey_id"]
+    # Once: nothing more to put back.
+    again = run_drop_reread(s.engine, f"{s.t}:look-commit", ["MERGED-REF"])
+    assert (again["reread"], again["skipped"]) == (0, 1)

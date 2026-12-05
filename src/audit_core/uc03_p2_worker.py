@@ -5599,6 +5599,11 @@ def _one_shot_target(kind: str, engine: Engine, tag: str, reports: list[str]):
         # PC who uploaded it (2026-12-05): see uc03_deleted_by_mistake. Dry run unless "-commit".
         from audit_core.uc03_deleted_by_mistake import run_deleted_by_mistake
         return run_deleted_by_mistake, (engine, tag, reports)
+    if kind == "DROP_REREAD":
+        # The files of a deleted booking that came in through a drop are read again from the
+        # drop's own copies (2026-12-05): see uc03_drop_reread. Dry run unless "-commit".
+        from audit_core.uc03_drop_reread import run_drop_reread
+        return run_drop_reread, (engine, tag, reports)
     if kind == "BULK_JOIN_UNDO":
         # Pages of several sales carried into one booking by a bulk join are taken
         # back out and the drop's files read again, one journey per sale
