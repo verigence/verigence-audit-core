@@ -1,0 +1,269 @@
+"""Read-only: how many bytes a page costs on its way to storage and to the reading model (5 Dec 2026).
+
+Product owner: "lets evaluate that as well how pages are sent to storage and to Google, which is
+where the egress now is." Counts and sizes only; no file names, no customer data. Never writes.
+"""
+from __future__ import annotations
+
+import io
+import os
+import random
+import statistics
+
+import psycopg
+from psycopg.rows import dict_row
+
+DAYS = 7
+
+
+def show(conn, title: str, sql: str) -> None:
+    print(f"\n===== {title}")
+    try:
+        with conn.transaction():
+            conn.execute("SET TRANSACTION READ ONLY")
+            conn.execute("SELECT set_config('app.platform_super_admin', 'true', true)")
+            rows = conn.execute(sql).fetchall()
+            for row in rows:
+                print(" | ".join(f"{k}={v}" for k, v in row.items()))
+            if not rows:
+                print("(no rows)")
+    except Exception as exc:  # noqa: BLE001 - one section failing must not hide the others
+        print(f"not available: {type(exc).__name__}: {str(exc)[:300]}")
+
+
+def database(conn) -> None:
+    ist = "AT TIME ZONE 'Asia/Kolkata'"
+    show(conn, "who am I", "SELECT current_user, (SELECT rolbypassrls FROM pg_roles WHERE rolname=current_user) AS bypass")
+
+    show(conn, f"Audit Core: files received by day (IST), last {DAYS} days", f"""
+        SELECT (b.created_at_utc {ist})::date AS day,
+               COALESCE((SELECT 'bulk-' || lower(u.source) FROM auditcore.p2_bulk_files f
+                         JOIN auditcore.p2_bulk_uploads u ON u.tenant_id = f.tenant_id AND u.bulk_id = f.bulk_id
+                         WHERE f.tenant_id = b.tenant_id AND f.batch_id = b.batch_id LIMIT 1), 'app') AS source,
+               CASE WHEN lower(coalesce(b.content_type,''))='application/pdf' THEN 'pdf'
+                    WHEN lower(coalesce(b.content_type,'')) LIKE 'image/%' THEN 'image' ELSE 'other' END AS kind,
+               count(*) AS files, sum(b.page_count) AS pages, round(sum(b.size_bytes)/1e6) AS mb,
+               round(sum(b.size_bytes)/1e3/NULLIF(sum(b.page_count),0)) AS kb_per_page
+        FROM auditcore.p2_upload_batches b
+        WHERE b.created_at_utc > now() - interval '{DAYS} days' AND b.batch_status <> 'AWAITING_UPLOAD'
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
+
+    show(conn, f"Audit Core: files taken from Google Drive by day (IST), last {DAYS} days", f"""
+        SELECT (taken_at_utc {ist})::date AS day, lane, count(*) AS files, round(sum(size_bytes)/1e6) AS mb
+        FROM auditcore.p2_drive_files
+        WHERE taken_at_utc > now() - interval '{DAYS} days'
+        GROUP BY 1, 2 ORDER BY 1, 2""")
+
+    show(conn, f"Audit Core: units handed to Document Intelligence by day (IST), last {DAYS} days", f"""
+        SELECT (di_submitted_at_utc {ist})::date AS day, unit_kind, count(*) AS units,
+               sum(COALESCE(cardinality(page_numbers), 1)) AS pages_inside
+        FROM auditcore.p2_document_queue
+        WHERE di_submitted_at_utc > now() - interval '{DAYS} days'
+        GROUP BY 1, 2 ORDER BY 1, 2""")
+
+    show(conn, f"Document Intelligence: documents stored by day (IST), last {DAYS} days", f"""
+        SELECT (registered_at_utc {ist})::date AS day, coalesce(detected_mime_type, declared_mime_type, '-') AS mime,
+               count(*) AS docs, sum(page_count) AS pages, round(sum(file_size_bytes)/1e6) AS mb,
+               round(avg(file_size_bytes)/1e3) AS avg_kb,
+               round((percentile_cont(0.5) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p50_kb,
+               round((percentile_cont(0.9) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p90_kb,
+               round(max(file_size_bytes)/1e3) AS max_kb
+        FROM docintel.documents
+        WHERE registered_at_utc > now() - interval '{DAYS} days' AND file_size_bytes IS NOT NULL
+        GROUP BY 1, 2 ORDER BY 1, 2""")
+
+    show(conn, f"Document Intelligence: size of one PDF page, last {DAYS} days (single-page PDFs)", f"""
+        SELECT count(*) AS docs,
+               round((percentile_cont(0.10) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p10_kb,
+               round((percentile_cont(0.25) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p25_kb,
+               round((percentile_cont(0.50) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p50_kb,
+               round((percentile_cont(0.75) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p75_kb,
+               round((percentile_cont(0.90) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p90_kb,
+               round((percentile_cont(0.99) WITHIN GROUP (ORDER BY file_size_bytes))::numeric/1e3) AS p99_kb,
+               round(sum(file_size_bytes) FILTER (WHERE file_size_bytes > 1000000)/1e6) AS mb_in_pages_over_1mb,
+               round(sum(file_size_bytes) FILTER (WHERE file_size_bytes > 500000)/1e6) AS mb_in_pages_over_500kb,
+               round(sum(file_size_bytes)/1e6) AS mb_all
+        FROM docintel.documents
+        WHERE registered_at_utc > now() - interval '{DAYS} days' AND file_size_bytes IS NOT NULL
+          AND coalesce(detected_mime_type, declared_mime_type) = 'application/pdf' AND coalesce(page_count, 1) = 1""")
+
+    show(conn, f"Document Intelligence: classification calls by day (IST), last {DAYS} days", f"""
+        SELECT (j.created_at_utc {ist})::date AS day, j.job_status, count(*) AS jobs,
+               sum(COALESCE((j.usage_metrics->>'provider_calls')::int, 0)) AS provider_calls,
+               count(*) FILTER (WHERE j.usage_metrics IS NULL) AS jobs_without_a_call,
+               sum(j.attempt_no) AS attempts,
+               round(sum(d.file_size_bytes)/1e6) AS mb_of_their_documents,
+               round(sum(d.file_size_bytes * COALESCE((j.usage_metrics->>'provider_calls')::int, 0))
+                     FILTER (WHERE coalesce(d.page_count, 1) = 1
+                             AND coalesce(d.detected_mime_type, d.declared_mime_type) = 'application/pdf')/1e6)
+                 AS mb_sent_single_page_pdfs
+        FROM docintel.document_capture_v2_classification_jobs j
+        JOIN docintel.documents d ON d.tenant_id = j.tenant_id AND d.document_id = j.document_id
+        WHERE j.created_at_utc > now() - interval '{DAYS} days'
+        GROUP BY 1, 2 ORDER BY 1, 2""")
+
+    show(conn, f"Document Intelligence: reading calls by day (IST), last {DAYS} days", f"""
+        SELECT (i.started_at_utc {ist})::date AS day, i.capability, i.adapter_key, i.outcome, count(*) AS invocations,
+               sum(COALESCE((i.usage_metrics->>'provider_calls')::int, (i.usage_metrics->>'api_calls')::int, 0)) AS provider_calls,
+               round(sum(d.file_size_bytes)/1e6) AS mb_of_their_documents,
+               round(sum(d.file_size_bytes * COALESCE((i.usage_metrics->>'provider_calls')::int, 0))/1e6) AS mb_sent,
+               sum(d.page_count) AS pages
+        FROM docintel.processor_invocations i
+        JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+        JOIN docintel.documents d ON d.tenant_id = r.tenant_id AND d.document_id = r.document_id
+        WHERE i.started_at_utc > now() - interval '{DAYS} days'
+        GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4""")
+
+    show(conn, f"Document Intelligence: how many times one document was read, last {DAYS} days", f"""
+        WITH per AS (
+            SELECT r.tenant_id, r.document_id, count(*) AS runs
+            FROM docintel.processing_runs r
+            WHERE r.started_at_utc > now() - interval '{DAYS} days' GROUP BY 1, 2)
+        SELECT runs, count(*) AS documents FROM per GROUP BY 1 ORDER BY 1""")
+
+    show(conn, f"Document Intelligence: reading calls with more than one provider call, last {DAYS} days", f"""
+        SELECT COALESCE((i.usage_metrics->>'provider_calls')::int, 0) AS provider_calls, i.outcome, count(*) AS invocations,
+               (array_agg(DISTINCT i.usage_metrics->>'finish_reason'))[1:4] AS finish_reasons
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '{DAYS} days' AND i.capability = 'VISION_EXTRACTION'
+        GROUP BY 1, 2 ORDER BY 1, 2""")
+
+    show(conn, f"Document Intelligence: stored artifacts by type, last {DAYS} days", f"""
+        SELECT artifact_type, coalesce(mime_type, '-') AS mime, count(*) AS n, round(sum(file_size_bytes)/1e6) AS mb
+        FROM docintel.document_artifacts
+        WHERE created_at_utc > now() - interval '{DAYS} days'
+        GROUP BY 1, 2 ORDER BY 4 DESC NULLS LAST""")
+
+
+def sample_keys(conn, n: int) -> list[dict]:
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SELECT set_config('app.platform_super_admin', 'true', true)")
+        return conn.execute("""
+            SELECT q.page_object_key AS key, q.unit_kind,
+                   COALESCE((SELECT 'bulk-' || lower(u.source) FROM auditcore.p2_bulk_files f
+                             JOIN auditcore.p2_bulk_uploads u ON u.tenant_id = f.tenant_id AND u.bulk_id = f.bulk_id
+                             WHERE f.tenant_id = b.tenant_id AND f.batch_id = b.batch_id LIMIT 1), 'app') AS source
+            FROM auditcore.p2_document_queue q
+            JOIN auditcore.p2_upload_batches b ON b.tenant_id = q.tenant_id AND b.batch_id = q.batch_id
+            WHERE q.created_at_utc > now() - interval '3 days' AND q.unit_kind = 'PAGE'
+              AND q.page_object_key LIKE '%%.pdf'
+            ORDER BY random() LIMIT %s""", (n,)).fetchall()
+
+
+def pct(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(p * len(ordered)))]
+
+
+def storage_sample(conn) -> None:
+    """What is inside a stored page: how many pictures, how big, and what the same picture would
+    weigh with its long edge capped. Nothing is written anywhere; only numbers are printed."""
+    print("\n===== storage sample: what a stored PDF page is made of (pages of the last 3 days)")
+    try:
+        import boto3
+        from botocore.config import Config
+        from PIL import Image
+        from pypdf import PdfReader
+    except Exception as exc:  # noqa: BLE001
+        print(f"not available: {type(exc).__name__}: {exc}")
+        return
+    env = os.environ
+    endpoint = env.get("S_ENDPOINT", "")
+    if not endpoint or not env.get("S_BUCKET"):
+        print("not available: storage settings were not resolved")
+        return
+    client = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id=env["S_KEY"],
+                          aws_secret_access_key=env["S_SECRET"], region_name=env.get("S_REGION") or "auto",
+                          config=Config(connect_timeout=10, read_timeout=60, retries={"max_attempts": 2}))
+    try:
+        keys = sample_keys(conn, int(env.get("SAMPLE_PAGES", "120")))
+    except Exception as exc:  # noqa: BLE001
+        print(f"not available: {type(exc).__name__}: {str(exc)[:300]}")
+        return
+    random.shuffle(keys)
+    rows = []
+    failed = 0
+    for item in keys:
+        try:
+            body = client.get_object(Bucket=env["S_BUCKET"], Key=item["key"])["Body"].read()
+            page = PdfReader(io.BytesIO(body)).pages[0]
+            resources = page.get("/Resources")
+            resources = resources.get_object() if hasattr(resources, "get_object") else resources
+            xobjects = (resources or {}).get("/XObject")
+            xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+            images = [x.get_object() for x in (xobjects or {}).values()]
+            images = [x for x in images if x.get("/Subtype") == "/Image"]
+            text_chars = len((page.extract_text() or "").strip())
+            row = {"bytes": len(body), "images": len(images), "text_chars": text_chars, "source": item["source"],
+                   "long_edge": 0, "image_bytes": 0, "filter": "-", "capped": {}}
+            if len(images) == 1:
+                image = images[0]
+                raw = image._data  # the stream as stored, still compressed
+                row["image_bytes"] = len(raw)
+                row["filter"] = str(image.get("/Filter"))
+                row["long_edge"] = max(int(image.get("/Width", 0)), int(image.get("/Height", 0)))
+                try:
+                    picture = Image.open(io.BytesIO(image.get_data()))
+                    picture.load()
+                except Exception:  # noqa: BLE001
+                    picture = None
+                if picture is not None:
+                    for edge in (2048, 1536):
+                        copy = picture.convert("RGB")
+                        if max(copy.size) > edge:
+                            copy.thumbnail((edge, edge), Image.LANCZOS)
+                        out = io.BytesIO()
+                        copy.save(out, format="JPEG", quality=85)
+                        # never bigger than what is stored today: a small picture is kept as it is
+                        row["capped"][edge] = min(len(out.getvalue()), len(raw))
+            rows.append(row)
+        except Exception:  # noqa: BLE001
+            failed += 1
+    print(f"pages looked at={len(rows)} could_not_be_read={failed}")
+    if not rows:
+        return
+    for source in sorted({r["source"] for r in rows}) + ["all"]:
+        part = [r for r in rows if source == "all" or r["source"] == source]
+        sizes = [r["bytes"] / 1e3 for r in part]
+        one = [r for r in part if r["images"] == 1]
+        print(f"\n-- source={source}: pages={len(part)} total_mb={sum(sizes) / 1e3:.1f} "
+              f"kb p10={pct(sizes, .1):.0f} p50={pct(sizes, .5):.0f} p90={pct(sizes, .9):.0f} max={max(sizes):.0f} "
+              f"mean={statistics.mean(sizes):.0f}")
+        print(f"   pictures on the page: none={sum(r['images'] == 0 for r in part)} one={len(one)} "
+              f"several={sum(r['images'] > 1 for r in part)}; pages with typed text (over 50 characters)="
+              f"{sum(r['text_chars'] > 50 for r in part)}")
+        if not one:
+            continue
+        edges = [r["long_edge"] for r in one]
+        filters: dict[str, int] = {}
+        for r in one:
+            filters[r["filter"]] = filters.get(r["filter"], 0) + 1
+        print(f"   one-picture pages: picture is {sum(r['image_bytes'] for r in one) / max(1, sum(r['bytes'] for r in one)):.0%} "
+              f"of the page's bytes; long edge px p10={pct(edges, .1):.0f} p50={pct(edges, .5):.0f} "
+              f"p90={pct(edges, .9):.0f} max={max(edges)}; kinds={filters}")
+        for low, high in ((0, 1536), (1536, 2048), (2048, 3072), (3072, 4096), (4096, 99999)):
+            band = [r for r in one if low < r["long_edge"] <= high]
+            if band:
+                print(f"   long edge {low}-{high}px: pages={len(band)} mb={sum(r['bytes'] for r in band) / 1e6:.1f} "
+                      f"mean_kb={statistics.mean(r['bytes'] for r in band) / 1e3:.0f}")
+        measured = [r for r in one if r["capped"]]
+        if measured:
+            now = sum(r["image_bytes"] for r in measured)
+            for edge in (2048, 1536):
+                after = sum(r["capped"].get(edge, r["image_bytes"]) for r in measured)
+                print(f"   if the picture's long edge were capped at {edge}px (JPEG 85): {now / 1e6:.1f} MB -> "
+                      f"{after / 1e6:.1f} MB ({1 - after / now:.0%} less) over {len(measured)} pages")
+
+
+def main() -> None:
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
+    with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
+        database(conn)
+        storage_sample(conn)
+
+
+if __name__ == "__main__":
+    main()
