@@ -2175,6 +2175,8 @@ class KeptStorage:
         self.objects: dict[str, bytes] = {}
 
     def list_keys(self, prefix: str) -> list[str]:
+        if not prefix.endswith("/"):
+            raise ValueError("A storage prefix must end with '/'")      # as the real storage does
         return sorted(k for k in self.objects if k.startswith(prefix))
 
     def get_object(self, key: str) -> bytes:
@@ -2270,6 +2272,18 @@ def test_a_system_deletion_keeps_the_uploaded_files_and_can_be_undone(tenant, mo
 
     again = run_deletion_undo(tenant.engine, f"{tenant.tenant_id}:look-commit", [reference])
     assert (again["already_restored"], again["restored"], again["files_uploaded"]) == (1, 0, 0)
+
+
+def test_the_application_role_may_write_what_the_undo_writes(tenant):
+    """The runtime role updates named columns of the deletion record only (migration 0158)."""
+    with tenant.engine.begin() as connection:
+        granted = connection.execute(text(
+            "SELECT has_column_privilege('audit_core_runtime', 'auditcore.p2_journey_deletions', 'restored_journey_id', "
+            "'UPDATE'), has_column_privilege('audit_core_runtime', 'auditcore.p2_journey_deletions', "
+            "'restored_at_utc', 'UPDATE'), has_table_privilege('audit_core_runtime', "
+            "'auditcore.p2_deleted_journey_files', 'SELECT, INSERT, UPDATE'), has_table_privilege("
+            "'audit_core_runtime', 'auditcore.p2_dms_dump_rows', 'SELECT')")).one()
+    assert all(granted), granted
 
 
 def test_an_undo_says_why_there_is_nothing_to_open_again(tenant):

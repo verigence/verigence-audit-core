@@ -71,6 +71,9 @@ def upgrade() -> None:
                "ADD COLUMN IF NOT EXISTS restored_at_utc timestamptz")
     op.execute("CREATE INDEX IF NOT EXISTS ix_p2_journey_deletions_restored ON auditcore.p2_journey_deletions "
                "(tenant_id, restored_journey_id) WHERE restored_journey_id IS NOT NULL")
+    # The runtime may update named columns of the deletion record only (0158): these two as well.
+    op.execute("GRANT UPDATE (restored_journey_id, restored_at_utc) ON auditcore.p2_journey_deletions "
+               f"TO {_RUNTIME_ROLE}")
 
 
 def downgrade() -> None:

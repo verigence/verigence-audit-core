@@ -206,9 +206,14 @@ def keep_uploaded_files(engine: Engine, *, tenant_id: str, deletion_id: UUID, fi
     if KEEP_DAYS <= 0 or not files:
         return 0
     kept = 0
+    folders: dict[str, set[str]] = {}
     for file_no, file in enumerate(files, start=1):
         source = str(file["original_object_key"])
-        if source not in storage.list_keys(source):
+        # Is it in storage? Its folder is listed (once): a read that fails says nothing of why.
+        folder = source.rsplit("/", 1)[0] + "/" if "/" in source else ""
+        if folder not in folders:
+            folders[folder] = set(storage.list_keys(folder)) if folder else set()
+        if source not in folders[folder]:
             continue
         key = kept_file_key(tenant_id, deletion_id, file_no, file["batch_id"])
         storage.put_object(key, storage.get_object(source),
