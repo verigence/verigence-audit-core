@@ -2257,8 +2257,8 @@ def test_a_system_deletion_keeps_the_uploaded_files_and_can_be_undone(tenant, mo
         events = [r[0] for r in connection.execute(
             text("SELECT event_type FROM auditcore.p2_activity_events WHERE tenant_id=:t AND journey_id=:j"),
             {"t": tenant.tenant_id, "j": restored}).all()]
-    assert (journey["journey_reference"], journey["created_at_utc"], journey["created_by_actor_id"]) == (
-        reference, created, tenant.actor_id)
+    assert (journey["journey_reference"], journey["created_by_actor_id"]) == (reference, tenant.actor_id)
+    assert journey["created_at_utc"] > created                       # opened today; its first day is in its history
     [batch] = batches
     assert batch["batch_status"] == "UPLOADED" and batch["splits"] == 1 and batch["uploaded_by_actor_id"] == tenant.actor_id
     assert storage.objects[batch["original_object_key"]] == upload   # byte for byte, read like any upload

@@ -9,8 +9,9 @@ none, nothing is done) this job:
 - finds the system's completed deletion of that reference and the copies still kept for that
   journey (under this deletion or an earlier attempt of it);
 - opens a booking for the PC who had uploaded it, at its outlet, the one way a booking is
-  opened (uc03_p2_api.start_p2_journey), and gives it back its reference and the day it was
-  first created;
+  opened (uc03_p2_api.start_p2_journey), and gives it back its reference. The booking is
+  opened today and says so: the day it was first created and the day it was deleted are in its
+  history (BOOKING_RESTORED), not written back over its dates;
 - uploads each kept file to it, byte for byte, under the person who had uploaded it: split and
   read like any upload (the pages are read once more -- the readings went with the deletion);
 - writes on the deletion record which booking it is now (``restored_journey_id``).
@@ -73,8 +74,14 @@ def _look(connection: Connection, tenant_id: str, reference: str) -> dict[str, A
                             "deletedOn": row["completed_at_utc"].date().isoformat()}
     if str(row["deleted_by_role"] or "").upper() != "SYSTEM":
         return {**item, "outcome": "SKIPPED", "why": "deleted by a person: no copy of its files is kept"}
-    files = [dict(f) for f in connection.execute(
-        text(_FILES_SQL), {"t": tenant_id, "j": row["journey_id"]}).mappings().all()]
+    files, seen = [], set()
+    for f in connection.execute(text(_FILES_SQL), {"t": tenant_id, "j": row["journey_id"]}).mappings().all():
+        # One copy of a file: an attempt continued later kept it under each attempt.
+        same = (f["original_filename"], f["size_bytes"], f["sha256"])
+        if f["sha256"] and same in seen:
+            continue
+        seen.add(same)
+        files.append(dict(f))
     item["files"] = len(files)
     if row["restored_journey_id"] is not None and row["restored_reference"] is not None:
         return {**item, "outcome": "RESTORE", "row": dict(row), "kept_files": files,
@@ -88,13 +95,15 @@ def _look(connection: Connection, tenant_id: str, reference: str) -> dict[str, A
 
 
 def _open(connection: Connection, tenant_id: str, row: dict[str, Any], *, tag: str) -> UUID:
-    """The booking, opened again once for this deletion, with its reference and first day back."""
+    """The booking, opened again once for this deletion, with its reference back."""
     from audit_core.uc03_p2_api import start_p2_journey
     from audit_core.uc03_p2_runtime import record_activity
 
     if row["restored_journey_id"] is not None:
         return UUID(str(row["restored_journey_id"]))
+    first = row["journey_created_at_utc"]
     details = {"restoredFrom": row["journey_reference"], "deletionId": str(row["deletion_id"]),
+               "firstCreatedOn": first.date().isoformat() if first else None,
                "deletedOn": row["completed_at_utc"].date().isoformat(), "keptThen": row["kept_journey_reference"],
                "by": "Verigence", "job": tag}
     opened = start_p2_journey(
@@ -103,17 +112,17 @@ def _open(connection: Connection, tenant_id: str, row: dict[str, Any], *, tag: s
         started_details=details,
     )
     journey_id = UUID(str(opened["journeyId"]))
-    # Its own reference and first day back, where no booking has taken the reference since
-    # (a deleted journey's number is never given out again: uc03_p2_api._assign_readable_reference).
+    # Its own reference back, where no booking has taken it since (a deleted journey's number
+    # is never given out again: uc03_p2_api._assign_readable_reference).
     connection.execute(
         text("""
             UPDATE auditcore.journeys j
-            SET journey_reference = :r, created_at_utc = COALESCE(CAST(:created AS timestamptz), j.created_at_utc)
+            SET journey_reference = :r
             WHERE j.tenant_id = :t AND j.journey_id = :j
               AND NOT EXISTS (SELECT 1 FROM auditcore.journeys o WHERE o.tenant_id = j.tenant_id
                               AND o.journey_reference = :r AND o.journey_id <> j.journey_id)
         """),
-        {"t": tenant_id, "j": journey_id, "r": row["journey_reference"], "created": row["journey_created_at_utc"]},
+        {"t": tenant_id, "j": journey_id, "r": row["journey_reference"]},
     )
     connection.execute(
         text("UPDATE auditcore.p2_journey_deletions SET restored_journey_id = :j, restored_at_utc = now() "
