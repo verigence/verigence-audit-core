@@ -1143,11 +1143,17 @@ def _storage_key(connection: Connection, tenant_id: str, outlet: dict[str, Any],
     return key
 
 
-# Other customer folders of the outlet filed under this folder's number, with their customer names.
+# Other customer folders of the outlet filed under this folder's number, with their customer names:
+# in Drive, or removed from it after files were taken from it (5 Dec 2026, ADI-SJ-261204-005: one
+# of the two folders was removed after its file was read; the other folder's number was then
+# taken as sound again). An empty folder removed is no customer's.
 _SAME_NUMBER_FOLDERS_SQL = """
-    SELECT drive_folder_id, customer_name FROM auditcore.p2_drive_folders
-    WHERE tenant_id=:t AND outlet_id=:o AND folder_kind='CUSTOMER' AND number_key=:k
-      AND drive_folder_id <> :f AND gone_at_utc IS NULL
+    SELECT f.drive_folder_id, f.customer_name FROM auditcore.p2_drive_folders f
+    WHERE f.tenant_id=:t AND f.outlet_id=:o AND f.folder_kind='CUSTOMER' AND f.number_key=:k
+      AND f.drive_folder_id <> :f
+      AND (f.gone_at_utc IS NULL
+           OR EXISTS (SELECT 1 FROM auditcore.p2_drive_files d WHERE d.tenant_id=f.tenant_id
+                      AND d.customer_folder_id=f.drive_folder_id AND d.file_status='TAKEN'))
 """
 # The customers the dealership's own register (the DMS dumps) gives under a booking number.
 _REGISTER_NAMES_SQL = """
@@ -1400,6 +1406,19 @@ def _attach_photo(engine: Engine, tenant_id: str, client: DriveClient, file: dic
     key = object_key_for(tenant_id, journey["journey_id"], client_upload_id, mime)
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
+        # The same photo on the booking already -- uploaded in the app while this one waited in Drive
+        # (5 Dec 2026, ADI-SJ-261124-012): the same name and size. Recorded as taken, not added again.
+        same = connection.execute(
+            text("SELECT photo_id FROM auditcore.delivery_vehicle_photos WHERE tenant_id=:t AND journey_id=:j "
+                 "AND deleted_at_utc IS NULL AND original_filename=:name AND size_bytes=:size LIMIT 1"),
+            {"t": tenant_id, "j": journey["journey_id"], "name": str(file["file_name"])[:255],
+             "size": int(file["size_bytes"] or -1)},
+        ).scalar_one_or_none()
+        if same is not None:
+            _set_file(connection, tenant_id, file["file_row_id"], file_status="TAKEN", photo_id=same,
+                      journey_id=journey["journey_id"], pc_actor_id=actor_id, taken_at_utc=datetime.now(UTC),
+                      detail="The same photo is on the booking already")
+            return "TAKEN"
         full = None
         if _active_count(connection, tenant_id=tenant_id, journey_id=journey["journey_id"]) >= MAX_PHOTOS_PER_JOURNEY:
             full = f"At most {MAX_PHOTOS_PER_JOURNEY} photos are kept per booking"
@@ -1591,6 +1610,28 @@ def settle(engine: Engine, tenant_id: str, client: DriveClient | None = None, *,
                          "WHERE tenant_id=:t AND drive_folder_id=:f AND journey_id IS DISTINCT FROM :j"),
                     {"j": row["placed_journey_id"], "t": tenant_id, "f": row["customer_folder_id"]},
                 ).rowcount
+        # A folder whose documents were the same files, byte for byte, as ones already on a booking
+        # learns that booking -- only when nothing else told it one. 5 Dec 2026: 9 of the 10 photos
+        # waiting on the live Project (the oldest since 24 Nov) waited for good, as their folders'
+        # only documents had been uploaded in the app before; each booking is its folder's customer's.
+        done["folders"] += connection.execute(
+            text(
+                """
+                UPDATE auditcore.p2_drive_folders fo SET journey_id=x.placed_journey_id, updated_at_utc=now()
+                FROM (SELECT DISTINCT ON (d.customer_folder_id) d.customer_folder_id, b.placed_journey_id
+                      FROM auditcore.p2_drive_files d
+                      JOIN auditcore.p2_bulk_files b ON b.tenant_id=d.tenant_id AND b.file_id=d.bulk_file_id
+                      JOIN auditcore.journeys j ON j.tenant_id=b.tenant_id AND j.journey_id=b.placed_journey_id
+                      WHERE d.tenant_id=:t AND d.customer_folder_id IS NOT NULL AND b.outcome='EXACT_DUPLICATE'
+                      ORDER BY d.customer_folder_id, b.updated_at_utc DESC) x
+                WHERE fo.tenant_id=:t AND fo.drive_folder_id=x.customer_folder_id
+                  AND (fo.journey_id IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM auditcore.journeys j2
+                                      WHERE j2.tenant_id=fo.tenant_id AND j2.journey_id=fo.journey_id))
+                """
+            ),
+            {"t": tenant_id},
+        ).rowcount
         waiting = [dict(r) for r in connection.execute(
             text("SELECT * FROM auditcore.p2_drive_files WHERE tenant_id=:t AND file_status='WAITING' AND lane='PHOTO' "
                  "ORDER BY seen_at_utc LIMIT 500"), {"t": tenant_id},

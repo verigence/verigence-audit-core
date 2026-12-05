@@ -604,6 +604,19 @@ def test_two_customers_folders_under_one_number_are_read_apart(s):
     with s.engine.begin() as c:
         set_tenant_context(c, s.t)
         assert drive.number_in_doubt(c, s.t, drive._folder(c, s.t, first))
+    # The other folder removed from Drive after its file was read: the number is no sounder.
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET gone_at_utc=now() WHERE tenant_id=:t AND drive_folder_id=:f", f=first)
+    with s.engine.begin() as c:
+        set_tenant_context(c, s.t)
+        assert drive.number_in_doubt(c, s.t, drive._folder(c, s.t, second))
+    # An empty folder removed is no customer's.
+    empty = s.fake.folder("Mira Pati-778811", outlet)
+    alone = s.fake.folder("Bimal Rout-778811", outlet)
+    _sync(s)
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET gone_at_utc=now() WHERE tenant_id=:t AND drive_folder_id=:f", f=empty)
+    with s.engine.begin() as c:
+        set_tenant_context(c, s.t)
+        assert not drive.number_in_doubt(c, s.t, drive._folder(c, s.t, alone))
     again = s.fake.folder("Chitra-112233", outlet)
     later = s.fake.folder("Chitra Sahu 112233", outlet)
     _sync(s)
@@ -1188,3 +1201,57 @@ def test_a_deleted_booking_of_two_customers_folders_is_read_again_apart_from_the
     # Once: nothing more to put back.
     again = run_drop_reread(s.engine, f"{s.t}:look-commit", ["MERGED-REF"])
     assert (again["reread"], again["skipped"]) == (0, 1)
+
+
+def test_a_folder_whose_documents_were_already_uploaded_learns_their_booking_and_takes_its_photos(s):
+    """Live 5 Dec 2026: 9 of 10 waiting photos waited for good -- their folders' only documents were
+    the same files, byte for byte, as ones the PC had uploaded in the app."""
+    outlet = _tree(s)
+    folder = s.fake.folder("Asha Das-445566", outlet)
+    s.fake.put("Asha Das Doc.pdf", folder, b"%PDF asha docs")
+    _run(s)
+    [doc] = _bulk_files(s)
+    # As it ends when the same file was uploaded in the app first.
+    _exec(s, "UPDATE auditcore.p2_bulk_files SET outcome='EXACT_DUPLICATE', placed_journey_id=:j, journey_id=NULL "
+             "WHERE tenant_id=:t AND file_id=:f", j=s.journey.journey_id, f=doc["file_id"])
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET journey_id=NULL WHERE tenant_id=:t AND drive_folder_id=:f", f=folder)
+    assert drive.settle(s.engine, s.t, open_drive=False)["folders"] == 1
+    [row] = _rows(s, "SELECT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t AND drive_folder_id=:f",
+                  f=folder)
+    assert row["journey_id"] == s.journey.journey_id
+    # Its photo, uploaded in the app as well while it waited, is not added a second time.
+    s.fake.put("7781.pdf", folder, b"%PDF the car")
+    _sync(s)
+    [waiting] = [f for f in _files(s).values() if f["file_name"] == "7781.pdf"]
+    _exec(s, "UPDATE auditcore.p2_drive_files SET lane='PHOTO', file_status='WAITING' WHERE tenant_id=:t "
+             "AND file_row_id=:r", r=waiting["file_row_id"])
+    [own] = _rows(s, "INSERT INTO auditcore.delivery_vehicle_photos (tenant_id, journey_id, object_key, original_filename, "
+                     "content_type, size_bytes, uploaded_by_actor_id, client_upload_id, view_code, capture_source) "
+                     "VALUES (:t, :j, 'k/7781', '7781.pdf', 'application/pdf', :n, 'pc', 'web-1', 'OTHER', 'P2') "
+                     "RETURNING photo_id", j=s.journey.journey_id, n=waiting["size_bytes"])
+    client, _ = drive.connected_client(s.engine, s.t)
+    drive.settle(s.engine, s.t, client)
+    [photos] = _rows(s, "SELECT count(*) AS n FROM auditcore.delivery_vehicle_photos WHERE tenant_id=:t AND journey_id=:j",
+                     j=s.journey.journey_id)
+    assert photos["n"] == 1
+    [taken] = _rows(s, "SELECT file_status, photo_id FROM auditcore.p2_drive_files WHERE tenant_id=:t AND file_row_id=:r",
+                    r=waiting["file_row_id"])
+    assert (taken["file_status"], taken["photo_id"]) == ("TAKEN", own["photo_id"])
+    # A folder that has its booking keeps it.
+    other = _another_journey(s)
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET journey_id=:j WHERE tenant_id=:t AND drive_folder_id=:f",
+          j=other, f=folder)
+    drive.settle(s.engine, s.t, open_drive=False)
+    [row] = _rows(s, "SELECT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t AND drive_folder_id=:f",
+                  f=folder)
+    assert row["journey_id"] == other
+
+
+def _another_journey(s):
+    [customer] = _rows(s, "INSERT INTO auditcore.customers (tenant_id, dealer_id, outlet_id, customer_type_code, "
+                          "display_name) VALUES (:t, :d, :o, 'INDIVIDUAL', 'P2 Customer') RETURNING customer_id",
+                       d=s.journey.dealer_id, o=s.journey.outlet_id)
+    [journey] = _rows(s, "INSERT INTO auditcore.journeys (tenant_id, dealer_id, outlet_id, customer_id, journey_reference) "
+                         "VALUES (:t, :d, :o, :c, 'OTHER-REF') RETURNING journey_id",
+                      d=s.journey.dealer_id, o=s.journey.outlet_id, c=customer["customer_id"])
+    return journey["journey_id"]
