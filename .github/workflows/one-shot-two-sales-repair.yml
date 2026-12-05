@@ -48,8 +48,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      RUN: '17'
-      MODE: reupload
+      RUN: '18'
+      MODE: drop-reread-dry-run
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
@@ -64,6 +64,8 @@ jobs:
       REPAIR_PAPER_REFERENCES: UTK-RM-261103-005
       # The bookings the system deleted as duplicates by mistake (deleted journey references).
       REPAIR_DELETED_REFERENCES: ADI-RD-261029-015,ADI-RD-261124-007,ADI-RD-261124-008,ADI-SJ-261030-002,UTK-JI-261026-008
+      # Deleted bookings whose drop files are read again from the drop's own copies.
+      REPAIR_REREAD_REFERENCES: ADI-SJ-261204-005
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
