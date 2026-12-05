@@ -1,0 +1,57 @@
+name: One-shot KYC vs receipt names (live, read-only)
+
+# Read-only (default_transaction_read_only): where one journey's entered name and KYC name
+# came from. Identity numbers, mobiles and addresses masked. Never writes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/kyc-receipt-names-0512]
+    paths:
+      - '.github/workflows/one-shot-kyc-receipt-names.yml'
+      - 'tools/one_shot/kyc_receipt_names.py'
+      - 'tools/one_shot/kyc_receipt_names.pub'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-kyc-receipt-names
+  cancel-in-progress: true
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install 'psycopg[binary]>=3.2,<4' cryptography && python -m pip install -e .
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Resolve the database connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json >/tmp/audit-vars.json
+          raw="$(python - <<'PY'
+          import json
+          from pathlib import Path
+          variables = json.loads(Path('/tmp/audit-vars.json').read_text())
+          print(variables.get('DATABASE_PUBLIC_URL') or variables.get('DATABASE_URL') or '')
+          PY
+          )"
+          rm -f /tmp/audit-vars.json
+          [[ -n "$raw" ]] || { echo '::error::no DATABASE_URL on the service.'; exit 1; }
+          echo "::add-mask::$raw"
+          echo "DATABASE_URL=$raw" >> "$GITHUB_ENV"
+      - name: KYC vs receipt names, read-only (encrypted)
+        run: PYTHONPATH=src python tools/one_shot/kyc_receipt_names.py
