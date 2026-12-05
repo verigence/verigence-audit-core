@@ -62,3 +62,4 @@ jobs:
           python tools/one_shot/railway_log_profile.py flowtime "worker egress by slice and destination" /tmp/worker_flow.jsonl
           python tools/one_shot/railway_log_profile.py flow "DI worker v2, evening of 4 Dec, twelve one-minute slices" /tmp/di_flow.jsonl
           python tools/one_shot/railway_log_profile.py flowtime "DI worker v2 egress by slice and destination" /tmp/di_flow.jsonl
+# rerun with destination addresses

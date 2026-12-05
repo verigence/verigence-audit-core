@@ -143,9 +143,9 @@ def flow(label: str, path: str) -> None:
     for r in data:
         direction = str(r.get("direction") or "")
         if direction == "egress":
-            peer = f"{r.get('dstIp') or r.get('dst') or r.get('dst_ip')}:{r.get('dstPort') or r.get('dst_port') or r.get('port')}"
+            peer = f"{r.get('dstAddr') or r.get('dstIp') or r.get('dst') or r.get('dst_ip')}:{r.get('dstPort') or r.get('dst_port') or r.get('port')}"
         else:
-            peer = f"{r.get('srcIp') or r.get('src') or r.get('src_ip')}:{r.get('srcPort') or r.get('src_port') or r.get('port')}"
+            peer = f"{r.get('srcAddr') or r.get('srcIp') or r.get('src') or r.get('src_ip')}:{r.get('srcPort') or r.get('src_port') or r.get('port')}"
         if re.match(r"100\.64\.", peer):
             peer = "railway-edge (users)"
         size = int(float(r.get("bytes") or r.get("byteCount") or r.get("txBytes") or 0))
@@ -156,8 +156,22 @@ def flow(label: str, path: str) -> None:
         total = sum(v[0] for k, v in by.items() if k[0] == direction) or 1
         print(f"-- {direction}: {total / 1e6:.1f} MB")
         for key, (size, count) in sorted((kv for kv in by.items() if kv[0][0] == direction), key=lambda kv: -kv[1][0])[:14]:
-            print(f"{size / 1e6:9.2f} MB {100 * size / total:5.1f}%  {count:7d} records  {key[1]} {key[2]}")
+            print(f"{size / 1e6:9.2f} MB {100 * size / total:5.1f}%  {count:7d} records  {key[1]} {key[2]}  {_whose(key[2])}")
 
+
+
+def _whose(peer: str) -> str:
+    """The name the address answers to (reverse DNS), for a public address on 443 only."""
+    import socket
+
+    host, _, port = peer.rpartition(":")
+    if port != "443" or not host or host.startswith(("10.", "fd", "100.64.")):
+        return ""
+    try:
+        socket.setdefaulttimeout(3)
+        return "<- " + socket.gethostbyaddr(host)[0]
+    except Exception:  # noqa: BLE001
+        return "<- (no name)"
 
 
 def flowtime(label: str, path: str) -> None:
@@ -168,7 +182,7 @@ def flowtime(label: str, path: str) -> None:
     for r in data:
         if str(r.get("direction") or "") != "egress":
             continue
-        peer = f"{r.get('dstIp') or r.get('dst') or r.get('dst_ip')}:{r.get('dstPort') or r.get('dst_port') or r.get('port')}"
+        peer = f"{r.get('dstAddr') or r.get('dstIp') or r.get('dst') or r.get('dst_ip')}:{r.get('dstPort') or r.get('dst_port') or r.get('port')}"
         size = int(float(r.get("bytes") or r.get("byteCount") or r.get("txBytes") or 0))
         by[str(r.get("timestamp") or "")[:15]][peer] += size
     for slot in sorted(by):
