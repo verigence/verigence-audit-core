@@ -521,6 +521,9 @@ class FileIdentity:
     # (the DMS booking dump) lists as a booking of this customer (``_register_bookings``): such a
     # number is not a misread, so two of them are two bookings (``known_two_bookings``).
     dms_bookings: frozenset[str] = frozenset()
+    # 2026-12-05: the journeys this booking has been declared not to be -- it was deleted as a
+    # copy of them, and the deletion was undone (uc03_deletion_undo; ``declared_apart``).
+    apart_from: frozenset[UUID] = frozenset()
 
     @property
     def nameless(self) -> bool:
@@ -647,7 +650,22 @@ def _identities(connection: Connection, *, tenant_id: str, journey_ids: Iterable
             filed_numbers=frozenset(code for raw in row["filed_numbers"] or []
                                     if (code := normalize_booking_reference(raw))),
         )
-    return _register_bookings(connection, tenant_id, out)
+    return _undone_deletions(connection, tenant_id, _register_bookings(connection, tenant_id, out))
+
+
+def _undone_deletions(connection: Connection, tenant_id: str,
+                      identities: dict[UUID, FileIdentity]) -> dict[UUID, FileIdentity]:
+    """Each booking opened again after the system had deleted it as a copy
+    (``p2_journey_deletions.restored_journey_id``): the journey kept then is not this booking."""
+    rows = connection.execute(
+        text("SELECT restored_journey_id, kept_journey_id FROM auditcore.p2_journey_deletions "
+             "WHERE tenant_id = :t AND restored_journey_id = ANY(:ids) AND kept_journey_id IS NOT NULL"),
+        {"t": tenant_id, "ids": list(identities)},
+    ).all()
+    for restored, kept in rows:
+        identity = identities[UUID(str(restored))]
+        identities[identity.journey_id] = replace(identity, apart_from=identity.apart_from | {UUID(str(kept))})
+    return identities
 
 
 # A booking number as the dealership's register and a booking form both print it: its digits.
@@ -1170,6 +1188,12 @@ def pages_in_flight(connection: Connection, *, tenant_id: str, journey_id: UUID)
     ).scalar_one())
 
 
+def declared_apart(new: FileIdentity, existing: FileIdentity) -> bool:
+    """One of the two was deleted as a copy of the other and the deletion was undone: by that
+    decision they are two bookings, whatever they share. Never deleted or joined again."""
+    return existing.journey_id in new.apart_from or new.journey_id in existing.apart_from
+
+
 def known_two_bookings(new: FileIdentity, existing: FileIdentity) -> bool:
     """Two bookings by the dealership's own booking register: each file carries a booking number
     the register lists as this customer's booking (``dms_bookings``), of one dealership, and
@@ -1233,6 +1257,8 @@ def two_bookings(new: FileIdentity, existing: FileIdentity) -> bool:
     that OTF (UTK-SB-261203-001, -002, -003): the duplicate-booking check closed its finding,
     while this check put "Same file being uploaded ... the OTF differs ... the Team Lead
     decides" on every screen and the drop recorded two of the three as kept for review."""
+    if declared_apart(new, existing):
+        return True
     if not (new.booking_refs and existing.booking_refs) or booking_reference_shared(new, existing):
         return False
     if (new.receipt_numbers & existing.receipt_numbers or _shares_receipt(new.receipt_keys, existing.receipt_keys)
@@ -1298,7 +1324,12 @@ def booking_identified(new: FileIdentity, existing: FileIdentity) -> bool:
     numbers as two bookings (``known_two_bookings``). A customer who books two vehicles at once
     gets two numbers close together and may pay for both on one receipt: ADI-RD-261029-015
     (B-13351970) and ADI-RD-261114-032 (B-13351932), one model, two variants, both in the
-    register, deleted as one on 17 Nov."""
+    register, deleted as one on 17 Nov.
+
+    Never a booking opened again after it was deleted as a copy of the other
+    (``declared_apart``)."""
+    if declared_apart(new, existing):
+        return False
     if booking_reference_shared(new, existing):
         return True
     if (two_sales_on_paper(new, existing) or new.one_of_several or existing.one_of_several

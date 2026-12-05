@@ -19,6 +19,12 @@ What is removed
 What stays
     One row in ``p2_journey_deletions``: the journey's basic details as they
     stood, who deleted it, when and why, and how many documents and files went.
+    For a deletion the system makes (2026-12-05), also a copy of every file
+    uploaded to the journey, for ``KEEP_DAYS`` days (``p2_deleted_journey_files``):
+    five bookings deleted as duplicates by mistake could not be put back, as
+    nothing of their pages was left. DELETION_UNDO (uc03_deletion_undo) opens the
+    booking again from the copies. A Team Lead's or Reviewer's own deletion keeps
+    no copy, as before.
     A copy the system deletes as the same file uploaded again also keeps its
     PAN, mobile, Aadhaar (masked to the last four digits), booking reference
     number, model and the copy kept (``record_details``, 2026-11-02).
@@ -171,6 +177,82 @@ _OBJECT_KEYS_SQL = """
     SELECT object_key FROM auditcore.delivery_vehicle_photos
       WHERE tenant_id=:tenant_id AND journey_id=:journey_id
 """
+
+
+# The files uploaded to the journey, as uploaded: what a system deletion keeps a copy of.
+_UPLOADED_FILES_SQL = """
+    SELECT batch_id, original_object_key, original_filename, content_type, size_bytes, sha256,
+           uploaded_by_actor_id, created_at_utc
+    FROM auditcore.p2_upload_batches
+    WHERE tenant_id=:tenant_id AND journey_id=:journey_id AND original_object_key IS NOT NULL
+    ORDER BY created_at_utc, batch_id
+"""
+# How long the copies are kept (days); 0 keeps none.
+KEEP_DAYS = int(os.environ.get("P2_DELETED_FILES_KEEP_DAYS", "30"))
+KEPT_PREFIX = "p2-deleted"
+
+
+def kept_file_key(tenant_id: str, deletion_id: UUID | str, file_no: int, batch_id: UUID | str) -> str:
+    """Where the copy of an uploaded file of a deleted journey is kept: outside the journey's
+    own folders (``storage_prefixes``), which the deletion empties."""
+    return f"{KEPT_PREFIX}/{tenant_id}/{deletion_id}/{file_no:03d}-{batch_id}"
+
+
+def keep_uploaded_files(engine: Engine, *, tenant_id: str, deletion_id: UUID, files: list[dict[str, Any]],
+                        storage: P2DocumentStorage) -> int:
+    """Copy the journey's uploaded files to the kept place and list them under the deletion.
+    Before anything is removed; repeatable (an attempt continued later copies what is still
+    there and lists a file once). A file no longer in storage is passed over."""
+    if KEEP_DAYS <= 0 or not files:
+        return 0
+    kept = 0
+    for file_no, file in enumerate(files, start=1):
+        source = str(file["original_object_key"])
+        if source not in storage.list_keys(source):
+            continue
+        key = kept_file_key(tenant_id, deletion_id, file_no, file["batch_id"])
+        storage.put_object(key, storage.get_object(source),
+                           content_type=file["content_type"] or "application/octet-stream")
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO auditcore.p2_deleted_journey_files (
+                        tenant_id, deletion_id, file_no, object_key, original_filename, content_type, size_bytes,
+                        sha256, uploaded_by_actor_id, uploaded_at_utc, keep_until_utc
+                    ) VALUES (:t, :d, :n, :key, :name, :ct, :size, :sha, :by, :at, now() + make_interval(days => :days))
+                    ON CONFLICT (tenant_id, deletion_id, file_no) DO NOTHING
+                    """
+                ),
+                {"t": tenant_id, "d": deletion_id, "n": file_no, "key": key, "name": file["original_filename"],
+                 "ct": file["content_type"], "size": int(file["size_bytes"] or 0), "sha": file["sha256"],
+                 "by": file["uploaded_by_actor_id"], "at": file["created_at_utc"], "days": KEEP_DAYS},
+            )
+        kept += 1
+    return kept
+
+
+def remove_expired_kept_files(engine: Engine, *, tenant_id: str, storage: P2DocumentStorage, limit: int = 200) -> int:
+    """Remove the kept copies whose time has passed. Run with each system deletion."""
+    with engine.begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        due = connection.execute(
+            text("SELECT deletion_id, file_no, object_key FROM auditcore.p2_deleted_journey_files "
+                 "WHERE tenant_id=:t AND removed_at_utc IS NULL AND keep_until_utc < now() "
+                 "ORDER BY keep_until_utc LIMIT :n"), {"t": tenant_id, "n": limit},
+        ).mappings().all()
+    if not due:
+        return 0
+    storage.delete_objects(sorted(str(row["object_key"]) for row in due))
+    with engine.begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        for row in due:
+            connection.execute(
+                text("UPDATE auditcore.p2_deleted_journey_files SET removed_at_utc=now() "
+                     "WHERE tenant_id=:t AND deletion_id=:d AND file_no=:n"),
+                {"t": tenant_id, "d": row["deletion_id"], "n": row["file_no"]})
+    return len(due)
 
 
 def storage_prefixes(tenant_id: str, journey_id: UUID) -> tuple[str, str]:
@@ -706,6 +788,21 @@ def system_delete_journey(
             allow_reviewed=allow_reviewed,
             details=record_details(connection) if record_details is not None else None,
         )
+        uploaded = [dict(row) for row in connection.execute(
+            text(_UPLOADED_FILES_SQL), {"tenant_id": tenant_id, "journey_id": journey_id}).mappings().all()]
+    # A copy of every uploaded file first: with it the deletion can be undone (2026-12-05).
+    # Without the copy nothing is removed.
+    try:
+        kept = keep_uploaded_files(engine, tenant_id=tenant_id, deletion_id=started["deletion_id"], files=uploaded,
+                                   storage=storage)
+    except Exception as exc:
+        logger.error("p2_journey_delete_keep_failed", tenant_id=tenant_id, journey_id=str(journey_id), error=str(exc))
+        raise _fail(
+            engine, tenant_id=tenant_id, deletion_id=started["deletion_id"], di_documents=0, objects=0,
+            detail="Document storage could not keep a copy of the journey's files.",
+        ) from exc
+    logger.info("p2_journey_delete_files_kept", tenant_id=tenant_id, journey_id=str(journey_id),
+                deletion_id=str(started["deletion_id"]), files=kept, of=len(uploaded))
     di_done, object_count = _remove(
         engine, tenant_id=tenant_id, journey_id=journey_id, started=started,
         security_client=security_client, v2_client=v2_client, storage=storage, on_deleted=on_deleted,
@@ -727,6 +824,10 @@ def system_delete_journey(
     except Exception as exc:  # noqa: BLE001 - the journey is deleted; a stray file is only logged
         logger.warning("p2_journey_delete_late_sweep_failed", tenant_id=tenant_id, journey_id=str(journey_id),
                        error=str(exc))
+    try:
+        remove_expired_kept_files(engine, tenant_id=tenant_id, storage=storage)
+    except Exception as exc:  # noqa: BLE001 - housekeeping; the next deletion tries again
+        logger.warning("p2_deleted_files_expiry_failed", tenant_id=tenant_id, error=str(exc))
     return DeleteJourneyResult(
         deletionId=started["deletion_id"],
         journeyId=journey_id,
