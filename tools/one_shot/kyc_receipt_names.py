@@ -7,6 +7,7 @@ its key under RSA-OAEP (tools/one_shot/kyc_receipt_names.pub). Never writes."""
 import base64
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -46,11 +47,20 @@ FIELDS = """
 """
 KEYS = ["aadhaar_name", "pan_name", "aadhaar_relationship_type", "aadhaar_relationship_name", "pan_father_name",
         "pan_relationship_name", "customer_name", "buyer_name", "insured_name", "amount_paid", "receipt_number",
-        "receipt_date", "payment_mode", "organisation_legal_name", "trade_name"]
+        "receipt_date", "payment_mode", "organisation_legal_name", "trade_name", "pan_number", "gstin"]
+PAN_RE = re.compile(r"[A-Z]{5}[0-9]{4}[A-Z]")
 
 
 def clean(name: str) -> str:
-    return " ".join(person_tokens(name))
+    """The name alone: no "-PAN" / "-R270..." tail, no "(SCORPIO N)", no word with a digit."""
+    text = re.split(r"\s-|-(?=\s*[A-Z0-9]*\d)|\(", str(name))[0]
+    words = [t for t in person_tokens(text) if not PAN_RE.fullmatch(t) and sum(ch.isdigit() for ch in t) < 3]
+    return " ".join(w for w in (re.sub(r"\d", "", t) for t in words) if w)
+
+
+def surname(name: str) -> str:
+    words = clean(name).split()
+    return words[-1] if len(words) > 1 else ""
 
 
 def is_financier(name: str) -> bool:
@@ -73,8 +83,11 @@ def main(url: str) -> int:
         customer = j["legal_name"]
         relatives = []
         kyc_people = [customer]
+        pans = set()
         for d in docs[jid].values():
             if d["_type"] in KYC:
+                for k in ("pan_number", "gstin"):
+                    pans.update(PAN_RE.findall(str(d.get(k) or "").upper().replace(" ", "")))
                 for k in ("aadhaar_name", "pan_name", "organisation_legal_name", "trade_name"):
                     if d.get(k):
                         kyc_people.append(d[k])
@@ -85,27 +98,47 @@ def main(url: str) -> int:
                         relatives.append((label, d[k]))
         papers = sorted({clean(d.get("customer_name") or d.get("buyer_name") or d.get("insured_name") or "")
                          for d in docs[jid].values() if d["_type"] in PAPERS} - {""})
+        seen = set()
         for d in docs[jid].values():
             if d["_type"] not in RECEIPTS or not d.get("customer_name"):
                 continue
             payer = d["customer_name"]
             name = clean(payer)
-            if not name or any(same_person(name, p) or clean(p) in name for p in kyc_people if p):
+            receipt_pans = set(PAN_RE.findall(payer.upper().replace(" ", "")))
+            if receipt_pans & pans:  # the customer's own PAN on the receipt
+                continue
+            if not name or any(same_person(name, clean(p)) or clean(p) in name for p in kyc_people if p):
                 continue
             if is_financier(payer):
                 continue
-            rel = next((label for label, r in relatives if same_person(name, r) or clean(r) == name), None)
+            once = (d.get("receipt_number"), d.get("amount_paid"), name)
+            if once in seen:
+                continue
+            seen.add(once)
+            rel = next((label for label, r in relatives if same_person(name, clean(r))), None)
+            if rel:
+                kind = f"Relative printed on KYC ({rel})"
+            elif is_firm_name(payer):
+                kind = "Firm"
+            elif is_firm_name(customer):
+                kind = "Customer is a firm; a person paid"
+            elif surname(payer) and surname(payer) == surname(customer):
+                kind = "Likely family (same surname, not printed on KYC)"
+            else:
+                kind = "Another person (different surname)"
             rows.append({
                 "journey": j["journey_reference"], "dealer": j["dealer_name"], "outlet": j["outlet_name"],
                 "pc": j["pc"], "vehicle": j["vehicle"], "created": j["created_at_utc"].date().isoformat(),
-                "kycName": customer, "receiptName": payer, "payerIs": rel or ("Firm" if is_firm_name(payer) else
-                                                                             "Someone else (not on the KYC)"),
+                "kycName": customer, "receiptName": payer, "payerIs": kind,
+                "receiptPanDiffers": bool(receipt_pans and pans and not receipt_pans & pans),
                 "relativesOnKyc": "; ".join(sorted({f"{lab}: {r}" for lab, r in relatives})),
                 "otherPapersName": "; ".join(papers),
                 "receiptNumber": d.get("receipt_number"), "receiptDate": d.get("receipt_date"),
                 "amount": d.get("amount_paid"), "mode": d.get("payment_mode"),
             })
-    rows.sort(key=lambda r: (r["payerIs"].startswith("Someone"), r["journey"], str(r["receiptDate"])))
+    order = ("Relative", "Likely family", "Another person", "Customer is a firm", "Firm")
+    rows.sort(key=lambda r: (next(i for i, o in enumerate(order) if r["payerIs"].startswith(o)), r["journey"],
+                             str(r["receiptDate"])))
     data = json.dumps({"rows": rows, "journeysChecked": len(journeys)}, default=str).encode()
     key = Fernet.generate_key()
     pub = serialization.load_pem_public_key(Path("tools/one_shot/kyc_receipt_names.pub").read_bytes())
