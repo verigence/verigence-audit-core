@@ -164,7 +164,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
@@ -517,6 +517,10 @@ class FileIdentity:
     # 2026-12-03: the numbers the PC filed this journey's files under (see _IDENTITY_SQL),
     # normalised: two journeys filed under two numbers are told apart by the PC (two_bookings).
     filed_numbers: frozenset[str] = frozenset()
+    # 2026-12-05: its booking numbers (their digits) that the dealership's own booking register
+    # (the DMS booking dump) lists as a booking of this customer (``_register_bookings``): such a
+    # number is not a misread, so two of them are two bookings (``known_two_bookings``).
+    dms_bookings: frozenset[str] = frozenset()
 
     @property
     def nameless(self) -> bool:
@@ -643,7 +647,54 @@ def _identities(connection: Connection, *, tenant_id: str, journey_ids: Iterable
             filed_numbers=frozenset(code for raw in row["filed_numbers"] or []
                                     if (code := normalize_booking_reference(raw))),
         )
-    return out
+    return _register_bookings(connection, tenant_id, out)
+
+
+# A booking number as the dealership's register and a booking form both print it: its digits.
+_REGISTER_DIGITS = 7
+_REGISTER_SQL = """
+    SELECT DISTINCT r.dealer_id, regexp_replace(COALESCE(r.booking_number, ''), '[^0-9]', '', 'g') AS digits,
+           right(regexp_replace(COALESCE(r.mobile, ''), '[^0-9]', '', 'g'), 10) AS mobile, r.customer_name
+    FROM auditcore.p2_dms_dump_rows r
+    WHERE r.tenant_id = :t AND r.dump_kind = 'BOOKING'
+      AND regexp_replace(COALESCE(r.booking_number, ''), '[^0-9]', '', 'g') = ANY(:digits)
+"""
+
+
+def _number_digits(code: str) -> str:
+    """The number in a booking reference: its longest run of digits ("B-13351970" -> "13351970")."""
+    return max((run for run in _otf_core(code).split("-") if run.isdigit()), key=len, default="")
+
+
+def _register_bookings(connection: Connection, tenant_id: str,
+                       identities: dict[UUID, FileIdentity]) -> dict[UUID, FileIdentity]:
+    """Each file's booking numbers that the dealership's own booking register lists as a booking
+    of this customer (``FileIdentity.dms_bookings``): the number is a row of that dealership's
+    DMS booking dump, and the row carries this file's mobile or a name that is this customer's.
+    A number read wrong is not in the register, or is someone else's booking there.
+
+    5 Dec 2026, checking the bookings deleted as duplicates against the register: ADI-RD-261029-015
+    (B-13351970) was deleted on 17 Nov as a copy of ADI-RD-261114-032 (B-13351932) -- one
+    customer, one model, the numbers two digits apart, so nothing on the papers said two sales.
+    The register lists both, booked the same day, two variants. The first has been missing since."""
+    wanted = {identity.journey_id: {d for code in identity.booking_refs
+                                    if len(d := _number_digits(code)) >= _REGISTER_DIGITS}
+              for identity in identities.values() if identity.dealer_id is not None}
+    digits = sorted(set().union(*wanted.values())) if wanted else []
+    if not digits:
+        return identities
+    rows = connection.execute(text(_REGISTER_SQL), {"t": tenant_id, "digits": digits}).mappings().all()
+    for journey_id, numbers in wanted.items():
+        identity = identities[journey_id]
+        mobile = re.sub(r"[^0-9]", "", identity.mobile or "")[-10:]
+        listed = frozenset(
+            str(row["digits"]) for row in rows
+            if row["digits"] in numbers and str(row["dealer_id"]) == str(identity.dealer_id)
+            and ((mobile and row["mobile"] and mobile == row["mobile"])
+                 or same_name(identity.name, " ".join(str(row["customer_name"] or "").split()) or None)))
+        if listed:
+            identities[journey_id] = replace(identity, dms_bookings=listed)
+    return identities
 
 
 def _receipt_keys(rows: Iterable[Any] | None) -> frozenset[str]:
@@ -1119,19 +1170,36 @@ def pages_in_flight(connection: Connection, *, tenant_id: str, journey_id: UUID)
     ).scalar_one())
 
 
+def known_two_bookings(new: FileIdentity, existing: FileIdentity) -> bool:
+    """Two bookings by the dealership's own booking register: each file carries a booking number
+    the register lists as this customer's booking (``dms_bookings``), of one dealership, and
+    none in common. Then neither number is a misread of the other, however close they are.
+
+    The product owner's rules read together: a duplicate is deleted only on the same OTF, as
+    one customer can have several bookings (2026-11-14); a receipt or a VIN joins two files
+    "whatever the OTF was read as" because reading goes wrong (2026-11-17, "its reading problem
+    of system"). Where the register shows both numbers are real, nothing was read wrong: the
+    first rule stands, and a receipt in common is for the Team Lead (2026-11-20)."""
+    if not (new.dealer_id and new.dealer_id == existing.dealer_id) or booking_reference_shared(new, existing):
+        return False
+    return bool(new.dms_bookings and existing.dms_bookings and not new.dms_bookings & existing.dms_bookings)
+
+
 def _booking_numbers_differ(new: FileIdentity, existing: FileIdentity) -> bool:
     """A booking number read on both files and no two of them the same number: not equal, not
     one inside the other, and more than two characters apart ("13-1332333" and "13-13323332"
-    are one number misread; "B-13312341" and "B-13348112" are two bookings)."""
+    are one number misread; "B-13312341" and "B-13348112" are two bookings) -- or, however
+    close, each a booking in the dealership's register (``known_two_bookings``: "B-13351932"
+    and "B-13351970", booked minutes apart by one customer)."""
     from audit_core.uc03_p2_file_identity import _edits
 
-    def digits(code: str) -> str:
-        return max((run for run in _otf_core(code).split("-") if run.isdigit()), key=len, default="")
-
+    digits = _number_digits
     left = {d for code in new.booking_refs if (d := digits(code))}
     right = {d for code in existing.booking_refs if (d := digits(code))}
     if not left or not right or booking_reference_shared(new, existing):
         return False
+    if known_two_bookings(new, existing):
+        return True
     return not any(a == b or (min(len(a), len(b)) >= 5 and (a in b or b in a)) or _edits(a, b, 2) <= 2
                    for a in left for b in right)
 
@@ -1224,10 +1292,17 @@ def booking_identified(new: FileIdentity, existing: FileIdentity) -> bool:
     docket 044, and ADI-BO-261203-008, docket 047, each its own chassis). The settle took the
     first to be the booking ADI-RD-261103-005 (docket 047) and only a Document Intelligence
     error stopped the join. The model is the same on all four, so ``two_sales_on_paper`` does
-    not tell them apart."""
+    not tell them apart.
+
+    2026-12-05: nor when the dealership's own booking register lists the two files' booking
+    numbers as two bookings (``known_two_bookings``). A customer who books two vehicles at once
+    gets two numbers close together and may pay for both on one receipt: ADI-RD-261029-015
+    (B-13351970) and ADI-RD-261114-032 (B-13351932), one model, two variants, both in the
+    register, deleted as one on 17 Nov."""
     if booking_reference_shared(new, existing):
         return True
-    if two_sales_on_paper(new, existing) or new.one_of_several or existing.one_of_several:
+    if (two_sales_on_paper(new, existing) or new.one_of_several or existing.one_of_several
+            or known_two_bookings(new, existing)):
         return bool(new.vin and new.vin == existing.vin and not two_people(new, existing))
     if same_sale_fields(new, existing) is not None:
         return True
@@ -1863,6 +1938,12 @@ def _retire_two_bookings_alerts(connection: Connection, *, tenant_id: str, me: F
 
 def _detect(connection: Connection, *, tenant_id: str, journey_id: UUID, correlation_id: str) -> dict[str, Any]:
     me = _identities(connection, tenant_id=tenant_id, journey_ids=[journey_id]).get(journey_id)
+    if me is not None and me.booking_refs:
+        # A booking the system deleted by mistake, uploaded again: the PC's task for it closes.
+        from audit_core.uc03_deleted_by_mistake import close_when_back
+
+        close_when_back(connection, tenant_id=tenant_id, journey_id=journey_id, journey_reference=me.reference,
+                        booking_numbers=me.booking_refs)
     # The customer, mobile and model are enough to look (a duplicate across outlets needs no
     # name); the same file still needs everything (matched_fields).
     # A journey known only by its PAN / Aadhaar and receipt can still be the same sale.
