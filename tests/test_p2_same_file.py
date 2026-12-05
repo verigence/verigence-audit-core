@@ -10,6 +10,7 @@ Real Postgres; Document Intelligence, Security and R2 are doubles.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -2077,3 +2078,90 @@ def test_a_multi_page_document_moves_whole_and_keeps_its_page_fingerprints(tenan
     assert (whole["queue_status"], whole["di_document_id"], whole["page_numbers"]) == ("CLASSIFYING", group_doc, [1, 2])
     assert [p["page_sha256"] for p in pages] == shas
     assert all(p["queue_status"] == "MERGED" and p["di_document_id"] is None for p in pages)
+
+
+# ── the dealership's own booking register (the DMS booking dump), 2026-12-05 ──────────────────
+def _register(tenant: P2Journey, *rows: tuple[str, str, str]) -> None:
+    """Booking rows (number, mobile, customer) in the dealership's DMS booking dump."""
+    dump_id = uuid4()
+    with tenant.engine.begin() as connection:
+        set_tenant_context(connection, tenant.tenant_id)
+        connection.execute(
+            text("INSERT INTO auditcore.p2_dms_dumps (tenant_id, dump_id, dump_kind, dealer_id, business_date, "
+                 "period_month, file_name, file_format, row_count, uploaded_by) "
+                 "VALUES (:t, :id, 'BOOKING', :d, '2026-11-28', '2026-11-01', 'Booking.xlsx', 'DMS', :n, 'u')"),
+            {"t": tenant.tenant_id, "id": dump_id, "d": tenant.dealer_id, "n": len(rows)})
+        for n, (number, mobile, name) in enumerate(rows, start=1):
+            connection.execute(
+                text("INSERT INTO auditcore.p2_dms_dump_rows (tenant_id, dump_id, row_no, dump_kind, dealer_id, "
+                     "booking_number, mobile, customer_name, outcome) "
+                     "VALUES (:t, :id, :n, 'BOOKING', :d, :number, :mobile, :name, 'MISSING')"),
+                {"t": tenant.tenant_id, "id": dump_id, "n": n, "d": tenant.dealer_id, "number": number,
+                 "mobile": mobile, "name": name})
+
+
+def test_two_numbers_the_register_lists_are_two_bookings_however_close():
+    """Live: ADI-RD-261029-015 (B-13351970) deleted on 17 Nov 2026 as a copy of ADI-RD-261114-032
+    (B-13351932): one customer, one model, two digits apart. The register lists both."""
+    from audit_core.uc03_p2_same_file import (
+        booking_identified,
+        known_two_bookings,
+        two_bookings,
+    )
+
+    place = {"outlet_id": uuid4(), "dealer_id": uuid4()}
+    receipt = frozenset({"AMCB301852627"})
+
+    def booking(number: str, listed: bool, **more) -> FileIdentity:
+        return _identity(booking_refs=frozenset({number}), pan=INDIVIDUAL_PAN, pans=frozenset({INDIVIDUAL_PAN}),
+                         dms_bookings=frozenset({number.split("-")[-1]} if listed else ()), **place, **more)
+
+    first, second = booking("B-13351932", True), booking("B-13351970", True)
+    assert known_two_bookings(first, second) and two_bookings(first, second)
+    # Not known: only one of them is in the register (the other can be that number misread).
+    assert not known_two_bookings(first, booking("B-13351970", False))
+    assert not two_bookings(first, booking("B-13351970", False))
+    # One receipt for both: not deleted as one booking, and not called two either -- the Team Lead's.
+    paid_once = booking("B-13351932", True, receipt_numbers=receipt), booking("B-13351970", True,
+                                                                               receipt_numbers=receipt)
+    assert not booking_identified(*paid_once) and not two_bookings(*paid_once)
+    # The same receipt where the register does not vouch for both: one booking, as before.
+    assert booking_identified(booking("B-13351932", True, receipt_numbers=receipt),
+                              booking("B-13351970", False, receipt_numbers=receipt))
+    # Another dealership's register says nothing about this pair.
+    assert not known_two_bookings(first, replace(second, dealer_id=uuid4()))
+
+
+def test_a_copy_on_a_shared_receipt_is_not_deleted_when_the_register_lists_two_bookings(tenant):
+    now = datetime.now(UTC)
+
+    def pair(tag: str, first: str, second: str, *, pan: str, mobile: str, name: str):
+        """One customer, one model, one receipt, the two numbers two digits apart."""
+        old = _journey(tenant, ref=f"REG-{tag}-OLD", created=now - timedelta(days=2), pc="Old PC")
+        new = _journey(tenant, ref=f"REG-{tag}-NEW", created=now - timedelta(minutes=5), pc="New PC")
+        _file(old, booking_ref=first, pan=pan, mobile=mobile, name=name)
+        _file(new, booking_ref=second, pan=pan, mobile=mobile, name=name)
+        for number in (1, 2, 3):
+            add_page(old, page_number=number, status="READY")
+        _no_stored_pages(old)
+        for journey in (old, new):
+            _receipt(journey, f"AMC-B/3018{len(tag)}/26-27")
+        return old, new
+
+    # Nothing in the register: one booking read twice, as before.
+    _, new = pair("A", "B-13351932", "B-13351970", pan=INDIVIDUAL_PAN, mobile="98765 43210", name="Amit Kumar Sahoo")
+    assert _detect(new)["outcomes"] == ["PENDING_DELETE"]
+
+    # The register lists one of the two as this customer's and the other as someone else's
+    # (a number misread into another booking): still one booking.
+    _register(tenant, ("B-14451932", "9812345670", "RAVI KUMAR NAYAK"), ("B-14451970", "9000000001", "SOMEONE ELSE"))
+    _, new = pair("BB", "B-14451932", "B-14451970", pan="BCDPN2345M", mobile="98123 45670", name="Ravi Kumar Nayak")
+    assert _detect(new)["outcomes"] == ["PENDING_DELETE"]
+
+    # It lists both as this customer's bookings: nothing is deleted. One receipt for the two is
+    # the Team Lead's to look at (product owner 2026-11-20).
+    _register(tenant, ("B-15551932", "9823456701", "ASHA DAS"), ("B-15551970", "", "Asha Das"))
+    old, new = pair("CCC", "B-15551932", "B-15551970", pan="CDEPD3456N", mobile="98234 56701", name="Asha Das")
+    assert _detect(new)["outcomes"] == ["KEPT_NO_BOOKING_REFERENCE"]
+    assert not [w for w in _queued(new) if w["journey_id"] in (old.journey_id, new.journey_id)]
+    assert _exists(old) and _exists(new)

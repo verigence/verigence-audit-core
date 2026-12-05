@@ -169,6 +169,9 @@ def test_every_task_type_used_in_the_codebase_is_a_conscious_mapping_decision() 
         "INSURANCE_SOURCE_CONFIRM",
         # A Phase 2 task too (auditcore.p2_tasks, raised by uc03_deal_reading_check, 2026-11-18).
         "DEAL_LINE_VERIFY",
+        # A Task Manager task (auditcore.p2_tasks, scope OUTLET, raised by uc03_deleted_by_mistake,
+        # 2026-12-05): never in the legacy Review Queue.
+        "BOOKING_DELETED_BY_MISTAKE",
     }
     accounted_for = set(rq._TASK_TYPE_FINDING_CLASS) | deliberately_unmapped
     unaccounted = found - accounted_for
