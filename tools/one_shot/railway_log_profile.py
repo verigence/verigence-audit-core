@@ -160,6 +160,23 @@ def flow(label: str, path: str) -> None:
 
 
 
+def flowtime(label: str, path: str) -> None:
+    """Egress per ten-minute slice, with the destination that took most of it."""
+    data = [flat(r) for r in rows(path)]
+    print(f"\n===== {label}")
+    by: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for r in data:
+        if str(r.get("direction") or "") != "egress":
+            continue
+        peer = f"{r.get('dstIp') or r.get('dst') or r.get('dst_ip')}:{r.get('dstPort') or r.get('dst_port') or r.get('port')}"
+        size = int(float(r.get("bytes") or r.get("byteCount") or r.get("txBytes") or 0))
+        by[str(r.get("timestamp") or "")[:15]][peer] += size
+    for slot in sorted(by):
+        total = sum(by[slot].values())
+        top = sorted(by[slot].items(), key=lambda kv: -kv[1])[:3]
+        print(f"{slot}x  {total / 1e6:8.2f} MB  " + "  ".join(f"{peer} {size / 1e6:.2f} MB" for peer, size in top))
+
+
 _VALUE = re.compile(r"=\s*\([^)]*\)")
 _QUOTED = re.compile(r"'[^']*'")
 _WATCH_JOURNEY = "ea8e46b0-648f-4fad-b4d4-d7480429591c"  # the 27 Nov duplicate copy never deleted
@@ -189,4 +206,4 @@ def reason(label: str, path: str) -> None:
         print(f"       {key}")
 
 if __name__ == "__main__":
-    {"deploy": deploy, "http": http, "flow": flow, "reason": reason}[sys.argv[1]](sys.argv[2], sys.argv[3])
+    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason}[sys.argv[1]](sys.argv[2], sys.argv[3])
