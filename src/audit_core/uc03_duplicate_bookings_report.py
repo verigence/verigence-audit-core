@@ -283,6 +283,8 @@ _DELETED_SQL = f"""
     FROM auditcore.p2_journey_deletions d
     WHERE d.tenant_id = :tenant_id
       AND d.deletion_kind = 'SAME_FILE' AND d.deletion_status = 'COMPLETED'
+      -- A deletion that was undone (uc03_deletion_undo, 2026-12-05) is a booking on file again.
+      AND d.restored_journey_id IS NULL
       AND EXISTS (
             SELECT 1 FROM auditcore.business_assignments ba
             WHERE ba.tenant_id = d.tenant_id

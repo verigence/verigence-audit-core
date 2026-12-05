@@ -58,7 +58,7 @@ only: never a customer's name, a file's name, a PAN or a number read off a paper
 
     DATABASE_URL, REPAIR_TENANT_ID, REPAIR_REFERENCES (comma separated),
     REPAIR_UNDO (comma separated <BOOKING_REF><<READ_REF>)
-    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo|alerts-dry-run|alerts|rerun-dry-run|rerun|papers-dry-run|papers|reupload-dry-run|reupload
+    python tools/two_sales_repair.py report|request-dry-run|request|undo-dry-run|undo|alerts-dry-run|alerts|rerun-dry-run|rerun|papers-dry-run|papers|reupload-dry-run|reupload|restore-dry-run|restore
 """
 from __future__ import annotations
 
@@ -208,23 +208,42 @@ def _ask_reupload(connection, tenant_id: str, *, commit: bool) -> None:
     if not references:
         print("REPAIR_DELETED_REFERENCES names no deleted booking: nothing asked for.")
         return
-    tag = f"{tenant_id}:deleted-by-mistake-2026-12-05{'-commit' if commit else ''}"
+    _ask_job(connection, tenant_id, "DELETED_BY_MISTAKE", "deleted-by-mistake-2026-12-05", references, commit)
+
+
+def _ask_job(connection, tenant_id: str, kind: str, label: str, references: list[str], commit: bool) -> None:
+    tag = f"{tenant_id}:{label}{'-commit' if commit else ''}"
     job_id = connection.execute(
         text("INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, reports, requested_by) "
-             "SELECT 'DELETED_BY_MISTAKE', CAST(:tag AS varchar), CAST(:refs AS text[]), 'two-sales-repair' "
-             "WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind='DELETED_BY_MISTAKE' "
+             "SELECT CAST(:kind AS varchar), CAST(:tag AS varchar), CAST(:refs AS text[]), 'two-sales-repair' "
+             "WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind = CAST(:kind AS varchar) "
              "                  AND tag = CAST(:tag AS varchar) AND status IN ('PENDING', 'RUNNING')) "
              "RETURNING job_id"),
-        {"tag": tag, "refs": references},
+        {"kind": kind, "tag": tag, "refs": references},
     ).scalar_one_or_none()
-    print(f"Asked for: DELETED_BY_MISTAKE job {job_id} ({'commit' if commit else 'dry run'}) for "
-          f"{', '.join(references)}" if job_id else "That job already waits or runs; not asked again.")
+    print(f"Asked for: {kind} job {job_id} ({'commit' if commit else 'dry run'}) for {', '.join(references)}"
+          if job_id else "That job already waits or runs; not asked again.")
+
+
+def _ask_restore(connection, tenant_id: str, *, commit: bool) -> None:
+    """The bookings the system deleted that are to be opened again from the copies of their
+    files (REPAIR_DELETED_REFERENCES): the DELETION_UNDO job (uc03_deletion_undo)."""
+    references = [r.strip() for r in os.environ.get("REPAIR_DELETED_REFERENCES", "").split(",") if r.strip()]
+    if not references:
+        print("REPAIR_DELETED_REFERENCES names no deleted booking: nothing asked for.")
+        return
+    _ask_job(connection, tenant_id, "DELETION_UNDO", "deletion-undo-2026-12-05", references, commit)
 
 
 def main(mode: str) -> int:
     tenant_id = os.environ["REPAIR_TENANT_ID"].strip()
     references = [r.strip() for r in os.environ["REPAIR_REFERENCES"].split(",") if r.strip()]
     engine = create_engine(os.environ["DATABASE_URL"])
+    if mode in ("restore-dry-run", "restore"):
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            _ask_restore(connection, tenant_id, commit=mode == "restore")
+        return 0
     if mode in ("reupload-dry-run", "reupload"):
         with engine.begin() as connection:
             set_tenant_context(connection, tenant_id)

@@ -2165,3 +2165,160 @@ def test_a_copy_on_a_shared_receipt_is_not_deleted_when_the_register_lists_two_b
     assert _detect(new)["outcomes"] == ["KEPT_NO_BOOKING_REFERENCE"]
     assert not [w for w in _queued(new) if w["journey_id"] in (old.journey_id, new.journey_id)]
     assert _exists(old) and _exists(new)
+
+
+# ── a system deletion keeps the uploaded files and can be undone (2026-12-05) ─────────────────
+class KeptStorage:
+    """Storage that holds objects: what a deletion copies, removes, and an undo reads back."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def list_keys(self, prefix: str) -> list[str]:
+        if not prefix.endswith("/"):
+            raise ValueError("A storage prefix must end with '/'")      # as the real storage does
+        return sorted(k for k in self.objects if k.startswith(prefix))
+
+    def get_object(self, key: str) -> bytes:
+        return self.objects[key]
+
+    def put_object(self, key: str, payload: bytes, *, content_type: str) -> None:
+        self.objects[key] = payload
+
+    def delete_objects(self, keys: list[str]) -> int:
+        return sum(1 for k in keys if self.objects.pop(k, None) is not None)
+
+
+def _deletion_of(tenant: P2Journey, reference: str) -> dict:
+    with tenant.engine.begin() as connection:
+        set_tenant_context(connection, tenant.tenant_id)
+        return dict(connection.execute(
+            text("SELECT d.deletion_id, d.restored_journey_id, (SELECT count(*) FROM auditcore.p2_deleted_journey_files f "
+                 "WHERE f.tenant_id=d.tenant_id AND f.deletion_id=d.deletion_id AND f.removed_at_utc IS NULL) AS files "
+                 "FROM auditcore.p2_journey_deletions d WHERE d.tenant_id=:t AND d.journey_reference=:r"),
+            {"t": tenant.tenant_id, "r": reference}).mappings().one())
+
+
+def test_a_system_deletion_keeps_the_uploaded_files_and_can_be_undone(tenant, monkeypatch):
+    """Product owner 5 Dec 2026, "pls fix the wrong delete": five bookings deleted as duplicates
+    by mistake could not be put back, as nothing of their pages was left."""
+    from audit_core import uc03_p2_storage
+    from audit_core.uc03_deletion_undo import run_deletion_undo
+    from audit_core.uc03_p2_same_file import (
+        _identities,
+        booking_identified,
+        two_bookings,
+    )
+
+    storage = KeptStorage()
+    monkeypatch.setattr(uc03_p2_storage, "get_p2_document_storage", lambda: storage)
+    old, new = _pair(tenant)
+    batch_id, _, _ = add_page(new, page_number=1, status="READY")
+    upload = b"%PDF-1.4 the file the PC uploaded"
+    storage.objects[f"p2/{batch_id}"] = upload
+    storage.objects[f"p2/{batch_id}/1"] = b"its page, as split"
+    with tenant.engine.begin() as connection:
+        set_tenant_context(connection, tenant.tenant_id)
+        connection.execute(text("UPDATE auditcore.journeys SET created_by_actor_id=:a WHERE tenant_id=:t AND journey_id=:j"),
+                           {"a": tenant.actor_id, "t": tenant.tenant_id, "j": new.journey_id})
+        reference, created = connection.execute(
+            text("SELECT journey_reference, created_at_utc FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+            {"t": tenant.tenant_id, "j": new.journey_id}).one()
+    _quiet(new)
+    assert _detect(new)["outcomes"] == ["PENDING_DELETE"]
+    assert run_same_file_delete(
+        new.engine, tenant_id=new.tenant_id, journey_id=new.journey_id, correlation_id="test",
+        security_client=FakeSecurity(), v2_client=FakeDi(), storage=storage) == "DELETED"
+
+    # The journey and its own files are gone; one copy of the upload is kept under the deletion.
+    assert not _exists(new) and f"p2/{batch_id}" not in storage.objects
+    deletion = _deletion_of(tenant, reference)
+    assert deletion["files"] == 1 and deletion["restored_journey_id"] is None
+    [kept_key] = [k for k in storage.objects if k.startswith(f"p2-deleted/{tenant.tenant_id}/{deletion['deletion_id']}/")]
+    assert storage.objects[kept_key] == upload
+
+    look = run_deletion_undo(tenant.engine, f"{tenant.tenant_id}:look", [reference])
+    assert (look["would_restore"], look["restored"]) == (1, 0) and _deletion_of(tenant, reference)["restored_journey_id"] is None
+
+    out = run_deletion_undo(tenant.engine, f"{tenant.tenant_id}:look-commit", [reference])
+    assert (out["restored"], out["files_uploaded"], out["failed"]) == (1, 1, 0), out
+    assert out["items"][0]["as"] == reference                      # its own reference back
+    restored = _deletion_of(tenant, reference)["restored_journey_id"]
+    with tenant.engine.begin() as connection:
+        set_tenant_context(connection, tenant.tenant_id)
+        journey = dict(connection.execute(
+            text("SELECT journey_reference, created_at_utc, created_by_actor_id FROM auditcore.journeys "
+                 "WHERE tenant_id=:t AND journey_id=:j"), {"t": tenant.tenant_id, "j": restored}).mappings().one())
+        batches = [dict(r) for r in connection.execute(
+            text("SELECT b.batch_status, b.original_object_key, b.uploaded_by_actor_id, b.original_filename, "
+                 "(SELECT count(*) FROM auditcore.p2_work_queue w WHERE w.tenant_id=b.tenant_id AND w.journey_id=b.journey_id "
+                 " AND w.work_type='SPLIT_BATCH' AND w.work_key=b.batch_id::text) AS splits "
+                 "FROM auditcore.p2_upload_batches b WHERE b.tenant_id=:t AND b.journey_id=:j"),
+            {"t": tenant.tenant_id, "j": restored}).mappings().all()]
+        identities = _identities(connection, tenant_id=tenant.tenant_id, journey_ids=[restored, old.journey_id])
+        events = [r[0] for r in connection.execute(
+            text("SELECT event_type FROM auditcore.p2_activity_events WHERE tenant_id=:t AND journey_id=:j"),
+            {"t": tenant.tenant_id, "j": restored}).all()]
+    assert (journey["journey_reference"], journey["created_by_actor_id"]) == (reference, tenant.actor_id)
+    assert journey["created_at_utc"] > created                       # opened today; its first day is in its history
+    [batch] = batches
+    assert batch["batch_status"] == "UPLOADED" and batch["splits"] == 1 and batch["uploaded_by_actor_id"] == tenant.actor_id
+    assert storage.objects[batch["original_object_key"]] == upload   # byte for byte, read like any upload
+    assert "BOOKING_RESTORED" in events and "UPLOAD_ACCEPTED" in events
+    # By that decision the two are two bookings: never deleted or joined again.
+    back, kept = identities[restored], identities[old.journey_id]
+    assert back.apart_from == {old.journey_id} and two_bookings(back, kept) and two_bookings(kept, back)
+    assert not booking_identified(back, kept) and not booking_identified(kept, back)
+
+    again = run_deletion_undo(tenant.engine, f"{tenant.tenant_id}:look-commit", [reference])
+    assert (again["already_restored"], again["restored"], again["files_uploaded"]) == (1, 0, 0)
+
+
+def test_the_application_role_may_write_what_the_undo_writes(tenant):
+    """The runtime role updates named columns of the deletion record only (migration 0158)."""
+    with tenant.engine.begin() as connection:
+        granted = connection.execute(text(
+            "SELECT has_column_privilege('audit_core_runtime', 'auditcore.p2_journey_deletions', 'restored_journey_id', "
+            "'UPDATE'), has_column_privilege('audit_core_runtime', 'auditcore.p2_journey_deletions', "
+            "'restored_at_utc', 'UPDATE'), has_table_privilege('audit_core_runtime', "
+            "'auditcore.p2_deleted_journey_files', 'SELECT, INSERT, UPDATE'), has_table_privilege("
+            "'audit_core_runtime', 'auditcore.p2_dms_dump_rows', 'SELECT')")).one()
+    assert all(granted), granted
+
+
+def test_an_undo_says_why_there_is_nothing_to_open_again(tenant):
+    from audit_core.uc03_deletion_undo import run_deletion_undo
+
+    _, new = _ready_to_delete(tenant)                               # its files are not in storage: no copy
+    reference = _ref(new)
+    assert _delete(new) == "DELETED"
+    out = run_deletion_undo(tenant.engine, f"{tenant.tenant_id}:look-commit", [reference, "NEVER-DELETED"])
+    assert (out["skipped"], out["not_found"], out["restored"]) == (1, 1, 0)
+    [item] = [i for i in out["items"] if i["deleted"] == reference]
+    assert item["why"].startswith("no copy of its files is kept")
+
+
+def test_kept_copies_are_removed_when_their_time_has_passed(tenant):
+    from audit_core.uc03_p2_journey_delete import (
+        keep_uploaded_files,
+        remove_expired_kept_files,
+    )
+
+    storage = KeptStorage()
+    storage.objects["p2/one"] = b"one"
+    deletion_id = uuid4()
+    files = [{"batch_id": uuid4(), "original_object_key": "p2/one", "original_filename": "one.pdf",
+              "content_type": "application/pdf", "size_bytes": 3, "sha256": None, "uploaded_by_actor_id": "pc",
+              "created_at_utc": datetime.now(UTC)},
+             {"batch_id": uuid4(), "original_object_key": "p2/gone", "original_filename": "gone.pdf",
+              "content_type": None, "size_bytes": 0, "sha256": None, "uploaded_by_actor_id": "pc",
+              "created_at_utc": datetime.now(UTC)}]
+    assert keep_uploaded_files(tenant.engine, tenant_id=tenant.tenant_id, deletion_id=deletion_id, files=files,
+                               storage=storage) == 1                # the one still in storage
+    assert remove_expired_kept_files(tenant.engine, tenant_id=tenant.tenant_id, storage=storage) == 0
+    with tenant.engine.begin() as connection:
+        set_tenant_context(connection, tenant.tenant_id)
+        connection.execute(text("UPDATE auditcore.p2_deleted_journey_files SET keep_until_utc = now() - interval '1 day' "
+                                "WHERE tenant_id=:t AND deletion_id=:d"), {"t": tenant.tenant_id, "d": deletion_id})
+    assert remove_expired_kept_files(tenant.engine, tenant_id=tenant.tenant_id, storage=storage) == 1
+    assert list(storage.objects) == ["p2/one"]                      # only the copy went
