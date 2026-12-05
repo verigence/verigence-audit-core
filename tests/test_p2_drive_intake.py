@@ -604,6 +604,19 @@ def test_two_customers_folders_under_one_number_are_read_apart(s):
     with s.engine.begin() as c:
         set_tenant_context(c, s.t)
         assert drive.number_in_doubt(c, s.t, drive._folder(c, s.t, first))
+    # The other folder removed from Drive after its file was read: the number is no sounder.
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET gone_at_utc=now() WHERE tenant_id=:t AND drive_folder_id=:f", f=first)
+    with s.engine.begin() as c:
+        set_tenant_context(c, s.t)
+        assert drive.number_in_doubt(c, s.t, drive._folder(c, s.t, second))
+    # An empty folder removed is no customer's.
+    empty = s.fake.folder("Mira Pati-778811", outlet)
+    alone = s.fake.folder("Bimal Rout-778811", outlet)
+    _sync(s)
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET gone_at_utc=now() WHERE tenant_id=:t AND drive_folder_id=:f", f=empty)
+    with s.engine.begin() as c:
+        set_tenant_context(c, s.t)
+        assert not drive.number_in_doubt(c, s.t, drive._folder(c, s.t, alone))
     again = s.fake.folder("Chitra-112233", outlet)
     later = s.fake.folder("Chitra Sahu 112233", outlet)
     _sync(s)

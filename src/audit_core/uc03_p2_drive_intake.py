@@ -1143,11 +1143,17 @@ def _storage_key(connection: Connection, tenant_id: str, outlet: dict[str, Any],
     return key
 
 
-# Other customer folders of the outlet filed under this folder's number, with their customer names.
+# Other customer folders of the outlet filed under this folder's number, with their customer names:
+# in Drive, or removed from it after files were taken from it (5 Dec 2026, ADI-SJ-261204-005: one
+# of the two folders was removed after its file was read; the other folder's number was then
+# taken as sound again). An empty folder removed is no customer's.
 _SAME_NUMBER_FOLDERS_SQL = """
-    SELECT drive_folder_id, customer_name FROM auditcore.p2_drive_folders
-    WHERE tenant_id=:t AND outlet_id=:o AND folder_kind='CUSTOMER' AND number_key=:k
-      AND drive_folder_id <> :f AND gone_at_utc IS NULL
+    SELECT f.drive_folder_id, f.customer_name FROM auditcore.p2_drive_folders f
+    WHERE f.tenant_id=:t AND f.outlet_id=:o AND f.folder_kind='CUSTOMER' AND f.number_key=:k
+      AND f.drive_folder_id <> :f
+      AND (f.gone_at_utc IS NULL
+           OR EXISTS (SELECT 1 FROM auditcore.p2_drive_files d WHERE d.tenant_id=f.tenant_id
+                      AND d.customer_folder_id=f.drive_folder_id AND d.file_status='TAKEN'))
 """
 # The customers the dealership's own register (the DMS dumps) gives under a booking number.
 _REGISTER_NAMES_SQL = """
