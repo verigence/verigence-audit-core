@@ -1219,6 +1219,24 @@ def test_a_folder_whose_documents_were_already_uploaded_learns_their_booking_and
     [row] = _rows(s, "SELECT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t AND drive_folder_id=:f",
                   f=folder)
     assert row["journey_id"] == s.journey.journey_id
+    # Its photo, uploaded in the app as well while it waited, is not added a second time.
+    s.fake.put("7781.pdf", folder, b"%PDF the car")
+    _sync(s)
+    [waiting] = [f for f in _files(s).values() if f["file_name"] == "7781.pdf"]
+    _exec(s, "UPDATE auditcore.p2_drive_files SET lane='PHOTO', file_status='WAITING' WHERE tenant_id=:t "
+             "AND file_row_id=:r", r=waiting["file_row_id"])
+    [own] = _rows(s, "INSERT INTO auditcore.delivery_vehicle_photos (tenant_id, journey_id, object_key, original_filename, "
+                     "content_type, size_bytes, uploaded_by_actor_id, client_upload_id, view_code, capture_source) "
+                     "VALUES (:t, :j, 'k/7781', '7781.pdf', 'application/pdf', :n, 'pc', 'web-1', 'OTHER', 'P2') "
+                     "RETURNING photo_id", j=s.journey.journey_id, n=waiting["size_bytes"])
+    client, _ = drive.connected_client(s.engine, s.t)
+    drive.settle(s.engine, s.t, client)
+    [photos] = _rows(s, "SELECT count(*) AS n FROM auditcore.delivery_vehicle_photos WHERE tenant_id=:t AND journey_id=:j",
+                     j=s.journey.journey_id)
+    assert photos["n"] == 1
+    [taken] = _rows(s, "SELECT file_status, photo_id FROM auditcore.p2_drive_files WHERE tenant_id=:t AND file_row_id=:r",
+                    r=waiting["file_row_id"])
+    assert (taken["file_status"], taken["photo_id"]) == ("TAKEN", own["photo_id"])
     # A folder that has its booking keeps it.
     other = _another_journey(s)
     _exec(s, "UPDATE auditcore.p2_drive_folders SET journey_id=:j WHERE tenant_id=:t AND drive_folder_id=:f",

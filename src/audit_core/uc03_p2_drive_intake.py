@@ -1406,6 +1406,19 @@ def _attach_photo(engine: Engine, tenant_id: str, client: DriveClient, file: dic
     key = object_key_for(tenant_id, journey["journey_id"], client_upload_id, mime)
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
+        # The same photo on the booking already -- uploaded in the app while this one waited in Drive
+        # (5 Dec 2026, ADI-SJ-261124-012): the same name and size. Recorded as taken, not added again.
+        same = connection.execute(
+            text("SELECT photo_id FROM auditcore.delivery_vehicle_photos WHERE tenant_id=:t AND journey_id=:j "
+                 "AND deleted_at_utc IS NULL AND original_filename=:name AND size_bytes=:size LIMIT 1"),
+            {"t": tenant_id, "j": journey["journey_id"], "name": str(file["file_name"])[:255],
+             "size": int(file["size_bytes"] or -1)},
+        ).scalar_one_or_none()
+        if same is not None:
+            _set_file(connection, tenant_id, file["file_row_id"], file_status="TAKEN", photo_id=same,
+                      journey_id=journey["journey_id"], pc_actor_id=actor_id, taken_at_utc=datetime.now(UTC),
+                      detail="The same photo is on the booking already")
+            return "TAKEN"
         full = None
         if _active_count(connection, tenant_id=tenant_id, journey_id=journey["journey_id"]) >= MAX_PHOTOS_PER_JOURNEY:
             full = f"At most {MAX_PHOTOS_PER_JOURNEY} photos are kept per booking"
