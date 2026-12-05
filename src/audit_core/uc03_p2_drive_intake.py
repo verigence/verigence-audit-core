@@ -1597,6 +1597,28 @@ def settle(engine: Engine, tenant_id: str, client: DriveClient | None = None, *,
                          "WHERE tenant_id=:t AND drive_folder_id=:f AND journey_id IS DISTINCT FROM :j"),
                     {"j": row["placed_journey_id"], "t": tenant_id, "f": row["customer_folder_id"]},
                 ).rowcount
+        # A folder whose documents were the same files, byte for byte, as ones already on a booking
+        # learns that booking -- only when nothing else told it one. 5 Dec 2026: 9 of the 10 photos
+        # waiting on the live Project (the oldest since 24 Nov) waited for good, as their folders'
+        # only documents had been uploaded in the app before; each booking is its folder's customer's.
+        done["folders"] += connection.execute(
+            text(
+                """
+                UPDATE auditcore.p2_drive_folders fo SET journey_id=x.placed_journey_id, updated_at_utc=now()
+                FROM (SELECT DISTINCT ON (d.customer_folder_id) d.customer_folder_id, b.placed_journey_id
+                      FROM auditcore.p2_drive_files d
+                      JOIN auditcore.p2_bulk_files b ON b.tenant_id=d.tenant_id AND b.file_id=d.bulk_file_id
+                      JOIN auditcore.journeys j ON j.tenant_id=b.tenant_id AND j.journey_id=b.placed_journey_id
+                      WHERE d.tenant_id=:t AND d.customer_folder_id IS NOT NULL AND b.outcome='EXACT_DUPLICATE'
+                      ORDER BY d.customer_folder_id, b.updated_at_utc DESC) x
+                WHERE fo.tenant_id=:t AND fo.drive_folder_id=x.customer_folder_id
+                  AND (fo.journey_id IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM auditcore.journeys j2
+                                      WHERE j2.tenant_id=fo.tenant_id AND j2.journey_id=fo.journey_id))
+                """
+            ),
+            {"t": tenant_id},
+        ).rowcount
         waiting = [dict(r) for r in connection.execute(
             text("SELECT * FROM auditcore.p2_drive_files WHERE tenant_id=:t AND file_status='WAITING' AND lane='PHOTO' "
                  "ORDER BY seen_at_utc LIMIT 500"), {"t": tenant_id},

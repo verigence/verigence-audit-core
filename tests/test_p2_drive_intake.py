@@ -1201,3 +1201,39 @@ def test_a_deleted_booking_of_two_customers_folders_is_read_again_apart_from_the
     # Once: nothing more to put back.
     again = run_drop_reread(s.engine, f"{s.t}:look-commit", ["MERGED-REF"])
     assert (again["reread"], again["skipped"]) == (0, 1)
+
+
+def test_a_folder_whose_documents_were_already_uploaded_learns_their_booking_and_takes_its_photos(s):
+    """Live 5 Dec 2026: 9 of 10 waiting photos waited for good -- their folders' only documents were
+    the same files, byte for byte, as ones the PC had uploaded in the app."""
+    outlet = _tree(s)
+    folder = s.fake.folder("Asha Das-445566", outlet)
+    s.fake.put("Asha Das Doc.pdf", folder, b"%PDF asha docs")
+    _run(s)
+    [doc] = _bulk_files(s)
+    # As it ends when the same file was uploaded in the app first.
+    _exec(s, "UPDATE auditcore.p2_bulk_files SET outcome='EXACT_DUPLICATE', placed_journey_id=:j, journey_id=NULL "
+             "WHERE tenant_id=:t AND file_id=:f", j=s.journey.journey_id, f=doc["file_id"])
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET journey_id=NULL WHERE tenant_id=:t AND drive_folder_id=:f", f=folder)
+    assert drive.settle(s.engine, s.t, open_drive=False)["folders"] == 1
+    [row] = _rows(s, "SELECT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t AND drive_folder_id=:f",
+                  f=folder)
+    assert row["journey_id"] == s.journey.journey_id
+    # A folder that has its booking keeps it.
+    other = _another_journey(s)
+    _exec(s, "UPDATE auditcore.p2_drive_folders SET journey_id=:j WHERE tenant_id=:t AND drive_folder_id=:f",
+          j=other, f=folder)
+    drive.settle(s.engine, s.t, open_drive=False)
+    [row] = _rows(s, "SELECT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t AND drive_folder_id=:f",
+                  f=folder)
+    assert row["journey_id"] == other
+
+
+def _another_journey(s):
+    [customer] = _rows(s, "INSERT INTO auditcore.customers (tenant_id, dealer_id, outlet_id, customer_type_code, "
+                          "display_name) VALUES (:t, :d, :o, 'INDIVIDUAL', 'P2 Customer') RETURNING customer_id",
+                       d=s.journey.dealer_id, o=s.journey.outlet_id)
+    [journey] = _rows(s, "INSERT INTO auditcore.journeys (tenant_id, dealer_id, outlet_id, customer_id, journey_reference) "
+                         "VALUES (:t, :d, :o, :c, 'OTHER-REF') RETURNING journey_id",
+                      d=s.journey.dealer_id, o=s.journey.outlet_id, c=customer["customer_id"])
+    return journey["journey_id"]
