@@ -4,7 +4,7 @@ Reads Railway log files fetched as JSON lines (deploy logs, HTTP logs, network f
 prints counts only: which log events flood after a deploy, which API paths send the most
 bytes, which destinations take the egress. Ids in paths are masked; no message text is printed.
 
-    python tools/one_shot/railway_log_profile.py deploy|http|flow|reason <label> <file.jsonl>
+    python tools/one_shot/railway_log_profile.py deploy|http|flow|flowtime|reason|sizes <label> <file.jsonl>
 """
 from __future__ import annotations
 
@@ -219,5 +219,31 @@ def reason(label: str, path: str) -> None:
               f"first={stamps[0][:19]} last={stamps[-1][:19]}")
         print(f"       {key}")
 
+def sizes(label: str, path: str) -> None:
+    """Per log event: how many lines, and the sum of the byte counts they carry (file_bytes).
+    Also the HTTP statuses and error codes seen, by event. Counts only."""
+    data = [flat(r) for r in rows(path)]
+    print(f"\n===== {label}: {len(data)} lines")
+    count: Counter = Counter()
+    total: Counter = Counter()
+    detail: dict[str, Counter] = defaultdict(Counter)
+    stamps = sorted(str(r.get("timestamp") or "") for r in data if r.get("timestamp"))
+    if stamps:
+        print(f"from {stamps[0][:19]} to {stamps[-1][:19]}")
+    for r in data:
+        key = name(r)
+        count[key] += 1
+        value = r.get("file_bytes")
+        if isinstance(value, (int, float)):
+            total[key] += int(value)
+        for field in ("http_status", "status_code", "error_code", "file_mime", "service_tier", "retryable"):
+            if r.get(field) not in (None, ""):
+                detail[key][f"{field}={str(r.get(field))[:40]}"] += 1
+    for key, n in count.most_common(45):
+        extra = f" file_bytes={total[key] / 1e6:.1f}MB mean={total[key] / n / 1e3:.0f}KB" if total[key] else ""
+        more = ("  [" + ", ".join(f"{k}:{v}" for k, v in detail[key].most_common(6)) + "]") if detail[key] else ""
+        print(f"{n:>7}  {key}{extra}{more}")
+
+
 if __name__ == "__main__":
-    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason}[sys.argv[1]](sys.argv[2], sys.argv[3])
+    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason, "sizes": sizes}[sys.argv[1]](sys.argv[2], sys.argv[3])
