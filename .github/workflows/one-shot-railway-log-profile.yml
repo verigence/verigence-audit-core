@@ -47,21 +47,19 @@ jobs:
           get() { out="$1"; shift; railway logs "$@" --json --lines 5000 >> "/tmp/$out.jsonl" 2>> "/tmp/$out.err" || true; }
           said() { for f in "$@"; do echo "$f: $(wc -l < /tmp/$f.jsonl 2>/dev/null || echo 0) lines; $(sort -u /tmp/$f.err 2>/dev/null | head -c 300)"; done; }
           # 5 Dec: what Document Intelligence logged while it read the evening run of 4 Dec
-          # (19:10-21:10 IST), and the bytes it sent out in the same two hours.
-          for hm in 13:40 13:50 14:00 14:10 14:20 14:30 14:40 14:50 15:00 15:10 15:20 15:30; do
-            h=${hm%:*}; m=${hm#*:}; m2=$((10#$m + 10)); h2=$h; if [ $m2 -ge 60 ]; then m2=0; h2=$((10#$h + 1)); fi
-            until="2026-12-04T$(printf '%02d' $((10#$h2))):$(printf '%02d' $m2):00Z"
-            get di_deploy --service "$DI_WORKER" --since 2026-12-04T${h}:${m}:00Z --until "$until"
-            echo "slice $hm-$until: di deploy lines $(wc -l < /tmp/di_deploy.jsonl 2>/dev/null || echo 0) so far"
+          # (19:10-21:10 IST). One-minute slices, because ten-minute slices hit the 5000-line limit.
+          t=$(date -u -d '2026-12-04T13:40:00Z' +%s); end=$(date -u -d '2026-12-04T15:40:00Z' +%s)
+          while [ "$t" -lt "$end" ]; do
+            a=$(date -u -d "@$t" +%Y-%m-%dT%H:%M:00Z); b=$(date -u -d "@$((t + 60))" +%Y-%m-%dT%H:%M:00Z)
+            before=$(wc -l < /tmp/di_deploy.jsonl 2>/dev/null || echo 0)
+            get di_deploy --service "$DI_WORKER" --since "$a" --until "$b"
+            after=$(wc -l < /tmp/di_deploy.jsonl 2>/dev/null || echo 0)
+            [ $((after - before)) -ge 5000 ] && echo "slice $a hit the limit"
+            t=$((t + 60))
           done
-          for hm in 13:45 14:05 14:25 14:45 15:05 15:25; do
-            h=${hm%:*}; m=${hm#*:}; m2=$(printf '%02d' $((10#$m + 1)))
-            get di_flow --service "$DI_WORKER" --network --since 2026-12-04T${h}:${m}:00Z --until 2026-12-04T${h}:${m2}:00Z
-          done
-          said di_deploy di_flow
+          said di_deploy
       - name: Profile
         if: ${{ !cancelled() }}
         run: |
-          python tools/one_shot/railway_log_profile.py sizes "DI worker v2 log events, 4 Dec 13:40-15:40 UTC" /tmp/di_deploy.jsonl
-          python tools/one_shot/railway_log_profile.py flow "DI worker v2 flows, six one-minute slices in the same two hours" /tmp/di_flow.jsonl
-# rerun: what DI logged against what it sent
+          python tools/one_shot/railway_log_profile.py sizes "DI worker v2 log events, 4 Dec 13:40-15:40 UTC, one-minute slices" /tmp/di_deploy.jsonl
+# rerun: complete lines for the two hours

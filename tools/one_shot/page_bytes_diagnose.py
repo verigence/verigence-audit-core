@@ -258,11 +258,50 @@ def storage_sample(conn) -> None:
                       f"{after / 1e6:.1f} MB ({1 - after / now:.0%} less) over {len(measured)} pages")
 
 
+def refused(conn) -> None:
+    """How often the reading model refuses a request (the page has been sent by then), by day."""
+    ist = "AT TIME ZONE 'Asia/Kolkata'"
+    show(conn, "reading calls by day (IST), outcome and error, last 14 days", f"""
+        SELECT (i.started_at_utc {ist})::date AS day, i.capability, i.outcome, coalesce(i.error_code, '-') AS error,
+               coalesce(i.usage_metrics->>'service_tier', '-') AS tier, count(*) AS n,
+               round(sum(d.file_size_bytes)/1e6) AS mb_of_their_documents
+        FROM docintel.processor_invocations i
+        JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+        JOIN docintel.documents d ON d.tenant_id = r.tenant_id AND d.document_id = r.document_id
+        WHERE i.started_at_utc > now() - interval '14 days' AND i.capability = 'VISION_EXTRACTION'
+        GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5""")
+    show(conn, "reading runs by hour of day (IST), last 4 days: answered and refused", f"""
+        SELECT extract(hour FROM r.started_at_utc {ist})::int AS hour_ist,
+               count(*) FILTER (WHERE r.run_status = 'COMPLETED') AS completed,
+               count(*) FILTER (WHERE r.run_status = 'FAILED' AND r.error_code = 'DOCUMENT_AI_UNAVAILABLE') AS unavailable,
+               count(*) FILTER (WHERE r.run_status = 'FAILED' AND r.error_code <> 'DOCUMENT_AI_UNAVAILABLE') AS failed_other
+        FROM docintel.processing_runs r
+        WHERE r.started_at_utc > now() - interval '4 days'
+        GROUP BY 1 ORDER BY 1""")
+    show(conn, "classification jobs by day (IST), status and error, last 14 days", f"""
+        SELECT (created_at_utc {ist})::date AS day, job_status, coalesce(error_code, '-') AS error,
+               coalesce(usage_metrics->>'service_tier', '-') AS tier, count(*) AS jobs, sum(attempt_no) AS attempts
+        FROM docintel.document_capture_v2_classification_jobs
+        WHERE created_at_utc > now() - interval '14 days'
+        GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4""")
+    show(conn, "documents by day stored (IST) and where their reading ended, last 14 days", f"""
+        SELECT (registered_at_utc {ist})::date AS day, processing_status, coalesce(processing_failure_code, '-') AS failure,
+               count(*) AS documents
+        FROM docintel.documents
+        WHERE registered_at_utc > now() - interval '14 days'
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
+    show(conn, "Audit Core pages by day (IST) and where they ended, last 14 days", f"""
+        SELECT (created_at_utc {ist})::date AS day, unit_kind, queue_status, count(*) AS units,
+               round(avg(attempt_count), 2) AS mean_attempts
+        FROM auditcore.p2_document_queue
+        WHERE created_at_utc > now() - interval '14 days'
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
+
+
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        database(conn)
-        storage_sample(conn)
+        refused(conn)  # 5 Dec, second run: the first two parts are in the first run's log
 
 
 if __name__ == "__main__":
