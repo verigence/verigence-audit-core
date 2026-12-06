@@ -298,10 +298,38 @@ def refused(conn) -> None:
         GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
 
 
+def price(conn) -> None:
+    """What one answered call costs on each tier (the cost Document Intelligence recorded)."""
+    show(conn, "reading: recorded cost of an answered call by tier, last 7 days", """
+        SELECT coalesce(i.usage_metrics->>'service_tier', '-') AS tier, count(*) AS calls,
+               round(avg((i.usage_metrics->>'cost_usd')::numeric), 6) AS mean_usd,
+               round(sum((i.usage_metrics->>'cost_usd')::numeric), 2) AS total_usd,
+               round(avg((i.usage_metrics->>'prompt_tokens')::numeric)) AS mean_in_tokens,
+               round(avg(coalesce((i.usage_metrics->>'response_tokens')::numeric, 0)
+                         + coalesce((i.usage_metrics->>'thinking_tokens')::numeric, 0))) AS mean_out_tokens
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS' AND i.usage_metrics ? 'cost_usd'
+        GROUP BY 1 ORDER BY 1""")
+    show(conn, "classification: recorded cost of an answered call by tier, last 7 days", """
+        SELECT coalesce(usage_metrics->>'service_tier', '-') AS tier, count(*) AS jobs,
+               round(avg((usage_metrics->>'cost_usd')::numeric), 6) AS mean_usd,
+               round(sum((usage_metrics->>'cost_usd')::numeric), 2) AS total_usd,
+               round(avg((usage_metrics->>'prompt_tokens')::numeric)) AS mean_in_tokens
+        FROM docintel.document_capture_v2_classification_jobs
+        WHERE created_at_utc > now() - interval '7 days' AND usage_metrics ? 'cost_usd'
+        GROUP BY 1 ORDER BY 1""")
+    show(conn, "keys kept in a reading call's usage (one recent row)", """
+        SELECT (SELECT string_agg(k, ',') FROM jsonb_object_keys(i.usage_metrics) k) AS keys
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '2 days' AND i.outcome = 'SUCCESS' AND i.usage_metrics IS NOT NULL
+        LIMIT 1""")
+
+
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        refused(conn)  # 5 Dec, second run: the first two parts are in the first run's log
+        price(conn)  # 6 Dec: earlier parts are in earlier runs' logs
 
 
 if __name__ == "__main__":
