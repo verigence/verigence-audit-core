@@ -1833,6 +1833,7 @@ def _ingest_document(engine: Engine, work: WorkItem) -> None:
             content=page_payload,
         )
         response.raise_for_status()
+    logger.info("p2_di_upload_sent", file_bytes=len(page_payload))  # outbound bytes, measured (6 Dec 2026)
 
     v2_client.finalize_document(
         token=token,
