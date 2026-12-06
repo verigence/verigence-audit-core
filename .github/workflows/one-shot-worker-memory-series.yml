@@ -1,0 +1,57 @@
+name: One-shot worker memory series (read-only)
+
+# Read-only: the worker's memory hour by hour, per running copy, beside the work it completed.
+# Numbers only. Never writes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/diagnose-db-cost-0212]
+    paths:
+      - '.github/workflows/one-shot-worker-memory-series.yml'
+      - 'tools/one_shot/worker_memory_series.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-worker-memory-series
+  cancel-in-progress: true
+
+jobs:
+  series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      HOURS: '72'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install 'psycopg[binary]>=3.2,<4'
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Resolve the database connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json >/tmp/audit-vars.json
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          v = json.loads(Path('/tmp/audit-vars.json').read_text())
+          url = v.get('DATABASE_PUBLIC_URL') or v.get('DATABASE_URL') or ''
+          if not url:
+              raise SystemExit('::error::no DATABASE_URL on the service.')
+          print(f'::add-mask::{url}')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write(f'DATABASE_URL={url}\n')
+          PY
+          rm -f /tmp/audit-vars.json
+      - name: Memory by hour and by copy, beside the work done
+        run: python tools/one_shot/worker_memory_series.py
