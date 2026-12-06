@@ -719,7 +719,7 @@ def _upload_to(engine: Engine, tenant_id: str, bulk: dict[str, Any], file: dict[
     """The file, byte for byte, uploaded to the journey (split and read like any upload)."""
     from audit_core.uc03_p2_object_keys import original_key, upload_labels
     from audit_core.uc03_p2_runtime import enqueue_work, record_activity
-    from audit_core.uc03_p2_storage import get_p2_document_storage
+    from audit_core.uc03_p2_storage import copy_stored, get_p2_document_storage
 
     batch_id = uuid5(NAMESPACE_URL, f"verigence:p2-bulk:{file['file_id']}")
     with engine.begin() as connection:
@@ -727,7 +727,9 @@ def _upload_to(engine: Engine, tenant_id: str, bulk: dict[str, Any], file: dict[
         labels = upload_labels(connection, tenant_id=tenant_id, journey_id=journey_id)
     key = original_key(tenant_id, journey_id, batch_id, filename=file["original_filename"], outlet_name=labels[0],
                        pc_name=labels[1], customer_name=labels[2])
-    get_p2_document_storage().put_object(key, payload, content_type=file["content_type"])
+    # the bulk file is already in storage: it is copied there, not uploaded a second time
+    copy_stored(get_p2_document_storage(), str(file["object_key"]), key, content_type=file["content_type"],
+                payload=payload)
     correlation = f"p2-bulk:{file['file_id']}"
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)

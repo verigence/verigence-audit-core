@@ -60,7 +60,11 @@ from audit_core.db import set_tenant_context
 from audit_core.errors import AuditCoreError
 from audit_core.uc03_p2_object_keys import original_key, upload_labels
 from audit_core.uc03_p2_runtime import enqueue_work, record_activity
-from audit_core.uc03_p2_storage import P2DocumentStorageError, get_p2_document_storage
+from audit_core.uc03_p2_storage import (
+    P2DocumentStorageError,
+    copy_stored,
+    get_p2_document_storage,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -273,7 +277,7 @@ def _copy_file(engine: Engine, tenant_id: str, move: Move, journey_id: UUID, pay
     key = original_key(tenant_id, journey_id, batch_id, filename=move.file_name,
                        outlet_name=labels[0], pc_name=labels[1], customer_name=labels[2])
     # Object storage outside any transaction; a retry writes the same key.
-    storage.put_object(key, payload, content_type=move.content_type or "application/pdf")
+    copy_stored(storage, move.object_key, key, content_type=move.content_type or "application/pdf", payload=payload)
     correlation = f"p2-file-move:{move.move_id}"
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)

@@ -177,6 +177,36 @@ def test_the_file_goes_to_a_new_booking_of_its_customer_and_the_source_is_left_a
     assert len(_journeys(journey)) == 2
 
 
+def test_the_moved_file_is_copied_inside_storage_and_not_uploaded_a_second_time(journey):
+    """Hosting cost, 6 Dec 2026: the original is already in storage; its bytes are not sent again."""
+    case = _tapan_taken_out(journey)
+    fid._switch(journey, True)
+    fid._settle(journey)
+    move_id = _plan(journey, case["batch"])
+    copied: list[tuple[str, str]] = []
+    uploaded: list[str] = []
+    put = journey.storage.put_object
+
+    def copy_object(source_key: str, object_key: str, *, content_type: str) -> str:
+        copied.append((source_key, object_key))
+        journey.storage.objects[object_key] = journey.storage.objects[source_key]
+        return hashlib.md5(case["payload"], usedforsecurity=False).hexdigest()
+
+    def put_object(key: str, payload: bytes, *, content_type: str) -> None:
+        uploaded.append(key)
+        put(key, payload, content_type=content_type)
+
+    journey.storage.copy_object = copy_object
+    journey.storage.put_object = put_object
+
+    assert _run(journey, commit=True) == {"DONE": 1}
+    new_key = _sql(journey, "SELECT original_object_key FROM auditcore.p2_upload_batches WHERE tenant_id=:t "
+                            "AND batch_id=:b", b=move.new_batch_id(move_id)).scalar_one()
+    assert copied == [(case["key"], new_key)]
+    assert new_key not in uploaded
+    assert journey.storage.objects[new_key] == case["payload"]
+
+
 def test_a_move_stopped_half_way_carries_on_without_a_second_booking_or_upload(journey, monkeypatch):
     case = _tapan_taken_out(journey)
     fid._switch(journey, True)

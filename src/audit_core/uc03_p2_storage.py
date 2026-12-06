@@ -8,9 +8,16 @@ are required.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import time
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
+
+import structlog
+
+logger = structlog.get_logger(__name__)
 
 
 class P2DocumentStorageError(RuntimeError):
@@ -106,6 +113,23 @@ class P2DocumentStorage:
         except (BotoCoreError, ClientError) as exc:
             raise P2DocumentStorageError(f"Failed to store {object_key}") from exc
 
+    def copy_object(self, source_key: str, object_key: str, *, content_type: str) -> str:
+        """The stored file under a second key, copied inside storage: its bytes do not travel
+        through this service. Returns the copy's ETag as storage reports it ("" when it does not)."""
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        try:
+            response = self._client().copy_object(
+                Bucket=self._settings.bucket,
+                Key=object_key,
+                CopySource={"Bucket": self._settings.bucket, "Key": source_key},
+                ContentType=content_type,
+                MetadataDirective="REPLACE",
+            )
+        except (BotoCoreError, ClientError) as exc:
+            raise P2DocumentStorageError(f"Failed to copy {source_key} to {object_key}") from exc
+        return str((response.get("CopyObjectResult") or {}).get("ETag") or "").strip('"')
+
     def get_object(self, object_key: str) -> bytes:
         from botocore.exceptions import BotoCoreError, ClientError
 
@@ -179,6 +203,43 @@ class P2DocumentStorage:
             )
         except (BotoCoreError, ClientError) as exc:
             raise P2DocumentStorageError(f"Failed to sign read for {object_key}") from exc
+
+
+_copy_warned_at = 0.0
+
+
+def copy_stored(storage: Any, source_key: str, object_key: str, *, content_type: str, payload: bytes) -> bool:
+    """``payload`` is what ``source_key`` holds, and it is wanted under ``object_key`` too.
+
+    Hosting cost, 6 Dec 2026 (product owner: "go"): a file that is already in storage was
+    downloaded and uploaded again to give it a second key (a bulk or Drive file onto its
+    booking, a file moved to another booking, a page carried over from a duplicate booking).
+    Every such upload is paid outbound traffic for bytes storage already holds. The copy is
+    now made inside storage. It is checked: a single-part file's ETag is its MD5, so a copy
+    whose ETag is not the MD5 of ``payload`` is not trusted. Whenever the copy cannot be made
+    or cannot be trusted, the bytes are uploaded as before, so the file is always there
+    afterwards. Returns True when the copy was made inside storage.
+    """
+    global _copy_warned_at
+    copy = getattr(storage, "copy_object", None)
+    if copy is not None and source_key and source_key != object_key:
+        reason = ""
+        try:
+            etag = str(copy(source_key, object_key, content_type=content_type) or "")
+        except P2DocumentStorageError as exc:
+            reason = str(exc.__cause__ or exc)[:200]
+        else:
+            # a multi-part upload's ETag ("...-3") is not an MD5 and proves nothing either way
+            if not etag or "-" in etag or etag.lower() == hashlib.md5(payload, usedforsecurity=False).hexdigest():
+                logger.info("p2_storage_copied_inside", file_bytes=len(payload))  # the bytes not sent again
+                return True
+            reason = "the copy is not the file that was read"
+        now = time.monotonic()
+        if now - _copy_warned_at >= 300:  # said at most every five minutes, never per file
+            _copy_warned_at = now
+            logger.warning("p2_storage_copy_fell_back_to_upload", reason=reason)
+    storage.put_object(object_key, payload, content_type=content_type)
+    return False
 
 
 @lru_cache

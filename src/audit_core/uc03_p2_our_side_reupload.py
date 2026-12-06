@@ -204,7 +204,7 @@ def _send(engine: Engine, tenant_id: str, row: dict[str, Any], *, tag: str, now:
     """The stored original as a new upload of the same booking, split like any upload."""
     from audit_core.uc03_p2_object_keys import ist_day, original_key, upload_labels
     from audit_core.uc03_p2_runtime import enqueue_work, record_activity
-    from audit_core.uc03_p2_storage import get_p2_document_storage
+    from audit_core.uc03_p2_storage import copy_stored, get_p2_document_storage
     from audit_core.uc03_p2_task_producer import sync_processing_failure_tasks
 
     batch_id = new_batch_id(row["batch_id"])
@@ -221,7 +221,7 @@ def _send(engine: Engine, tenant_id: str, row: dict[str, Any], *, tag: str, now:
     key = original_key(tenant_id, journey_id, batch_id, filename=str(row["original_filename"]),
                        outlet_name=labels[0], pc_name=labels[1], customer_name=labels[2], now=now)
     # Object storage outside any transaction; a retry writes the same key.
-    storage.put_object(key, payload, content_type=content_type)
+    copy_stored(storage, str(row["original_object_key"]), key, content_type=content_type, payload=payload)
     correlation = f"p2-our-side-reupload:{row['batch_id']}"
     day = ist_day(now).strftime("%d %b %Y")
     with engine.begin() as connection:
