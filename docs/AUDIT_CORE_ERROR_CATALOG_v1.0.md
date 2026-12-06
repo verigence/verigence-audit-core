@@ -44,6 +44,7 @@ All public API errors use these stable codes. Internal DI/Security/database/prov
 | VAC-SYS-003 | 429 | Too many requests | Rate/concurrency protection triggered. |
 | VAC-NF-000 | 404 | Not found | Generic: a record or route without a specific catalogue code. |
 | VAC-CONFLICT-000 | 409 | Conflict | Generic: unique/foreign-key violation (concurrent change) or plain 409. |
+| VAC-CONFLICT-030 | 409 | Document copy not in use | A value was confirmed or corrected on a copy of a document the Journey no longer uses (replaced by a newer reading, removed, or belonging to another booking); the problem carries `currentDocumentId` when one copy is in use in its place. |
 | VAC-VAL-010 | 405/413/415 | Unsupported request | Method, payload size or content type not accepted. |
 
 ## Error category
