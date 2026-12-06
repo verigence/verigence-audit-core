@@ -61,5 +61,5 @@ jobs:
       - name: Profile
         if: ${{ !cancelled() }}
         run: |
-          python tools/one_shot/railway_log_profile.py sizes "DI worker v2 log events, 4 Dec 13:40-15:40 UTC, one-minute slices" /tmp/di_deploy.jsonl
-# rerun: complete lines for the two hours
+          python tools/one_shot/railway_log_profile.py flexwave "Flex answers and refusals, 4 Dec 13:40-15:40 UTC" /tmp/di_deploy.jsonl
+# rerun: is Flex answering a few minutes after it refused?

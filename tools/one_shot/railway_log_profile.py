@@ -245,5 +245,67 @@ def sizes(label: str, path: str) -> None:
         print(f"{n:>7}  {key}{extra}{more}")
 
 
+def flexwave(label: str, path: str) -> None:
+    """Flex answers and refusals minute by minute, and: after a refusal, how often was Flex
+    answering two to five minutes later? Counts only."""
+    from datetime import datetime
+
+    data = [flat(r) for r in rows(path)]
+    events: list[tuple[float, bool, str]] = []  # (time, answered, kind)
+    for r in data:
+        event = str(r.get("event") or r.get("msg") or "")
+        stamp = str(r.get("timestamp") or "")
+        if not stamp:
+            continue
+        try:
+            at = datetime.fromisoformat(stamp[:19] + "+00:00").timestamp()  # Railway stamps are UTC
+        except ValueError:
+            continue
+        tier = str(r.get("service_tier") or "")
+        if event == "gemini_classification_usage" and tier == "FLEX":
+            events.append((at, True, "classify"))
+        elif event == "gemini_classification_http_error" and tier == "FLEX" and str(r.get("http_status")) == "503":
+            events.append((at, False, "classify"))
+        elif event == "gemini_api_error" and str(r.get("http_status")) == "503":
+            events.append((at, False, "read"))
+        elif event == "gemini_response" and str(r.get("http_status")) == "200":
+            events.append((at, True, "read-any-tier"))
+    events.sort()
+    print(f"\n===== {label}: {len(events)} Flex outcomes found in {len(data)} lines")
+    if not events:
+        return
+    start = events[0][0]
+    per: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for at, ok, kind in events:
+        slot = per[int((at - start) // 300)]
+        if kind == "classify":
+            slot[0 if ok else 1] += 1
+        elif kind == "read":
+            slot[3] += 1
+        else:
+            slot[2] += 1
+    print("five-minute slot: classification on Flex answered/refused | reading answered (any tier)/refused 503")
+    for slot in sorted(per):
+        a, b, c, d = per[slot]
+        print(f"  +{slot * 5:>3} min  classify {a:>3}/{b:<3}  read {c:>3}/{d:<3}")
+    flex = [(at, ok) for at, ok, kind in events if kind == "classify"]
+    for low, high in ((30, 120), (120, 300), (300, 600)):
+        later_ok = later_all = refusals_with_later = 0
+        for at, ok in flex:
+            if ok:
+                continue
+            window = [o for t, o in flex if at + low <= t < at + high]
+            if window:
+                refusals_with_later += 1
+                later_all += len(window)
+                later_ok += sum(window)
+        if later_all:
+            print(f"after a Flex refusal (classification), Flex requests {low}-{high}s later: "
+                  f"{later_ok}/{later_all} answered ({later_ok / later_all:.0%}); refusals with any such request: "
+                  f"{refusals_with_later}")
+    total_ok = sum(1 for _, ok in flex if ok)
+    print(f"overall Flex classification: {total_ok}/{len(flex)} answered ({total_ok / max(1, len(flex)):.0%})")
+
+
 if __name__ == "__main__":
-    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason, "sizes": sizes}[sys.argv[1]](sys.argv[2], sys.argv[3])
+    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason, "sizes": sizes, "flexwave": flexwave}[sys.argv[1]](sys.argv[2], sys.argv[3])
