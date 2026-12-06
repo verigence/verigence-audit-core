@@ -115,7 +115,7 @@ def _copy_unit(engine: Engine, tenant_id: str, keep: dict[str, Any], copy: dict[
                *, tag: str, now: datetime, why: str | None = None) -> UUID:
     from audit_core.uc03_p2_object_keys import original_key, upload_labels
     from audit_core.uc03_p2_runtime import enqueue_work, record_activity
-    from audit_core.uc03_p2_storage import get_p2_document_storage
+    from audit_core.uc03_p2_storage import copy_stored, get_p2_document_storage
 
     batch_id = new_batch_id(unit["queue_id"], keep["journey_id"])
     storage = get_p2_document_storage()
@@ -135,7 +135,7 @@ def _copy_unit(engine: Engine, tenant_id: str, keep: dict[str, Any], copy: dict[
     key = original_key(tenant_id, keep["journey_id"], batch_id, filename=filename, outlet_name=labels[0],
                        pc_name=labels[1], customer_name=labels[2], now=now)
     # Object storage outside any transaction; a retry writes the same key.
-    storage.put_object(key, payload, content_type=content_type)
+    copy_stored(storage, str(unit["page_object_key"]), key, content_type=content_type, payload=payload)
     correlation = f"p2-duplicate-merge:{unit['queue_id']}"
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
@@ -235,7 +235,7 @@ def _move_unit(engine: Engine, tenant_id: str, keep: dict[str, Any], copy: dict[
     from audit_core.uc03_document_capture_v2 import get_di_capture_v2_client
     from audit_core.uc03_p2_object_keys import original_key, upload_labels
     from audit_core.uc03_p2_runtime import enqueue_work, record_activity
-    from audit_core.uc03_p2_storage import get_p2_document_storage
+    from audit_core.uc03_p2_storage import copy_stored, get_p2_document_storage
 
     batch_id = new_batch_id(unit["queue_id"], keep["journey_id"])
     with engine.begin() as connection:
@@ -293,7 +293,8 @@ def _move_unit(engine: Engine, tenant_id: str, keep: dict[str, Any], copy: dict[
         labels = upload_labels(connection, tenant_id=tenant_id, journey_id=keep["journey_id"])
     key = original_key(tenant_id, keep["journey_id"], batch_id, filename=filename, outlet_name=labels[0],
                        pc_name=labels[1], customer_name=labels[2], now=now)
-    storage.put_object(key, payload, content_type=content_type)  # outside any transaction; same key on a retry
+    # outside any transaction; same key on a retry
+    copy_stored(storage, str(source["page_object_key"]), key, content_type=content_type, payload=payload)
     correlation = f"p2-duplicate-merge:{unit['queue_id']}"
     uploader = str(keep["created_by_actor_id"])
     numbers = list(range(1, len(pages) + 1))
