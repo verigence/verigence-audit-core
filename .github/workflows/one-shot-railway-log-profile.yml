@@ -66,4 +66,4 @@ jobs:
         run: |
           python tools/one_shot/railway_log_profile.py memory "worker since 10:30 IST, 6 Dec" /tmp/worker_deploy.jsonl
           python tools/one_shot/railway_log_profile.py memory "API since 10:30 IST, 6 Dec" /tmp/api_deploy.jsonl
-# run 1: first releases after the deploy
+# run 2: evening of 6 Dec
