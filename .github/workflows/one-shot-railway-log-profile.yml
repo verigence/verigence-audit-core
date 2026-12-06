@@ -46,20 +46,24 @@ jobs:
           # at most 5000 lines a call: fetch in slices and append
           get() { out="$1"; shift; railway logs "$@" --json --lines 5000 >> "/tmp/$out.jsonl" 2>> "/tmp/$out.err" || true; }
           said() { for f in "$@"; do echo "$f: $(wc -l < /tmp/$f.jsonl 2>/dev/null || echo 0) lines; $(sort -u /tmp/$f.err 2>/dev/null | head -c 300)"; done; }
-          # 5 Dec: what Document Intelligence logged while it read the evening run of 4 Dec
-          # (19:10-21:10 IST). One-minute slices, because ten-minute slices hit the 5000-line limit.
-          t=$(date -u -d '2026-12-04T13:40:00Z' +%s); end=$(date -u -d '2026-12-04T15:40:00Z' +%s)
+          # 6 Dec: after the memory release went live (13:50 IST): what the worker and the API
+          # logged since the morning's deploys. Twenty-minute slices.
+          t=$(date -u -d '2026-12-06T05:00:00Z' +%s); end=$(date -u +%s)
           while [ "$t" -lt "$end" ]; do
-            a=$(date -u -d "@$t" +%Y-%m-%dT%H:%M:00Z); b=$(date -u -d "@$((t + 60))" +%Y-%m-%dT%H:%M:00Z)
-            before=$(wc -l < /tmp/di_deploy.jsonl 2>/dev/null || echo 0)
-            get di_deploy --service "$DI_WORKER" --since "$a" --until "$b"
-            after=$(wc -l < /tmp/di_deploy.jsonl 2>/dev/null || echo 0)
-            [ $((after - before)) -ge 5000 ] && echo "slice $a hit the limit"
-            t=$((t + 60))
+            a=$(date -u -d "@$t" +%Y-%m-%dT%H:%M:00Z); b=$(date -u -d "@$((t + 1200))" +%Y-%m-%dT%H:%M:00Z)
+            for pair in "worker_deploy:$WORKER" "api_deploy:$API"; do
+              out=${pair%%:*}; service=${pair#*:}
+              before=$(wc -l < /tmp/$out.jsonl 2>/dev/null || echo 0)
+              get "$out" --service "$service" --since "$a" --until "$b"
+              after=$(wc -l < /tmp/$out.jsonl 2>/dev/null || echo 0)
+              [ $((after - before)) -ge 5000 ] && echo "$out slice $a hit the limit"
+            done
+            t=$((t + 1200))
           done
-          said di_deploy
+          said worker_deploy api_deploy
       - name: Profile
         if: ${{ !cancelled() }}
         run: |
-          python tools/one_shot/railway_log_profile.py flexwave "Flex answers and refusals, 4 Dec 13:40-15:40 UTC" /tmp/di_deploy.jsonl
-# rerun: is Flex answering a few minutes after it refused?
+          python tools/one_shot/railway_log_profile.py memory "worker since 10:30 IST, 6 Dec" /tmp/worker_deploy.jsonl
+          python tools/one_shot/railway_log_profile.py memory "API since 10:30 IST, 6 Dec" /tmp/api_deploy.jsonl
+# run 1: first releases after the deploy

@@ -307,5 +307,35 @@ def flexwave(label: str, path: str) -> None:
     print(f"overall Flex classification: {total_ok}/{len(flex)} answered ({total_ok / max(1, len(flex)):.0%})")
 
 
+def memory(label: str, path: str) -> None:
+    """Each memory release as logged (what was held before and after, what is in use), and the
+    bytes uploaded and copied, by kind. Numbers only."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    data = [flat(r) for r in rows(path)]
+    print(f"\n===== {label}: {len(data)} lines")
+    count: Counter = Counter()
+    total: Counter = Counter()
+    for r in sorted(data, key=lambda r: str(r.get("timestamp") or "")):
+        event = str(r.get("event") or "")
+        if event in ("memory_released", "memory_release_off", "memory_release_failed", "p2_worker_started"):
+            stamp = str(r.get("timestamp") or "")
+            try:
+                at = datetime.fromisoformat(stamp[:19] + "+00:00").astimezone(ist).strftime("%d %H:%M")
+            except ValueError:
+                at = stamp[:16]
+            print(f"  {at} IST  {event}  " + "  ".join(
+                f"{k}={r.get(k)}" for k in ("reason", "held_before_mb", "held_after_mb", "in_use_mb", "took_ms",
+                                            "supported", "seconds", "concurrency") if r.get(k) is not None))
+        if event.startswith("p2_storage_") or event == "p2_di_upload_sent":
+            key = event + (f" kind={r.get('kind')}" if r.get("kind") else "")
+            count[key] += 1
+            if isinstance(r.get("file_bytes"), (int, float)):
+                total[key] += int(r["file_bytes"])
+    for key, n in count.most_common():
+        print(f"{n:>7}  {key}  {total[key] / 1e6:.1f} MB")
+
+
 if __name__ == "__main__":
-    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason, "sizes": sizes, "flexwave": flexwave}[sys.argv[1]](sys.argv[2], sys.argv[3])
+    {"deploy": deploy, "http": http, "flow": flow, "flowtime": flowtime, "reason": reason, "sizes": sizes, "flexwave": flexwave, "memory": memory}[sys.argv[1]](sys.argv[2], sys.argv[3])
