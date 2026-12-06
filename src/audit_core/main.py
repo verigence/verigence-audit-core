@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 from contextlib import asynccontextmanager
 
 import anyio.to_thread
@@ -7,7 +8,7 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 
-from audit_core import mahindra_masters, role_mappings, system_switch
+from audit_core import mahindra_masters, memory_release, role_mappings, system_switch
 from audit_core.activity_settings import admin_router as activity_settings_admin_router
 from audit_core.config import load_settings
 from audit_core.contract_guards import install_contract_guards
@@ -270,6 +271,10 @@ async def _lifespan(_: FastAPI):
     warm_runtime_dependencies()
     # Whether Verigence is shut is Security's to say (the System shutdown tab), once a minute.
     system_switch.start()
+    # Memory a request has finished with goes back to the machine (hosting cost, 6 Dec 2026):
+    # this service held 0.41 GB through the night of 5 Dec against 0.2 GB after a restart.
+    memory_stop = threading.Event()
+    memory_release.start(memory_stop)
     sweep_interval = float(
         os.environ.get(
             "STALE_WORKER_TASK_SWEEP_INTERVAL_SECONDS",
@@ -296,6 +301,7 @@ async def _lifespan(_: FastAPI):
     try:
         yield
     finally:
+        memory_stop.set()
         heartbeat_task.cancel()
         try:
             await asyncio.wait_for(heartbeat_task, timeout=10)
