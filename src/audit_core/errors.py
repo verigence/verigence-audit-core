@@ -124,6 +124,20 @@ class ConflictError(AuditCoreError):
         super().__init__(error_code, 409, title, detail)
 
 
+class DocumentNotInUseError(ConflictError):
+    """A value was confirmed or corrected on a copy of a document that the
+    Journey no longer uses: replaced by a newer reading, removed from the
+    Journey, or found to belong to another booking. Its values are not the
+    Journey's, so nothing on it can change them. The problem carries
+    ``currentDocumentId`` when one copy is in use in its place (2026-12-06:
+    a booking date corrected on a replaced booking docket page failed late
+    with VAC-VAL-003 "The selected evidence is not linked to this Booking")."""
+
+    def __init__(self, *, detail: str, current_document_id: str | None = None) -> None:
+        super().__init__(error_code="VAC-CONFLICT-030", title="Document copy not in use", detail=detail)
+        self.extensions = {"currentDocumentId": current_document_id} if current_document_id else {}
+
+
 class DependencyUnavailableError(AuditCoreError):
     def __init__(self, *, detail: str) -> None:
         super().__init__(

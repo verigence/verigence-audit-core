@@ -19,7 +19,7 @@ from sqlalchemy import Connection, Engine, text
 from audit_core.db import set_tenant_context
 from audit_core.dependencies import get_connection, get_engine, get_human_principal
 from audit_core.di_client import DiClient, DiClientError
-from audit_core.errors import DependencyUnavailableError, DocumentReplacedError
+from audit_core.errors import DependencyUnavailableError, DocumentNotInUseError, DocumentReplacedError
 from audit_core.security import HumanPrincipal
 from audit_core.security_authorization import (
     SecurityAuthorizationClient,
@@ -130,6 +130,49 @@ def current_copy_of(
     ).scalars().all()
     distinct = {str(value) for value in active if value is not None}
     return distinct.pop() if len(distinct) == 1 else None
+
+
+_NOT_IN_USE_DETAIL = {
+    "REPLACED": "This copy was replaced by a newer reading of the same document, so its values are not used. "
+                "Check or correct the values on the current copy.",
+    "REMOVED": "This page was removed from this booking, so its values are not used and cannot be confirmed "
+               "or corrected.",
+    "OTHER_BOOKING": "This page belongs to another booking, so its values are not used here and cannot be "
+                     "confirmed or corrected.",
+}
+
+
+def copy_in_use(
+    connection: Connection, *, tenant_id: str, journey_id: UUID, document_id: UUID,
+) -> dict[str, Any]:
+    """Whether the Journey uses this copy of a document, judged by its
+    evidence -- the one state every replace, removal, move to another booking
+    and restore of an earlier copy keeps (the capture row is not: on
+    2026-12-06 about 4,000 copies of Mahindra Orissa were replaced, removed
+    or moved while their capture rows still read CLASSIFIED, so the editor
+    offered their values for review and a correction then failed with
+    VAC-VAL-003). A copy with no evidence yet (a page still being read) is in
+    use. Returns {"inUse", "reason", "detail", "currentDocumentId"}."""
+    statuses = set(connection.execute(
+        text("SELECT DISTINCT association_status FROM auditcore.evidence "
+             "WHERE tenant_id=:t AND journey_id=:j AND di_document_id=:d"),
+        {"t": tenant_id, "j": journey_id, "d": document_id},
+    ).scalars().all())
+    if not statuses or "ACTIVE" in statuses:
+        return {"inUse": True, "reason": None, "detail": None, "currentDocumentId": None}
+    reason = ("REPLACED" if "SUPERSEDED" in statuses
+              else "OTHER_BOOKING" if "FOREIGN" in statuses else "REMOVED")
+    current = (current_copy_of(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
+               if reason == "REPLACED" else None)
+    return {"inUse": False, "reason": reason, "detail": _NOT_IN_USE_DETAIL[reason], "currentDocumentId": current}
+
+
+def require_copy_in_use(connection: Connection, *, tenant_id: str, journey_id: UUID, document_id: UUID) -> None:
+    """Refuse, before anything is written, a confirmation or correction on a
+    copy the Journey no longer uses, naming the copy in use when there is one."""
+    state = copy_in_use(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
+    if not state["inUse"]:
+        raise DocumentNotInUseError(detail=state["detail"], current_document_id=state["currentDocumentId"])
 
 
 def _document_context(
@@ -422,6 +465,7 @@ def get_p2_document_review(
             journey_id=journey_id,
             document_id=document_id,
         )
+        in_use = copy_in_use(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
         durable = _durable_fields(
             connection,
             tenant_id=tenant_id,
@@ -543,7 +587,8 @@ def get_p2_document_review(
     # review, and "Looks right" or a correction has nothing to change (product
     # owner 2026-10-27: a UPI screenshot asked for a date check that then failed
     # with "The extracted field changed").
-    values_used = bool(durable) or str(context.get("queue_status") or "").upper() != "SUPPORTING"
+    values_used = in_use["inUse"] and (
+        bool(durable) or str(context.get("queue_status") or "").upper() != "SUPPORTING")
     document_values = {str(item["fieldKey"]): item.get("effectiveValue") for item in fields}
     for item in fields:
         reviewed = bool(item.get("reviewedAtUtc")) or bool(item.get("isModified")) or not values_used
@@ -629,6 +674,12 @@ def get_p2_document_review(
         "contentAvailable": di_document is not None,
         "diReadError": di_error,
         "valuesUsed": values_used,
+        # A copy replaced, removed or moved to another booking opens read-only, saying why and
+        # naming the copy in use, instead of asking for a review it cannot take (2026-12-06).
+        "copyInUse": in_use["inUse"],
+        "notInUseReason": in_use["reason"],
+        "notInUseDetail": in_use["detail"],
+        "currentDocumentId": in_use["currentDocumentId"],
         "fields": fields,
         "correctionHistory": correction_history,
         "relatedTasks": related_tasks,
@@ -910,6 +961,7 @@ def confirm_p2_document_field(
         permission_keys=_FIELD_UPDATE_PERMISSIONS,
     )
     _document_context(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
+    require_copy_in_use(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
     if _pending_for(
         _pending_corrections(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id),
         field_key=field_key, canonical_field_id=command.canonicalFieldId,
@@ -1001,6 +1053,7 @@ def apply_p2_field_correction(
         journey_id=journey_id,
         document_id=document_id,
     )
+    require_copy_in_use(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
     # Every stored copy of the value, the one last touched first. The table keeps a value per
     # stage, and a page whose stage changed after it was read has its value under the old stage
     # (and, read again, under both).
@@ -1282,6 +1335,7 @@ def change_p2_document_line_item(
         permission_keys=_FIELD_UPDATE_PERMISSIONS,
     )
     context = _document_context(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
+    require_copy_in_use(connection, tenant_id=tenant_id, journey_id=journey_id, document_id=document_id)
     field = connection.execute(
         text(
             """
