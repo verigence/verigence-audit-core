@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -208,13 +209,21 @@ class P2DocumentStorage:
             raise P2DocumentStorageError(f"Failed to sign read for {object_key}") from exc
 
 
+_ID_LIKE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24,}|\d+")
+
+
 def stored_kind(object_key: str) -> str:
     """What a stored file is, read from where its key puts it: an uploaded original, a split
     page, a merged document, or the name of the top folder for anything else."""
     for marker, kind in (("/original/", "original"), ("/pages/", "page"), ("/groups/", "group")):
         if marker in object_key:
             return kind
-    return object_key.split("/", 1)[0][:40] or "other"
+    # Some keys start with the Project's id (vehicle photos, price masters): the folder after
+    # it says what the file is. An id is never used as the label.
+    for folder in object_key.split("/")[:-1]:
+        if folder and not _ID_LIKE.fullmatch(folder):
+            return folder[:40]
+    return "other"
 
 
 _copy_warned_at = 0.0
