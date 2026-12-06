@@ -11,6 +11,7 @@ from audit_core.uc03_p2_storage import (
     P2DocumentStorageError,
     P2DocumentStorageSettings,
     copy_stored,
+    stored_kind,
 )
 
 PAYLOAD = b"%PDF-1.4 the same bytes"
@@ -155,3 +156,22 @@ def test_a_copy_storage_refuses_ends_as_an_upload_through_the_adapter(monkeypatc
                         lambda self, key, data, *, content_type: uploaded.append(key))
     assert copy_stored(storage, "a", "b", content_type="application/pdf", payload=PAYLOAD) is False
     assert uploaded == ["b"]
+
+
+def test_an_upload_is_logged_by_what_it_is_and_its_size_never_by_its_key(monkeypatch):
+    class Client:
+        def put_object(self, **kwargs):
+            return {}
+
+    said: list[dict] = []
+    monkeypatch.setattr(storage_module.logger, "info", lambda event, **fields: said.append({"event": event, **fields}))
+    storage = _real(Client(), monkeypatch)
+    storage.put_object("p2-documents/t/j/b/pages/0001-abc.pdf", b"12345", content_type="application/pdf")
+    assert said == [{"event": "p2_storage_put", "kind": "page", "file_bytes": 5}]
+
+
+def test_what_a_stored_file_is_is_read_from_its_key():
+    assert stored_kind("p2-documents/t/outlet/day/j/b/original/a__b__c.pdf") == "original"
+    assert stored_kind("p2-documents/t/j/b/pages/0001-abc.pdf") == "page"
+    assert stored_kind("p2-documents/t/j/b/groups/pan-abc.pdf") == "group"
+    assert stored_kind("p2-bulk/t/x/file.pdf") == "p2-bulk"

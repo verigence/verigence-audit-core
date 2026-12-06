@@ -112,6 +112,9 @@ class P2DocumentStorage:
             )
         except (BotoCoreError, ClientError) as exc:
             raise P2DocumentStorageError(f"Failed to store {object_key}") from exc
+        # Hosting cost, 6 Dec 2026: every upload is paid outbound traffic, and half of the worker's
+        # could not be attributed. One line an upload, by what was uploaded; never the key itself.
+        logger.info("p2_storage_put", kind=stored_kind(object_key), file_bytes=len(data))
 
     def copy_object(self, source_key: str, object_key: str, *, content_type: str) -> str:
         """The stored file under a second key, copied inside storage: its bytes do not travel
@@ -203,6 +206,15 @@ class P2DocumentStorage:
             )
         except (BotoCoreError, ClientError) as exc:
             raise P2DocumentStorageError(f"Failed to sign read for {object_key}") from exc
+
+
+def stored_kind(object_key: str) -> str:
+    """What a stored file is, read from where its key puts it: an uploaded original, a split
+    page, a merged document, or the name of the top folder for anything else."""
+    for marker, kind in (("/original/", "original"), ("/pages/", "page"), ("/groups/", "group")):
+        if marker in object_key:
+            return kind
+    return object_key.split("/", 1)[0][:40] or "other"
 
 
 _copy_warned_at = 0.0
