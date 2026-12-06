@@ -175,3 +175,11 @@ def test_what_a_stored_file_is_is_read_from_its_key():
     assert stored_kind("p2-documents/t/j/b/pages/0001-abc.pdf") == "page"
     assert stored_kind("p2-documents/t/j/b/groups/pan-abc.pdf") == "group"
     assert stored_kind("p2-bulk/t/x/file.pdf") == "p2-bulk"
+
+
+def test_a_project_id_at_the_front_of_a_key_is_never_the_label():
+    tenant = "afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572"
+    assert stored_kind(f"{tenant}/p2-vehicle-photos/1b4e28ba-2fa1-11d2-883f-0016d3cca427/abc.jpg") == "p2-vehicle-photos"
+    assert stored_kind(f"{tenant}/oem-masters/MAHINDRA/2026-12/file.xlsx") == "oem-masters"
+    assert stored_kind(f"{tenant}/file.bin") == "other"
+    assert stored_kind("file.bin") == "other"
