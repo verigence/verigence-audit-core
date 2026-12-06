@@ -9,7 +9,14 @@ import json
 
 import pytest
 from conftest import delete_tenant_data
-from p2_support import add_evidence, add_extracted_field, add_page, add_ready_document, create_p2_journey, database_engine
+from p2_support import (
+    add_evidence,
+    add_extracted_field,
+    add_page,
+    add_ready_document,
+    create_p2_journey,
+    database_engine,
+)
 from sqlalchemy import text
 
 from audit_core.db import set_tenant_context

@@ -19,7 +19,11 @@ from sqlalchemy import Connection, Engine, text
 from audit_core.db import set_tenant_context
 from audit_core.dependencies import get_connection, get_engine, get_human_principal
 from audit_core.di_client import DiClient, DiClientError
-from audit_core.errors import DependencyUnavailableError, DocumentNotInUseError, DocumentReplacedError
+from audit_core.errors import (
+    DependencyUnavailableError,
+    DocumentNotInUseError,
+    DocumentReplacedError,
+)
 from audit_core.security import HumanPrincipal
 from audit_core.security_authorization import (
     SecurityAuthorizationClient,
