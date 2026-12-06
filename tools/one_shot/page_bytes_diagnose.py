@@ -326,10 +326,43 @@ def price(conn) -> None:
         LIMIT 1""")
 
 
+def standard_price(conn) -> None:
+    """Which readings are paid at the Standard price, and why (run type, the upload's own tier)."""
+    ist = "AT TIME ZONE 'Asia/Kolkata'"
+    show(conn, "answered readings by tier, run type and the upload's tier, last 7 days", """
+        SELECT coalesce(i.usage_metrics->>'service_tier', '-') AS paid_tier, r.run_type,
+               coalesce(u.gemini_tier, '(not a capture upload)') AS upload_tier,
+               coalesce(u.classification_mode, '-') AS mode, count(*) AS readings,
+               round(sum((i.usage_metrics->>'cost_usd')::numeric), 2) AS usd,
+               round(avg((i.usage_metrics->>'cost_usd')::numeric), 5) AS mean_usd
+        FROM docintel.processor_invocations i
+        JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+        LEFT JOIN docintel.document_capture_v2_uploads u ON u.tenant_id = r.tenant_id AND u.document_id = r.document_id
+        WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS'
+        GROUP BY 1, 2, 3, 4 ORDER BY 6 DESC NULLS LAST""")
+    show(conn, f"Standard-price readings by day (IST): after a refusal on that document, or not", f"""
+        SELECT (i.started_at_utc {ist})::date AS day, r.run_type,
+               EXISTS (SELECT 1 FROM docintel.processing_runs p WHERE p.tenant_id = r.tenant_id
+                         AND p.document_id = r.document_id AND p.run_status = 'FAILED'
+                         AND p.error_code = 'DOCUMENT_AI_UNAVAILABLE' AND p.started_at_utc < r.started_at_utc)
+                 AS after_a_refusal,
+               count(*) AS readings, round(sum((i.usage_metrics->>'cost_usd')::numeric), 2) AS usd
+        FROM docintel.processor_invocations i
+        JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+        WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS' AND i.usage_metrics->>'service_tier' = 'STANDARD'
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
+    show(conn, "uploads by the tier they asked for, last 7 days", """
+        SELECT coalesce(gemini_tier, '-') AS upload_tier, coalesce(classification_mode, '-') AS mode, count(*) AS uploads
+        FROM docintel.document_capture_v2_uploads
+        WHERE created_at_utc > now() - interval '7 days' GROUP BY 1, 2 ORDER BY 3 DESC""")
+
+
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        price(conn)  # 6 Dec: earlier parts are in earlier runs' logs
+        standard_price(conn)  # 6 Dec: earlier parts are in earlier runs' logs
 
 
 if __name__ == "__main__":
