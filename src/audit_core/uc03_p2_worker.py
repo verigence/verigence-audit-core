@@ -6298,6 +6298,9 @@ def _drive_every(engine: Engine) -> None:
 
 def main() -> None:
     _configure_worker_observability()
+    # Before any work thread exists: they share two allocator arenas instead of one each, so
+    # memory they free can be handed back (hosting cost, 7 Dec 2026).
+    memory_release.limit_arenas()
     engine = get_engine()
     threading.Thread(target=refresh_journey_dates, args=(engine,), name="journey-dates", daemon=True).start()
     diag_reports = [r.strip() for r in os.environ.get("AUDIT_CORE_DIAG_REPORTS", "").split(",") if r.strip()]

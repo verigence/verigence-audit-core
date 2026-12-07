@@ -251,6 +251,9 @@ _CORS_EXPOSE_HEADERS = ["ETag", "X-Correlation-ID", "X-Trace-ID"]
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
+    # Before the request threads exist: they share two allocator arenas instead of taking one
+    # each, so memory they free can be handed back (hosting cost, 7 Dec 2026).
+    memory_release.limit_arenas()
     # PR #278 doubled the SQLAlchemy pool (5+10 -> 10+20 = 30 connections)
     # to fix a reported 17.1s-observed/6.2s-internal Journey overview gap,
     # attributed at the time to queueing for a DB connection. A repeat
@@ -274,7 +277,7 @@ async def _lifespan(_: FastAPI):
     # Memory a request has finished with goes back to the machine (hosting cost, 6 Dec 2026):
     # this service held 0.41 GB through the night of 5 Dec against 0.2 GB after a restart.
     memory_stop = threading.Event()
-    memory_release.start(memory_stop)
+    memory_release.start(memory_stop, collect=False)  # no full collection where requests are served
     sweep_interval = float(
         os.environ.get(
             "STALE_WORKER_TASK_SWEEP_INTERVAL_SECONDS",

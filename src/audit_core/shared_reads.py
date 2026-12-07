@@ -57,14 +57,17 @@ def shared[T](key: Hashable, compute: Callable[[], T], *, seconds: float | None 
                 return held[1]  # type: ignore[return-value]
         value = compute()  # an error is the caller's: nothing is kept, the next caller reads again
         with _lock:
-            _entries[key] = (time.monotonic() + keep, value)
+            now = time.monotonic()
+            # What has run out is dropped at every store, not only when the table is full: an
+            # answer kept for 60 seconds was otherwise held until 512 others had been stored,
+            # for hours on a key nobody asked again (7 Dec 2026: the API's memory climbed all
+            # day; a read kept per person and per date range is exactly such a key).
+            for old in [k for k, (until, _) in _entries.items() if until <= now]:
+                del _entries[old]
+            _entries[key] = (now + keep, value)
             _in_flight.pop(key, None)
-            if len(_entries) > _MAX_ENTRIES:
-                now = time.monotonic()
-                for old in [k for k, (until, _) in _entries.items() if until <= now]:
-                    del _entries[old]
-                while len(_entries) > _MAX_ENTRIES:
-                    del _entries[min(_entries, key=lambda k: _entries[k][0])]
+            while len(_entries) > _MAX_ENTRIES:
+                del _entries[min(_entries, key=lambda k: _entries[k][0])]
         return value
 
 

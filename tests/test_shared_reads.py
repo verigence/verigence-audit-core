@@ -204,3 +204,28 @@ def test_the_worker_reads_the_live_projects_once_a_minute(monkeypatch) -> None:
         assert worker._claim_free_slots(object(), 4) == []
     assert len(reads) == 1
     assert sorted(set(looked)) == ["p1", "p2", "p3"] and len(looked) == 60  # every Project, every look
+
+
+def test_an_answer_that_has_run_out_is_dropped_at_the_next_store_not_kept_for_hours(monkeypatch) -> None:
+    """7 Dec 2026: an answer kept for 60 seconds stayed in memory until 512 others had been
+    stored, for hours on a key nobody asked again (a read kept per person and date range)."""
+    clock = _Clock()
+    monkeypatch.setattr(shared_reads.time, "monotonic", clock.monotonic)
+    monkeypatch.setenv("SHARED_READ_SECONDS", "60")
+    for person in range(5):
+        shared(("summary", "project-1", person), lambda: ["row"] * 1000)
+    assert len(shared_reads._entries) == 5
+    clock.now += 61
+    shared(("summary", "project-1", "someone else"), lambda: ["row"])
+    assert list(shared_reads._entries) == [("summary", "project-1", "someone else")]
+
+
+def test_an_answer_still_within_its_minute_is_kept_when_another_is_stored(monkeypatch) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(shared_reads.time, "monotonic", clock.monotonic)
+    monkeypatch.setenv("SHARED_READ_SECONDS", "60")
+    calls, compute = _counted(lambda: ["row"])
+    shared("a", compute)
+    clock.now += 30
+    shared("b", lambda: ["other"])
+    assert shared("a", compute) == ["row"] and len(calls) == 1
