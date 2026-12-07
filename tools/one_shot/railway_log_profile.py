@@ -308,8 +308,8 @@ def flexwave(label: str, path: str) -> None:
 
 
 def memory(label: str, path: str) -> None:
-    """Each memory release as logged (what was held before and after, what is in use), and the
-    bytes uploaded and copied, by kind. Numbers only."""
+    """Memory releases as logged, hour by hour (what was held before and after, what is in
+    use), and the bytes uploaded and copied, by kind. Numbers only."""
     from datetime import datetime, timedelta, timezone
 
     ist = timezone(timedelta(hours=5, minutes=30))
@@ -317,22 +317,46 @@ def memory(label: str, path: str) -> None:
     print(f"\n===== {label}: {len(data)} lines")
     count: Counter = Counter()
     total: Counter = Counter()
+    hours: dict[str, list[dict]] = defaultdict(list)
     for r in sorted(data, key=lambda r: str(r.get("timestamp") or "")):
         event = str(r.get("event") or "")
-        if event in ("memory_released", "memory_release_off", "memory_release_failed", "p2_worker_started"):
-            stamp = str(r.get("timestamp") or "")
-            try:
-                at = datetime.fromisoformat(stamp[:19] + "+00:00").astimezone(ist).strftime("%d %H:%M")
-            except ValueError:
-                at = stamp[:16]
-            print(f"  {at} IST  {event}  " + "  ".join(
-                f"{k}={r.get(k)}" for k in ("reason", "held_before_mb", "held_after_mb", "in_use_mb", "took_ms",
-                                            "supported", "seconds", "concurrency") if r.get(k) is not None))
+        stamp = str(r.get("timestamp") or "")
+        try:
+            at = datetime.fromisoformat(stamp[:19] + "+00:00").astimezone(ist)
+        except ValueError:
+            continue
+        if event in ("memory_release_off", "memory_release_failed", "p2_worker_started"):
+            print(f"  {at:%d %H:%M} IST  {event}")
+        if event == "memory_released":
+            hours[f"{at:%d %H}"].append(r)
         if event.startswith("p2_storage_") or event == "p2_di_upload_sent":
             key = event + (f" kind={r.get('kind')}" if r.get("kind") else "")
             count[key] += 1
             if isinstance(r.get("file_bytes"), (int, float)):
                 total[key] += int(r["file_bytes"])
+
+    def num(row: dict, key: str) -> float:
+        try:
+            return float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    if hours:
+        print("hour(IST) | releases | held before: max | held after: min..max | returned in all MB | in use: min..max | slowest ms")
+    for hour in sorted(hours):
+        got = hours[hour]
+        before = [num(r, "held_before_mb") for r in got]
+        after = [num(r, "held_after_mb") for r in got]
+        used = [num(r, "in_use_mb") for r in got]
+        print(f"{hour} | {len(got):>3} | {max(before):>6.0f} | {min(after):>5.0f}..{max(after):<5.0f} | "
+              f"{sum(b - a for b, a in zip(before, after)):>6.0f} | {min(used):>4.0f}..{max(used):<4.0f} | "
+              f"{max(num(r, 'took_ms') for r in got):>5.0f}")
+    everything = [r for got in hours.values() for r in got]
+    if everything:
+        print(f"all: releases={len(everything)} returned={sum(num(r, 'held_before_mb') - num(r, 'held_after_mb') for r in everything):.0f} MB "
+              f"largest held before={max(num(r, 'held_before_mb') for r in everything):.0f} MB "
+              f"slowest={max(num(r, 'took_ms') for r in everything):.0f} ms "
+              f"over 500 ms={sum(num(r, 'took_ms') > 500 for r in everything)}")
     for key, n in count.most_common():
         print(f"{n:>7}  {key}  {total[key] / 1e6:.1f} MB")
 
