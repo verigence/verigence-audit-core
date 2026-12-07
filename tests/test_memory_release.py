@@ -90,6 +90,122 @@ def test_the_thread_releases_when_due_and_ends_when_told(monkeypatch):
     monkeypatch.setattr(memory_release, "held_mb", lambda: 500.0)
     monkeypatch.setattr(memory_release, "due", lambda *a, **k: True)
     monkeypatch.setattr(memory_release, "release",
-                        lambda reason, libc=None: released.append(reason) or {"held_after_mb": 200.0})
+                        lambda reason, libc=None, collect=True: released.append(reason) or {"held_after_mb": 200.0})
     memory_release.release_every(Stop())  # type: ignore[arg-type]
     assert released == ["grown", "grown"]
+
+
+REPORT = """<malloc version="1">
+<heap nr="0">
+<total type="fast" count="3" size="240"/>
+<total type="rest" count="10" size="9000000"/>
+<system type="current" size="50000000"/>
+</heap>
+<heap nr="1">
+<total type="fast" count="0" size="0"/>
+<total type="rest" count="40" size="70000000"/>
+<system type="current" size="120000000"/>
+</heap>
+<total type="fast" count="3" size="1000000"/>
+<total type="rest" count="50" size="79000000"/>
+<total type="mmap" count="2" size="16000000"/>
+<system type="current" size="170000000"/>
+<system type="max" size="400000000"/>
+<aspace type="total" size="170000000"/>
+</malloc>
+"""
+
+
+def test_the_allocators_report_is_read_across_all_its_arenas():
+    totals = memory_release.heap_totals_from(REPORT)
+    assert totals == {"arenas": 2.0, "c_taken_mb": 170.0, "c_free_kept_mb": 80.0, "c_in_use_mb": 90.0,
+                      "c_mapped_mb": 16.0}
+
+
+def test_a_report_that_cannot_be_read_gives_nothing():
+    assert memory_release.heap_totals_from("") == {}
+
+
+def test_a_release_says_how_long_collecting_and_returning_each_took(monkeypatch):
+    said: list[dict] = []
+    monkeypatch.setattr(memory_release.logger, "info", lambda event, **fields: said.append(fields))
+    monkeypatch.setattr(memory_release, "_heap_totals", lambda libc: {"arenas": 3.0, "c_in_use_mb": 90.0})
+    result = memory_release.release("look", libc=_Allocator())
+    assert result is not None and {"gc_ms", "trim_ms", "took_ms", "python_blocks", "threads"} <= set(result)
+    assert said[0]["arenas"] == 3.0 and said[0]["c_in_use_mb"] == 90.0
+
+
+def test_where_requests_are_served_no_full_collection_is_run(monkeypatch):
+    collected: list[int] = []
+    monkeypatch.setattr(memory_release.gc, "collect", lambda: collected.append(1))
+    monkeypatch.setattr(memory_release, "_heap_totals", lambda libc: {})
+    allocator = _Allocator()
+    memory_release.release("grown", libc=allocator, collect=False)
+    assert collected == [] and allocator.trimmed == [0]
+    memory_release.release("grown", libc=allocator, collect=True)
+    assert collected == [1]
+
+
+def test_on_this_machine_the_allocators_own_report_is_read():
+    libc = memory_release._allocator()
+    if libc is None:  # not glibc
+        return
+    totals = memory_release._heap_totals(libc)
+    assert totals and totals["arenas"] >= 1 and totals["c_taken_mb"] > 0
+
+
+def test_the_thread_looks_even_when_nothing_has_grown(monkeypatch):
+    reasons: list[str] = []
+
+    class Stop:
+        looks = 0
+
+        def wait(self, seconds: float) -> bool:
+            Stop.looks += 1
+            return Stop.looks > 1
+
+    monkeypatch.setenv("MEMORY_LOOK_SECONDS", "0.000001")
+    monkeypatch.setattr(memory_release, "_allocator", lambda: _Allocator())
+    monkeypatch.setattr(memory_release, "held_mb", lambda: 200.0)
+    monkeypatch.setattr(memory_release, "due", lambda *a, **k: False)
+    monkeypatch.setattr(memory_release, "release",
+                        lambda reason, libc=None, collect=True: reasons.append(reason) or {"held_after_mb": 200.0})
+    memory_release.release_every(Stop())  # type: ignore[arg-type]
+    assert reasons == ["look"]
+
+
+class _Tunable(_Allocator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.options: list[tuple[int, int]] = []
+
+    def mallopt(self, option: int, value: int) -> int:
+        self.options.append((option, value))
+        return 1
+
+
+def test_the_allocator_is_kept_to_two_arenas_unless_set_otherwise(monkeypatch):
+    monkeypatch.delenv("MEMORY_ARENAS", raising=False)
+    allocator = _Tunable()
+    assert memory_release.limit_arenas(allocator) is True
+    assert allocator.options == [(-8, 2)]
+    monkeypatch.setenv("MEMORY_ARENAS", "4")
+    memory_release.limit_arenas(allocator)
+    assert allocator.options[-1] == (-8, 4)
+
+
+def test_arenas_are_left_alone_when_switched_off_or_unsupported(monkeypatch):
+    allocator = _Tunable()
+    monkeypatch.setenv("MEMORY_ARENAS", "0")
+    assert memory_release.limit_arenas(allocator) is False and allocator.options == []
+    monkeypatch.delenv("MEMORY_ARENAS")
+    monkeypatch.setattr(memory_release, "_allocator", lambda: None)
+    assert memory_release.limit_arenas() is False
+
+
+def test_an_allocator_that_refuses_the_setting_never_takes_the_process_down():
+    class Refuses:
+        def mallopt(self, option: int, value: int) -> int:
+            raise OSError("no")
+
+    assert memory_release.limit_arenas(Refuses()) is False

@@ -22,6 +22,8 @@ from __future__ import annotations
 import ctypes
 import gc
 import os
+import re
+import sys
 import threading
 import time
 
@@ -42,6 +44,13 @@ def _growth_mb() -> float:
         return float(os.environ.get("MEMORY_RELEASE_GROWTH_MB", "50"))
     except ValueError:
         return 50.0
+
+
+def _look_seconds() -> float:
+    try:
+        return float(os.environ.get("MEMORY_LOOK_SECONDS", "1800"))
+    except ValueError:
+        return 1800.0
 
 
 def held_mb() -> float | None:
@@ -80,7 +89,63 @@ def _in_use_mb(libc: ctypes.CDLL) -> float | None:
     return (info.uordblks + info.hblkhd) / 1e6
 
 
-def release(reason: str, *, libc: ctypes.CDLL | None = None) -> dict[str, float] | None:
+def _heap_totals(libc: ctypes.CDLL) -> dict[str, float]:
+    """What the C allocator holds across all its arenas, from its own report (``malloc_info``):
+    how many arenas, how much it has taken from the machine, how much of that is free but kept,
+    and how much is mapped apart. Empty where the report cannot be had.
+
+    Added 7 Dec 2026: after a full working day a release returned 0.9 GB in all, yet each copy
+    of the worker still ended the day at 0.5 GB while the main arena had 60 MB in use. The main
+    arena is one of many; this says where the rest is: in use in the other arenas, free but
+    scattered, or outside the C allocator altogether (Python's own small-object arenas).
+    """
+    path = f"/tmp/malloc-info-{os.getpid()}.xml"
+    try:
+        libc.fopen.restype = ctypes.c_void_p
+        libc.fopen.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        libc.fclose.argtypes = [ctypes.c_void_p]
+        libc.malloc_info.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        handle = libc.fopen(path.encode(), b"w")
+        if not handle:
+            return {}
+        try:
+            libc.malloc_info(0, handle)
+        finally:
+            libc.fclose(handle)
+        with open(path, encoding="ascii", errors="replace") as report:
+            text = report.read()
+        os.remove(path)
+    except (AttributeError, OSError):
+        return {}
+    return heap_totals_from(text)
+
+
+def heap_totals_from(report: str) -> dict[str, float]:
+    """The totals at the end of a ``malloc_info`` report, in MB."""
+    arenas = report.count("<heap nr=")
+    tail = report.rsplit("</heap>", 1)[-1]
+
+    def size(pattern: str) -> float | None:
+        found = re.search(pattern, tail)
+        return int(found.group(1)) / 1e6 if found else None
+
+    taken = size(r'<system type="current" size="(\d+)"')
+    fast = size(r'<total type="fast" count="\d+" size="(\d+)"')
+    rest = size(r'<total type="rest" count="\d+" size="(\d+)"')
+    mapped = size(r'<total type="mmap" count="\d+" size="(\d+)"')
+    if taken is None:
+        return {}
+    free = (fast or 0.0) + (rest or 0.0)
+    return {
+        "arenas": float(arenas),
+        "c_taken_mb": round(taken, 1),
+        "c_free_kept_mb": round(free, 1),
+        "c_in_use_mb": round(taken - free, 1),
+        "c_mapped_mb": round(mapped or 0.0, 1),
+    }
+
+
+def release(reason: str, *, libc: ctypes.CDLL | None = None, collect: bool = True) -> dict[str, float] | None:
     """Collect garbage and return freed memory to the machine. Returns what was held before and
     after (MB), or None where the platform cannot do it. Never raises."""
     libc = libc or _allocator()
@@ -89,19 +154,27 @@ def release(reason: str, *, libc: ctypes.CDLL | None = None) -> dict[str, float]
     before = held_mb()
     started = time.perf_counter()
     try:
-        gc.collect()
-        libc.malloc_trim(0)
+        if collect:
+            gc.collect()  # holds the interpreter: where requests are served it is left out
+        collected = time.perf_counter()
+        libc.malloc_trim(0)  # a C call: other threads carry on meanwhile
     except Exception:  # noqa: BLE001 - housekeeping must never take the process down
         return None
+    ended = time.perf_counter()
     after = held_mb()
     result = {
         "held_before_mb": round(before or 0.0, 1),
         "held_after_mb": round(after or 0.0, 1),
-        "took_ms": round((time.perf_counter() - started) * 1000, 1),
+        "took_ms": round((ended - started) * 1000, 1),
+        "gc_ms": round((collected - started) * 1000, 1),
+        "trim_ms": round((ended - collected) * 1000, 1),
     }
     in_use = _in_use_mb(libc)
     if in_use is not None:
         result["in_use_mb"] = round(in_use, 1)
+    result.update(_heap_totals(libc))
+    result["python_blocks"] = float(sys.getallocatedblocks())
+    result["threads"] = float(threading.active_count())
     logger.info("memory_released", reason=reason, **result)
     return result
 
@@ -114,9 +187,43 @@ def due(held: float | None, floor: float | None, since: float, *, every: float, 
     return since >= every and (floor is None or held - floor >= growth)
 
 
-def release_every(stop: threading.Event) -> None:
-    """Look once a minute; release when ``due``. Ends when ``stop`` is set."""
-    every, growth = _seconds(), _growth_mb()
+_M_ARENA_MAX = -8  # glibc malloc.h
+
+
+def limit_arenas(libc: ctypes.CDLL | None = None) -> bool:
+    """Keep the C allocator to MEMORY_ARENAS arenas (2 unless set; 0 leaves it alone). Call
+    once, at the start of the process, before the threads that do the work exist.
+
+    7 Dec 2026, after a full working day with releases on: each release returned memory (0.9 GB
+    in all on the worker), yet each copy still ended the day at 0.5 GB with about 60 MB in use
+    in the main arena, and the API at 0.58 GB with 91 MB. By default the allocator gives the
+    threads their own arenas (ten work threads here, up to a hundred request threads in the
+    API), and what is freed inside those is not returned by a trim. Reproduced: the same burst
+    of PDF splitting in ten threads, then a trim, left the process at 632 MB with the default
+    arenas and at 55 MB with two. Fewer arenas means threads share them; Python takes one lock
+    for most of its work already, so that costs nothing that can be measured here.
+    """
+    try:
+        wanted = int(os.environ.get("MEMORY_ARENAS", "2"))
+    except ValueError:
+        wanted = 2
+    if wanted <= 0:
+        return False
+    libc = libc or _allocator()
+    if libc is None:
+        return False
+    try:
+        done = bool(libc.mallopt(_M_ARENA_MAX, wanted))
+    except Exception:  # noqa: BLE001 - housekeeping must never take the process down
+        return False
+    logger.info("memory_arenas_limited", arenas=wanted, accepted=done)
+    return done
+
+
+def release_every(stop: threading.Event, collect: bool = True) -> None:
+    """Look once a minute; release when ``due``, and at least every MEMORY_LOOK_SECONDS so the
+    figures are logged through a slow day too. Ends when ``stop`` is set."""
+    every, growth, look = _seconds(), _growth_mb(), _look_seconds()
     libc = _allocator()
     if every <= 0 or libc is None:
         logger.info("memory_release_off", supported=libc is not None, seconds=every)
@@ -125,8 +232,10 @@ def release_every(stop: threading.Event) -> None:
     last = time.monotonic()
     while not stop.wait(60):
         try:
-            if due(held_mb(), floor, time.monotonic() - last, every=every, growth=growth):
-                result = release("grown", libc=libc)
+            since = time.monotonic() - last
+            grown = due(held_mb(), floor, since, every=every, growth=growth)
+            if grown or (look > 0 and since >= look):
+                result = release("grown" if grown else "look", libc=libc, collect=collect)
                 floor = result["held_after_mb"] if result else held_mb()
                 last = time.monotonic()
         except Exception:
@@ -134,10 +243,13 @@ def release_every(stop: threading.Event) -> None:
             last = time.monotonic()
 
 
-def start(stop: threading.Event) -> threading.Thread:
-    thread = threading.Thread(target=release_every, args=(stop,), name="memory-release", daemon=True)
+def start(stop: threading.Event, *, collect: bool = True) -> threading.Thread:
+    """``collect=False`` where requests are served: a full garbage collection holds the
+    interpreter (measured 7 Dec on the API: a release took 345-569 ms, nine of eighteen over
+    half a second), and the allocator's own return of free memory does not."""
+    thread = threading.Thread(target=release_every, args=(stop, collect), name="memory-release", daemon=True)
     thread.start()
     return thread
 
 
-__all__ = ["due", "held_mb", "release", "release_every", "start"]
+__all__ = ["due", "heap_totals_from", "held_mb", "limit_arenas", "release", "release_every", "start"]

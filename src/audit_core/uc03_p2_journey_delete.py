@@ -78,6 +78,7 @@ from audit_core.uc03_p2_object_keys import journey_folder_of
 from audit_core.uc03_p2_storage import (
     P2DocumentStorage,
     P2DocumentStorageError,
+    copy_stored,
     get_p2_document_storage,
 )
 
@@ -216,8 +217,9 @@ def keep_uploaded_files(engine: Engine, *, tenant_id: str, deletion_id: UUID, fi
         if source not in folders[folder]:
             continue
         key = kept_file_key(tenant_id, deletion_id, file_no, file["batch_id"])
-        storage.put_object(key, storage.get_object(source),
-                           content_type=file["content_type"] or "application/octet-stream")
+        # copied inside storage, not uploaded a second time (7 Dec 2026: 151 MB in a day)
+        copy_stored(storage, source, key, content_type=file["content_type"] or "application/octet-stream",
+                    payload=storage.get_object(source))
         with engine.begin() as connection:
             set_tenant_context(connection, tenant_id)
             connection.execute(
