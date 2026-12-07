@@ -48,7 +48,7 @@ jobs:
           said() { for f in "$@"; do echo "$f: $(wc -l < /tmp/$f.jsonl 2>/dev/null || echo 0) lines; $(sort -u /tmp/$f.err 2>/dev/null | head -c 300)"; done; }
           # 6 Dec: after the memory release went live (13:50 IST): what the worker and the API
           # logged since the morning's deploys. Twenty-minute slices.
-          t=$(date -u -d '2026-12-07T02:20:00Z' +%s); end=$(date -u +%s)
+          t=$(date -u -d '2026-12-07T17:00:00Z' +%s); end=$(date -u +%s)
           while [ "$t" -lt "$end" ]; do
             a=$(date -u -d "@$t" +%Y-%m-%dT%H:%M:00Z); b=$(date -u -d "@$((t + 1200))" +%Y-%m-%dT%H:%M:00Z)
             for pair in "worker_deploy:$WORKER" "api_deploy:$API"; do
@@ -64,6 +64,6 @@ jobs:
       - name: Profile
         if: ${{ !cancelled() }}
         run: |
-          python tools/one_shot/railway_log_profile.py memory "worker, Monday 7 Dec from 07:50 IST" /tmp/worker_deploy.jsonl
-          python tools/one_shot/railway_log_profile.py memory "API, Monday 7 Dec from 07:50 IST" /tmp/api_deploy.jsonl
-# run 3: Monday 7 Dec, 07:50 IST to now
+          python tools/one_shot/railway_log_profile.py memory "worker, from 22:30 IST 7 Dec" /tmp/worker_deploy.jsonl
+          python tools/one_shot/railway_log_profile.py memory "API, from 22:30 IST 7 Dec" /tmp/api_deploy.jsonl
+# run 4: after the deploy of 22:38 IST, 7 Dec

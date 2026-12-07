@@ -325,8 +325,9 @@ def memory(label: str, path: str) -> None:
             at = datetime.fromisoformat(stamp[:19] + "+00:00").astimezone(ist)
         except ValueError:
             continue
-        if event in ("memory_release_off", "memory_release_failed", "p2_worker_started"):
-            print(f"  {at:%d %H:%M} IST  {event}")
+        if event in ("memory_release_off", "memory_release_failed", "p2_worker_started", "memory_arenas_limited"):
+            print(f"  {at:%d %H:%M} IST  {event}  " + "  ".join(
+                f"{k}={r.get(k)}" for k in ("arenas", "accepted") if r.get(k) is not None))
         if event == "memory_released":
             hours[f"{at:%d %H}"].append(r)
         if event.startswith("p2_storage_") or event == "p2_di_upload_sent":
@@ -351,6 +352,19 @@ def memory(label: str, path: str) -> None:
         print(f"{hour} | {len(got):>3} | {max(before):>6.0f} | {min(after):>5.0f}..{max(after):<5.0f} | "
               f"{sum(b - a for b, a in zip(before, after)):>6.0f} | {min(used):>4.0f}..{max(used):<4.0f} | "
               f"{max(num(r, 'took_ms') for r in got):>5.0f}")
+    if any("c_in_use_mb" in r for got in hours.values() for r in got):
+        print("hour(IST) | arenas | C allocator in use: min..max | free but kept: max | python blocks (thousands): min..max"
+              " | threads max | collect ms max | return ms max")
+        for hour in sorted(hours):
+            got = [r for r in hours[hour] if "c_in_use_mb" in r]
+            if not got:
+                continue
+            used = [num(r, "c_in_use_mb") for r in got]
+            blocks = [num(r, "python_blocks") / 1000 for r in got]
+            print(f"{hour} | {max(num(r, 'arenas') for r in got):>3.0f} | {min(used):>5.0f}..{max(used):<5.0f} | "
+                  f"{max(num(r, 'c_free_kept_mb') for r in got):>5.0f} | {min(blocks):>6.0f}..{max(blocks):<6.0f} | "
+                  f"{max(num(r, 'threads') for r in got):>3.0f} | {max(num(r, 'gc_ms') for r in got):>5.0f} | "
+                  f"{max(num(r, 'trim_ms') for r in got):>5.0f}")
     everything = [r for got in hours.values() for r in got]
     if everything:
         print(f"all: releases={len(everything)} returned={sum(num(r, 'held_before_mb') - num(r, 'held_after_mb') for r in everything):.0f} MB "
