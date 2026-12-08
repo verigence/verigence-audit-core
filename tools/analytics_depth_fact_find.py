@@ -110,13 +110,6 @@ for t in tenants:
         sales = ins.sales_report(facts) if hasattr(ins, "sales_report") else None
         if sales:
             j("A.Sales analytics (old tab) network", {k: sales["network"].get(k) for k in ("journeys", "delivered", "deliveryStarted", "statementDeals") if k in sales["network"]})
-        j("A.DMS delivery dump", rows(c, """
-            SELECT to_char(r.event_date,'YYYY-MM') AS month, d.dealer_name, count(DISTINCT COALESCE(NULLIF(r.vin,''), NULLIF(r.booking_number,''), r.row_no::text)) AS deliveries,
-                   max(u.business_date) AS up_to
-            FROM auditcore.p2_dms_dump_rows r JOIN auditcore.p2_dms_dumps u ON u.tenant_id=r.tenant_id AND u.dump_id=r.dump_id AND u.status='ACTIVE'
-            JOIN auditcore.dealers d ON d.tenant_id=r.tenant_id AND d.dealer_id=r.dealer_id
-            WHERE r.tenant_id=:t AND r.dump_kind='DELIVERY' GROUP BY 1,2 ORDER BY 1,2""", t=T))
-
         # ------------------------------------------------------------------ B. insurance
         S = [f for f in D if f["statement"]]
         sound = ins.price_check(D)
