@@ -679,7 +679,7 @@ def test_the_delivery_stage_row_alone_is_not_a_delivery(setup):
     s = setup
     _exec(s, "INSERT INTO auditcore.journey_stage_states (tenant_id, journey_id, stage_code, business_status) "
              "VALUES (:t, :j, 'DELIVERY', 'DELIVERY_STARTED')")
-    _exec(s, "INSERT INTO auditcore.deliveries (tenant_id, journey_id, actual_delivered_at) VALUES (:t, :j, now())")
+    _exec(s, "INSERT INTO auditcore.deliveries (tenant_id, journey_id, actual_delivered_at) VALUES (:t, :j, now() - interval '2 days')")
     fact = _facts(s)[str(s.journey.journey_id)]
     assert not fact["deliveryStarted"] and fact["deliveredOn"] is None
     paper = uuid4()

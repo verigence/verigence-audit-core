@@ -70,7 +70,9 @@ def head(report, b):
         rows = b["consultants"]
         return {"basis": b["basis"], "network": {k: v for k, v in b["network"].items() if k != "products"},
                 "listed": len(rows), "deliveriesListed": sum(r["deliveries"] for r in rows),
-                "top (dealer, deliveries, perCar, index, excess)": [(r["dealer"], r["deliveries"], r["perCar"], r["index"], r["excess"]) for r in rows[:10]],
+                "top (dealer, deliveries, perCar, index, excess, accessories, charged)": [
+                    (r["dealer"], r["deliveries"], r["perCar"], r["index"], r["excess"], r["accessoriesPerDelivery"],
+                     r["chargedPerDelivery"]) for r in rows[:10]],
                 "indexRange": (min((r["index"] for r in rows if r["index"] is not None), default=None),
                                max((r["index"] for r in rows if r["index"] is not None), default=None))}
     if report == "stock":
@@ -97,7 +99,21 @@ def head(report, b):
                 "map": {"cells": len(b["map"]["cells"]), "offMap": b["map"]["offMap"], "outlets": len(b["map"]["outlets"]),
                         "outletsWithPin": sum(1 for o in b["map"]["outlets"] if o["pin"]),
                         "boundaries": [x["key"] for x in b["map"]["boundaries"]]}}
-    return {"basis": b["basis"], "months": b["months"], "home": b["home"], "dealers": b["dealers"],
+    growth, territory = b.get("growth"), b.get("territory")
+    return {"growth": None if not growth else {
+                "through": growth["through"],
+                "segments": [(g["segment"], g["ytd"], g["recent"], g["marketYoyPercent"], g["homeYoyPercent"], g["sharePoints"],
+                              [(m["maker"], m["units"], m["yoyPercent"], m["sharePercent"], m["sharePoints"]) for m in g["makers"]],
+                              g["electric"]) for g in growth["segments"]],
+                "dealers": [(d["dealer"], d["months"], d["units"], d["verigence"], d["register"], d["measured"],
+                             d["sharePercent"], d["changes"], d["monthToDate"], d["segments"])
+                            for d in [*growth["dealers"], *([growth["all"]] if growth["all"] else [])]]},
+            "territory": None if not territory else {
+                "month": territory["month"], "state": territory["state"],
+                "districts": [(d["district"], d["pv"]["market"], d["pv"]["home"], d["pv"]["sharePercent"], d["pv"]["sharePoints"],
+                               d["pv"]["homeYoyPercent"], d["cv"]["home"], d["cv"]["sharePercent"], d["cv"]["sharePoints"])
+                              for d in territory["districts"]]},
+            "basis": b["basis"], "months": b["months"], "home": b["home"], "dealers": b["dealers"],
             "state": [(x["segment"], x["home"], x["dealerships"], x["dealershipsSharePercent"],
                        [(r["dealer"], r["units"][-2:], r["sharePercent"][-2:]) for r in x["dealers"]])
                       for x in (b["state"] or {}).get("segments", [])],
