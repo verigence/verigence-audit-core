@@ -339,15 +339,16 @@ def test_growth_sets_the_state_the_maker_and_the_dealership_against_the_year_bef
     assert dealer["monthToDate"] == {"month": "2026-12", "throughDay": 3, "units": 12, "previousMonth": "2026-11",
                                      "previousSameDays": 0}
     assert growth["all"] is None                                     # one dealership: no line for them together
-    # District by district, the latest whole month (November).
+    # District by district, by the office of registration: this year's whole months against last year's.
     territory = body["territory"]
-    assert territory["month"] == "2026-11" and territory["coverage"] == {"deliveries": 90, "withDistrict": 80}
+    assert territory["month"] == "2026-11" and len(territory["months"]) == 11
     cuttack = next(d for d in territory["districts"] if d["district"] == "Cuttack")
     assert cuttack["pv"]["home"] == 90 * 9 + 280 and cuttack["pv"]["market"] == 700 * 9 + 2100
-    assert cuttack["pv"]["sharePercent"] == 13.0 and cuttack["deliveries"] == 50 and cuttack["monthHome"] == 100
+    assert cuttack["pv"]["sharePercent"] == 13.0 and cuttack["pv"]["monthHome"] == 100
     assert cuttack["pv"]["shareLastYearPercent"] == 10.0 and cuttack["pv"]["sharePoints"] == 3.0
     assert cuttack["pv"]["homeYoyPercent"] == 65.2 and cuttack["pv"]["marketYoyPercent"] == 27.3
-    assert cuttack["shareOfHomePercent"] == 50.0 and cuttack["dealers"] == [{"dealer": "Dealer A", "deliveries": 50, "pv": 50, "cv": 0}]
+    # A district carries registrations only: deliveries by the customer's address are not set against them.
+    assert set(cuttack) == {"district", "offices", "pv", "cv"}
     assert territory["state"]["pv"]["sharePercent"] == 12.8
     # The state's own block: a share only for the months the dealership is measured in.
     assert body["state"]["segments"][0]["dealers"][0]["sharePercent"][-3:] == [33.3, 50.0, None]

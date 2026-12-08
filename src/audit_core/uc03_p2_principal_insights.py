@@ -113,8 +113,6 @@ LOCALITIES_SHOWN = 6
 # A month with fewer units than this is too thin to measure a change or a share from
 # (the programme's first, part month).
 MARKET_MIN_UNITS = 50
-# A district's share is worked out from this many of the maker's registrations in the month.
-TERRITORY_MIN_UNITS = 10
 _PRODUCT_KEYS = tuple(key for key, _label, _how in ins.PRODUCTS)
 # A consultant is measured on insurance and accessories from this many deliveries with a statement.
 CONSULTANT_DEALS = 8
@@ -1178,10 +1176,13 @@ def growth_block(raw: dict[str, Any], own: dict[str, Any], *, home_maker: str) -
     }
 
 
-def territory_block(raw: dict[str, Any], deliveries: list[dict[str, Any]], *, home_maker: str) -> dict[str, Any] | None:
-    """District by district: the home maker's share of what was registered there this year, and
-    how many of its registrations in the latest full month were the dealerships' deliveries to
-    customers of that district (by the KYC address)."""
+def territory_block(raw: dict[str, Any], *, home_maker: str) -> dict[str, Any] | None:
+    """District by district, by the office the vehicle was registered at: the home maker's share
+    of what was registered there this year against the same months a year before. It is not set
+    against a dealership's deliveries by the customer's address: a vehicle is often registered at
+    the office beside the dealership, not in the district its owner lives in (in November 2026 the
+    dealerships delivered 56 vehicles to customers living in Puri district, where 7 of the maker's
+    were registered), so the two do not describe the same vehicles district by district."""
     table = raw.get("districts")
     if not table:
         return None
@@ -1196,15 +1197,6 @@ def territory_block(raw: dict[str, Any], deliveries: list[dict[str, Any]], *, ho
     earlier = [months.index(f"{int(months[i][:4]) - 1}{months[i][4:]}") for i in complete
                if f"{int(months[i][:4]) - 1}{months[i][4:]}" in months]
     earlier = earlier if len(earlier) == len(complete) else []
-    sold: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
-    in_month = placed = 0
-    for fact in deliveries:
-        if _month(fact["deliveryDate"]) != month:
-            continue
-        in_month += 1
-        if fact.get("district"):
-            placed += 1
-            sold[str(fact["district"]).casefold()][(fact["dealer"], _SEGMENTS.get(fact["category"] or "") or "Other")] += 1
 
     def side(block: dict[str, list[int]]) -> dict[str, Any]:
         market, home = sum(block["total"][i] for i in complete), sum(block["home"][i] for i in complete)
@@ -1225,25 +1217,11 @@ def territory_block(raw: dict[str, Any], deliveries: list[dict[str, Any]], *, ho
         for segment in ("PV", "CV"):
             for kind in ("total", "home"):
                 whole[segment][kind] = [a + b for a, b in zip(whole[segment][kind], entry[segment][kind], strict=True)]
-        mine = sold.get(entry["district"].casefold(), Counter())
-        dealers = sorted({dealer for dealer, _s in mine})
-        delivered = sum(n for (_d, segment), n in mine.items() if segment in ("PV", "CV"))
-        pv, cv = side(entry["PV"]), side(entry["CV"])
-        registered = pv["monthHome"] + cv["monthHome"]
-        rows.append({
-            "district": entry["district"], "offices": entry["offices"], "pv": pv, "cv": cv,
-            "deliveries": sum(mine.values()),
-            "dealers": [{"dealer": d, "deliveries": sum(n for (who, _s), n in mine.items() if who == d),
-                         "pv": mine[(d, "PV")], "cv": mine[(d, "CV")]} for d in dealers],
-            "monthHome": registered,
-            # Of the maker's registrations in the district that month, the part the dealerships delivered.
-            "shareOfHomePercent": _share(delivered, registered) if registered >= TERRITORY_MIN_UNITS else None,
-        })
+        rows.append({"district": entry["district"], "offices": entry["offices"],
+                     "pv": side(entry["PV"]), "cv": side(entry["CV"])})
     rows.sort(key=lambda r: -(r["pv"]["home"] + r["cv"]["home"]))
     return {"year": month[:4], "month": month, "months": [months[i] for i in complete], "homeMaker": home_maker,
-            "state": {"pv": side(whole["PV"]), "cv": side(whole["CV"])},
-            "coverage": {"deliveries": in_month, "withDistrict": placed},
-            "districts": rows}
+            "state": {"pv": side(whole["PV"]), "cv": side(whole["CV"])}, "districts": rows}
 
 
 def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] | None = None,
@@ -1351,8 +1329,7 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
         state = {"geography": raw["geography"], "collectedOn": raw["collectedOn"], "monthToDate": raw["monthToDate"],
                  "months": state_months, "source": raw["source"], "segments": blocks}
     growth = growth_block(figures["state"], held, home_maker=home_maker) if figures.get("state") else None
-    territory = (territory_block(figures["state"], deliveries, home_maker=home_maker)
-                 if figures.get("state") else None)
+    territory = territory_block(figures["state"], home_maker=home_maker) if figures.get("state") else None
     return {
         "basis": {
             "publishedMonths": months, "deliveryMonths": own_months, "monthsInBoth": overlap,

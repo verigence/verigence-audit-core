@@ -109,10 +109,9 @@ def head(report, b):
                              d["sharePercent"], d["changes"], d["monthToDate"], d["segments"])
                             for d in [*growth["dealers"], *([growth["all"]] if growth["all"] else [])]]},
             "territory": None if not territory else {
-                "month": territory["month"], "coverage": territory["coverage"], "state": territory["state"],
-                "districts": [(d["district"], d["pv"]["home"], d["pv"]["sharePercent"], d["pv"]["sharePoints"],
-                               d["cv"]["home"], d["cv"]["sharePercent"], d["cv"]["sharePoints"], d["monthHome"],
-                               d["deliveries"], d["shareOfHomePercent"], [(x["dealer"], x["deliveries"]) for x in d["dealers"]])
+                "month": territory["month"], "state": territory["state"],
+                "districts": [(d["district"], d["pv"]["market"], d["pv"]["home"], d["pv"]["sharePercent"], d["pv"]["sharePoints"],
+                               d["pv"]["homeYoyPercent"], d["cv"]["home"], d["cv"]["sharePercent"], d["cv"]["sharePoints"])
                               for d in territory["districts"]]},
             "basis": b["basis"], "months": b["months"], "home": b["home"], "dealers": b["dealers"],
             "state": [(x["segment"], x["home"], x["dealerships"], x["dealershipsSharePercent"],
