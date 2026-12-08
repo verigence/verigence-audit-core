@@ -443,10 +443,9 @@ def deliveries_report(deliveries: list[dict[str, Any]], bookings: list[dict[str,
         "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
         "categories": grouped(lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
         "notes": [
-            ("A delivery is a Journey with its own vehicle's VIN or chassis number on file (or completed by a "
-             "Reviewer): Audit Core's one delivery rule, the same count the Journey list and the Team Lead "
-             "dashboard show. It is placed in a month by its delivery date: the gate pass's, else the recorded "
-             "date, else the day the delivery was started."),
+            ("A delivery is a Journey with its own vehicle's VIN or chassis number on file: the same count the "
+             "Journey list shows. It is placed in a month by its delivery date: the gate pass's, else the "
+             "recorded date, else the day the delivery was started."),
             ("Bookings still open are live Journeys that are not a delivery yet, placed by their booking date. "
              "Once a booking is delivered it is counted as a delivery only."),
             ("Billed value is the ex-showroom price on the dealer's statement or cost sheet; a price far from "

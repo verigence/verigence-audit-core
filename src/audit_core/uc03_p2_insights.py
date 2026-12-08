@@ -1652,7 +1652,7 @@ def payments_report(facts: list[dict[str, Any]]) -> dict[str, Any]:
 
     def journey_row(fact: dict[str, Any]) -> dict[str, Any]:
         return {"journeyId": fact["journeyId"], "reference": fact["reference"], "customer": fact["customer"],
-                "dealer": fact["dealer"], "outlet": fact["outlet"], "pc": fact["pc"]}
+                "dealer": fact["dealer"], "outlet": fact["outlet"]}
 
     large_cash = sorted(({
         **journey_row(fact), "amount": _rupees(receipt["amount"]),
@@ -1827,7 +1827,7 @@ def discount_report(facts: list[dict[str, Any]], findings: list[dict[str, Any]],
             continue
         outliers.append({
             "journeyId": fact["journeyId"], "reference": fact["reference"], "customer": fact["customer"],
-            "dealer": fact["dealer"], "outlet": fact["outlet"], "pc": fact["pc"],
+            "dealer": fact["dealer"], "outlet": fact["outlet"],
             "model": fact["model"] or MODEL_NOT_RESOLVED, "variant": fact["variant"],
             "bookingDate": None if fact["bookingDate"] is None else fact["bookingDate"].isoformat(),
             "exShowroom": _rupees(fact["exShowroom"]), "given": _rupees(given),
