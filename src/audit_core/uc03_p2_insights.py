@@ -101,6 +101,7 @@ from audit_core.uc03_p2_access import authorize_p2
 from audit_core.uc03_p2_audit_rules import _CASH_RECEIPT_LIMIT
 from audit_core.uc03_p2_daily_report import _require_report_role
 from audit_core.uc03_p2_dates import parse_extracted_date, programme_date_floor
+from audit_core.uc03_p2_delivery_facts import delivery_facts
 from audit_core.uc03_p2_journey360 import _duplicate_receipts, discount_label
 from audit_core.uc03_p2_project_tracker import _scope
 from audit_core.uc03_payment_mode import PAYMENT_MODE_TYPES
@@ -603,6 +604,14 @@ def load_facts(connection: Connection, *, tenant_id: str) -> list[dict[str, Any]
 
     out = list(facts.values())
     _resolve_districts(out, pin_master(connection))
+    # A delivery and its date as the Journey list has them (uc03_p2_delivery_facts, 2026-12-08):
+    # the VIN / chassis rule and the gate pass's date, not the stage row and the recorded date.
+    found = delivery_facts(connection, tenant_id=tenant_id, journey_ids=[f["journeyId"] for f in out],
+                           today=datetime.now(UTC).date())
+    for fact in out:
+        day, source = found.get(fact["journeyId"], (None, None))
+        fact["deliveryStarted"] = fact["journeyId"] in found
+        fact["deliveredOn"], fact["deliveryDateSource"] = day, source
     for fact in out:
         fact["loan"] = loan_amount(fact)
     return out
@@ -1563,7 +1572,9 @@ def sales_report(facts: list[dict[str, Any]], *, today: date | None = None) -> d
             lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
         "notes": [
             ("A live Journey is a booking that is not cancelled, not a duplicate and not closed with no "
-             "delivery. Delivery started: the delivery stage is open. Delivered: the delivery date stands."),
+             "delivery. A delivery is a Journey with its own vehicle's VIN or chassis number on file, as the "
+             "Journey list counts it; its date is the gate pass's, else the recorded date, else the day the "
+             "delivery was started. Delivery started and Delivered are that same count."),
             ("Billed value is the ex-showroom price on the dealer's statement or cost sheet; a deal with none "
              "on file yet is not in it, and a price far from what its model bills at is left out."),
             ("By month: booked in the month of the booking date (the day the Journey was opened where no "

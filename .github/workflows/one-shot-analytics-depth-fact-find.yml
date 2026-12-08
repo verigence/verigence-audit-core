@@ -7,7 +7,8 @@ on:
     branches: [claude/analytics-depth]
     paths:
       - '.github/workflows/one-shot-analytics-depth-fact-find.yml'
-      - 'tools/analytics_depth_fact_find.py'
+      - 'tools/principal_insights_verify.py'
+      - 'src/audit_core/uc03_p2_principal_insights.py'
 
 permissions:
   contents: read
@@ -54,4 +55,4 @@ jobs:
           echo "::add-mask::$url"
           echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
       - name: Verify
-        run: python tools/analytics_depth_fact_find.py
+        run: python tools/principal_insights_verify.py

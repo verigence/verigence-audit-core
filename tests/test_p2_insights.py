@@ -655,11 +655,33 @@ def _seed_deal(s):
         _exec(s, "INSERT INTO auditcore.payments (tenant_id, journey_id, amount, payment_method_code, payment_mode_code, "
                  "receipt_number, receipt_date, status_source, source_di_document_id) "
                  "VALUES (:t, :j, :a, :m, :m, :n, CURRENT_DATE - 2, 'EVIDENCE', :d)", a=amount, m=mode, n=number, d=receipt)
+    # The vehicle's own chassis number on its ledger: a delivery by the one delivery rule (2026-11-21).
+    ledger = uuid4()
+    add_evidence(s.journey, di_document_id=ledger, document_type_key="customer_ledger")
+    add_extracted_field(s.journey, di_document_id=ledger, field_key="chassis_number", value="MA1TA2TSXS2K12345",
+                        document_type="customer_ledger")
     form = uuid4()
     add_evidence(s.journey, di_document_id=form, document_type_key="booking_form")
     for key, value in (("address_pincode", "758001"), ("address_district", "KENDUJHAR"),
                        ("finance_sanctioned_amount", "13,50,000.00"), ("policy_end_date", "04/10/2027")):
         add_extracted_field(s.journey, di_document_id=form, field_key=key, value=value)
+
+
+def test_the_delivery_stage_row_alone_is_not_a_delivery(setup):
+    """Product owner 2026-12-08: Analytics counts a delivery as the Journey list does -- the vehicle's
+    VIN / chassis on file -- not by the Delivery stage row, which opens with the booking's papers."""
+    s = setup
+    _exec(s, "INSERT INTO auditcore.journey_stage_states (tenant_id, journey_id, stage_code, business_status) "
+             "VALUES (:t, :j, 'DELIVERY', 'DELIVERY_STARTED')")
+    _exec(s, "INSERT INTO auditcore.deliveries (tenant_id, journey_id, actual_delivered_at) VALUES (:t, :j, now())")
+    fact = _facts(s)[str(s.journey.journey_id)]
+    assert not fact["deliveryStarted"] and fact["deliveredOn"] is None
+    paper = uuid4()
+    add_evidence(s.journey, di_document_id=paper, document_type_key="customer_invoice_dms")
+    add_extracted_field(s.journey, di_document_id=paper, field_key="chassis_number", value="MA1TA2TSXS2K12345",
+                        document_type="customer_invoice_dms")
+    fact = _facts(s)[str(s.journey.journey_id)]
+    assert fact["deliveryStarted"] and fact["deliveredOn"] is not None and fact["deliveryDateSource"] == "RECORDED"
 
 
 def test_the_facts_are_read_from_the_documents_on_file(setup):

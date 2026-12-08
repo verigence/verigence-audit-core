@@ -29,6 +29,13 @@ Booking
     products      finance, in-house insurance, accessories, FASTag, RSA, extended warranty and
                   scrappage on deliveries with the account statement (NDC) on file, and what
                   each delivery earns from them
+    insurance     in-house against outside on deliveries: where the policies go (model, outlet,
+                  customer type, insurer, consultant), what the outside ones cost in premium not
+                  written, the premium rate each side pays, the add-on covers
+    accessories   attach rate and rupees per delivery against what the same models bring on the
+                  network, the items fitted, accessories covered by discount, invoice checks
+    buyers        who buys what: the customer's age group and gender by model, and what each
+                  age group takes with the car
     discount      Inscope against Outscope: discount per car and excess discount, model by
                   model and by dealership; and discount by the vehicle's age at sale
     consultants   each sales consultant's deliveries, discount per car against what the same
@@ -74,15 +81,15 @@ from audit_core.security_authorization import (
     SecurityAuthorizationClient,
     get_security_authorization_client,
 )
-from audit_core.uc03_delivery_start import delivery_started_ids
 from audit_core.uc03_p2_access import authorize_p2
 from audit_core.uc03_p2_daily_report import _require_report_role
-from audit_core.uc03_p2_dates import parse_extracted_date, programme_date_floor
+from audit_core.uc03_p2_dates import parse_extracted_date
 from audit_core.uc03_p2_project_tracker import _scope
 
 router = APIRouter(prefix="/p2/v1/tenants/{tenant_id}", tags=["uc03-phase2-principal-insights"])
 
-REPORTS = ("deliveries", "products", "discount", "consultants", "stock", "outreach", "market")
+REPORTS = ("deliveries", "products", "insurance", "accessories", "discount", "consultants", "buyers", "stock",
+           "outreach", "market")
 _READ_PERMISSION = "audit.journey.read"
 _ADMIN_ROLES = ("SUPER_ADMIN", "TENANT_ADMIN")
 
@@ -106,6 +113,19 @@ LOCALITIES_SHOWN = 6
 # (the programme's first, part month).
 MARKET_MIN_UNITS = 50
 _PRODUCT_KEYS = tuple(key for key, _label, _how in ins.PRODUCTS)
+# A consultant is measured on insurance and accessories from this many deliveries with a statement.
+CONSULTANT_DEALS = 8
+PRICE_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("Under ₹7 lakh", 0, 7e5), ("₹7–10 lakh", 7e5, 10e5), ("₹10–15 lakh", 10e5, 15e5),
+    ("₹15–20 lakh", 15e5, 20e5), ("₹20 lakh and above", 20e5, 1e12),
+)
+ACCESSORY_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("None", -1, 0.5), ("Under ₹5,000", 0.5, 5e3), ("₹5,000–15,000", 5e3, 15e3), ("₹15,000–30,000", 15e3, 30e3),
+    ("₹30,000–60,000", 30e3, 60e3), ("₹60,000 and above", 60e3, 1e12),
+)
+AGE_GROUPS: tuple[tuple[str, int, int], ...] = (
+    ("18–25", 18, 26), ("26–35", 26, 36), ("36–45", 36, 46), ("46–55", 46, 56), ("56 and above", 56, 200),
+)
 _SEGMENTS = {"PV": "PV", "EV": "PV", "CV": "CV"}
 MARKET_FILE = Path(__file__).parent / "p2_templates" / "market_retail.json"
 
@@ -207,30 +227,6 @@ def fold_names(read: dict[str, int], known: Iterable[str]) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- reading the extras
 
-_GATE_PASS_DATES_SQL = """
-    SELECT f.journey_id, f.effective_value #>> '{}' AS value
-    FROM auditcore.journey_document_extracted_fields f
-    JOIN auditcore.evidence e
-      ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
-     AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
-    WHERE f.tenant_id = :t AND f.field_key = 'delivery_date' AND e.document_type_key = 'gate_pass'
-      AND f.effective_value IS NOT NULL
-    ORDER BY f.journey_id, e.linked_at_utc DESC NULLS LAST
-"""
-
-_DELIVERY_ROWS_SQL = """
-    SELECT j.journey_id,
-           (SELECT max(CAST(x.actual_delivered_at AS date)) FROM auditcore.deliveries x
-             WHERE x.tenant_id = j.tenant_id AND x.journey_id = j.journey_id) AS recorded,
-           CAST(COALESCE(
-             (SELECT min(s.first_started_at_utc) FROM auditcore.journey_stage_states s
-               WHERE s.tenant_id = j.tenant_id AND s.journey_id = j.journey_id AND s.stage_code = 'DELIVERY'),
-             j.created_at_utc) AT TIME ZONE COALESCE(p.timezone_name, 'Asia/Kolkata') AS date) AS started
-    FROM auditcore.journeys j
-    LEFT JOIN auditcore.projects p ON p.tenant_id = j.tenant_id
-    WHERE j.tenant_id = :t
-"""
-
 _CLASSIFICATIONS_SQL = """
     SELECT journey_id, deal_type, customer_type, vin_used, vin_manufacture_month, age_reference_kind,
            vehicle_age_days
@@ -282,11 +278,6 @@ def clean_pin(value: Any) -> str | None:
     return digits if re.fullmatch(r"[1-9][0-9]{5}", digits) else None
 
 
-def _usable_day(value: Any, *, floor: date, today: date) -> date | None:
-    day = value if isinstance(value, date) and not isinstance(value, datetime) else parse_extracted_date(value)
-    return day if day is not None and floor <= day <= today else None
-
-
 def dms_bookings(connection: Connection, *, tenant_id: str) -> list[dict[str, Any]]:
     """Every booking in the dealerships' DMS booking dumps, once, as the newest dump has it."""
     out = []
@@ -320,15 +311,6 @@ def load_extras(
     rule), ``deliveryDate`` and its source, the Deal Type, Customer Type, VIN month and age,
     the sales consultant and the DMS PIN."""
     by = {f["journeyId"]: f for f in facts}
-    delivered = delivery_started_ids(connection, tenant_id=tenant_id, journey_ids=list(by))
-    floor = programme_date_floor() or date(1900, 1, 1)
-
-    gate_pass: dict[str, date] = {}
-    for r in ins._rows(connection, _GATE_PASS_DATES_SQL, t=tenant_id):
-        jid = str(r["journey_id"])
-        if jid not in gate_pass and (day := _usable_day(r["value"], floor=floor, today=today)) is not None:
-            gate_pass[jid] = day
-    other = {str(r["journey_id"]): r for r in ins._rows(connection, _DELIVERY_ROWS_SQL, t=tenant_id)}
     classes = {str(r["journey_id"]): r for r in ins._rows(connection, _CLASSIFICATIONS_SQL, t=tenant_id)}
     read_names = {str(r["journey_id"]): (r["value"] or "").strip()
                   for r in ins._rows(connection, _SALES_PERSON_SQL, t=tenant_id)}
@@ -346,16 +328,10 @@ def load_extras(
             spelled[key][re.sub(r"\s+", " ", row["consultant"]).strip().title()] += 1
 
     for jid, fact in by.items():
-        fact["delivered"] = jid in delivered
-        row = other.get(jid) or {}
-        fact["deliveryDate"], fact["deliveryDateSource"] = None, None
-        if fact["delivered"]:
-            for source, day in (("GATE_PASS", gate_pass.get(jid)),
-                                ("RECORDED", _usable_day(row.get("recorded"), floor=floor, today=today)),
-                                ("STARTED", _usable_day(row.get("started"), floor=date(1900, 1, 1), today=today))):
-                if day is not None:
-                    fact["deliveryDate"], fact["deliveryDateSource"] = day, source
-                    break
+        # The delivery and its date are the facts' own (uc03_p2_delivery_facts, one rule for every report).
+        fact["delivered"] = bool(fact["deliveryStarted"])
+        fact["deliveryDate"] = fact["deliveredOn"]
+        fact["deliveryDateSource"] = fact.get("deliveryDateSource")
         c = classes.get(jid) or {}
         fact["dealType"] = c.get("deal_type")
         fact["customerType"] = c.get("customer_type")
@@ -1064,6 +1040,378 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
     }
 
 
+# --------------------------------------------------------------------------- shared cuts
+
+def _median_or_none(values: Iterable[float | None], digits: int = 0) -> float | None:
+    found = [v for v in values if v is not None]
+    if not found:
+        return None
+    middle = ins._median(found)
+    return round(middle, digits) if digits else round(middle)
+
+
+def price_band(fact: dict[str, Any], sound: Callable[[dict[str, Any]], bool]) -> str:
+    price = fact["exShowroom"] if fact["dealSheet"] and sound(fact) else None
+    if not price:
+        return "Price not on file"
+    return next(label for label, low, high in PRICE_BANDS if low <= price < high)
+
+
+def _cuts(deals: list[dict[str, Any]], block: Callable[[list[dict[str, Any]]], dict[str, Any]],
+          sound: Callable[[dict[str, Any]], bool], *, thin: int = ins.THIN_SAMPLE) -> dict[str, list[dict[str, Any]]]:
+    """The same block by dealership, outlet, model, category, customer type, price band, delivery
+    month, district and sales consultant (listed from CONSULTANT_DEALS deliveries)."""
+    def grouped(key_of: Callable[[dict[str, Any]], tuple[str, str, str | None] | None],
+                minimum: int = 1) -> list[dict[str, Any]]:
+        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        labels: dict[str, tuple[str, str | None]] = {}
+        for fact in deals:
+            found = key_of(fact)
+            if found is None:
+                continue
+            key, label, parent = found
+            groups[key].append(fact)
+            labels[key] = (label, parent)
+        rows = [{"key": key, "label": labels[key][0], "parent": labels[key][1], "thin": len(members) < thin,
+                 **block(members)} for key, members in groups.items() if len(members) >= minimum]
+        return sorted(rows, key=lambda r: (-r["deals"], r["label"]))
+
+    return {
+        "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
+        "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
+        "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
+        "categories": grouped(lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
+        "customerTypes": grouped(lambda f: ((f.get("customerType") or "NOT_SET"),
+                                            (f.get("customerType") or "Not set").replace("_", " ").title(), None)),
+        "priceBands": grouped(lambda f: (price_band(f, sound), price_band(f, sound), None)),
+        "months": sorted(grouped(lambda f: (_month(f["deliveryDate"]) or "-", _month(f["deliveryDate"]) or "-", None)),
+                         key=lambda r: r["key"]),
+        "districts": grouped(lambda f: None if not f["districtKey"] else (f["districtKey"], f["district"], None))[:25],
+        "consultants": grouped(lambda f: None if not f.get("consultantKey") else (
+            f"{f['dealerId']}|{f['consultantKey']}", f["consultant"], f["dealer"]), minimum=CONSULTANT_DEALS),
+    }
+
+
+# --------------------------------------------------------------------------- insurance
+
+def _premium(fact: dict[str, Any]) -> float | None:
+    """The premium of the delivery's policy: the statement's charge, else the policy's own."""
+    return ins._value(fact, "insurance") or (fact["policy"] or {}).get("premium")
+
+
+def _inhouse(fact: dict[str, Any]) -> bool:
+    return fact["channel"] in ins._INHOUSE
+
+
+def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
+    deals = [f for f in deliveries if f["statement"]]
+    sound = ins.price_check(deliveries)
+    by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for fact in deals:
+        by_model[_model(fact)].append(fact)
+    network_premium = _median_or_none(_premium(f) for f in deals if _inhouse(f)) or 0
+    # What each model does across the network: its in-house rate and its typical in-house premium.
+    model_rate = {m: sum(1 for f in members if _inhouse(f)) / len(members) for m, members in by_model.items()}
+    model_premium = {m: _median_or_none(_premium(f) for f in members if _inhouse(f)) or network_premium
+                     for m, members in by_model.items()}
+
+    def rate(members: list[dict[str, Any]]) -> float | None:
+        return _median_or_none((100.0 * _premium(f) / f["exShowroom"] for f in members
+                                if _premium(f) and f["dealSheet"] and sound(f) and f["exShowroom"]), 2)
+
+    def block(members: list[dict[str, Any]]) -> dict[str, Any]:
+        inhouse = [f for f in members if _inhouse(f)]
+        outside = [f for f in members if not _inhouse(f)]
+        expected = sum(model_rate[_model(f)] for f in members)
+        return {
+            "deals": len(members), "inhouse": len(inhouse), "inhousePercent": ins._pct(len(inhouse), len(members)),
+            "outside": len(outside), "noPolicy": sum(1 for f in members if f["channel"] == ins.NO_POLICY),
+            "inhousePremium": ins._rupees(sum(_premium(f) or 0 for f in inhouse)),
+            "typicalInhousePremium": _median_or_none(_premium(f) for f in inhouse),
+            "typicalOutsidePremium": _median_or_none(_premium(f) for f in outside if f["policy"]),
+            "inhouseRate": rate(inhouse), "outsideRate": rate([f for f in outside if f["policy"]]),
+            # The premium the outside policies would have brought at each model's typical in-house premium.
+            "lostPremium": ins._rupees(sum(model_premium[_model(f)] for f in outside)),
+            # What the group would write in-house at the network's rate for each of its models.
+            "expectedPercent": ins._pct(expected, len(members)),
+            "gapPolicies": round(len(inhouse) - expected),
+        }
+
+    insurers: dict[str, dict[str, Any]] = {}
+    covers: dict[str, Counter[str]] = defaultdict(Counter)
+    read = Counter()
+    for fact in deals:
+        policy = fact["policy"]
+        if not policy:
+            continue
+        side = "inhouse" if _inhouse(fact) else "outside"
+        name = ins.insurer_group(policy.get("insurer")) or "Insurer not read"
+        entry = insurers.setdefault(name, {"insurer": name, "inhouse": 0, "outside": 0, "premium": 0.0})
+        entry[side] += 1
+        entry["premium"] += _premium(fact) or 0
+        if policy["covers"]:
+            read[side] += 1
+            for cover in {ins.cover_group(c) for c in policy["covers"]} - {None}:
+                covers[cover][side] += 1
+    compared = [(ins._value(f, "insurance"), f["policy"]["premium"]) for f in deals
+                if _inhouse(f) and f["policy"] and f["policy"].get("premium") and ins._value(f, "insurance")]
+    higher = [a - b for a, b in compared if a - b > 100]
+    return {
+        "basis": {"deliveries": len(deliveries), "statementDeals": len(deals),
+                  "withoutStatement": len(deliveries) - len(deals), "thinBelow": ins.THIN_SAMPLE,
+                  "consultantDeals": CONSULTANT_DEALS, "coversReadInhouse": read["inhouse"],
+                  "coversReadOutside": read["outside"]},
+        "network": block(deals),
+        **_cuts(deals, block, sound),
+        "channels": [{"key": key, "label": ins.CHANNEL_LABELS[key], "deals": n, "inhouse": key in ins._INHOUSE}
+                     for key, n in Counter(f["channel"] for f in deals).most_common()],
+        "insurers": sorted(({**i, "premium": ins._rupees(i["premium"])} for i in insurers.values()),
+                           key=lambda r: (-(r["inhouse"] + r["outside"]), r["insurer"]))[:20],
+        "covers": sorted(({"cover": name, "inhousePercent": ins._pct(c["inhouse"], read["inhouse"]),
+                           "outsidePercent": ins._pct(c["outside"], read["outside"])} for name, c in covers.items()),
+                         key=lambda r: -(r["inhousePercent"] or 0)),
+        "statementCheck": {
+            "compared": len(compared), "equal": sum(1 for a, b in compared if abs(a - b) <= 100),
+            "statementHigher": len(higher), "statementHigherAmount": ins._rupees(sum(higher)),
+            "typicalHigher": _median_or_none(higher),
+            "statementLower": sum(1 for a, b in compared if b - a > 100),
+        },
+        "notes": [
+            ("Of deliveries (the vehicle's VIN or chassis number on file) with the account statement (NDC) on "
+             "file. In-house is decided by the one insurance rule: the PC's answer, the premium on the "
+             "statement, the dealer's code on the policy, or a dealer invoice. Everything else, a delivery "
+             "with no policy on file included, is outside."),
+            ("Premium is the statement's insurance charge, else the premium on the policy. Premium rate is the "
+             "premium as a share of the billed ex-showroom, the middle one of the group."),
+            ("Premium not written in-house prices every outside policy at the typical in-house premium of its "
+             "model. It is the premium that went elsewhere, not the dealership's commission on it."),
+            ("Expected is what the group would write in-house at the network's rate for each of its models, so "
+             "a commercial-vehicle outlet is not measured against an SUV outlet. Gap is actual minus expected, "
+             "in policies."),
+            ("Covers are the add-ons printed on the policies whose add-ons were read; each is a share of those "
+             f"policies. A consultant is listed from {CONSULTANT_DEALS} deliveries with a statement."),
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- accessories
+
+def _accessories(fact: dict[str, Any]) -> float:
+    return fact["charged"].get("accessories_cost") or 0.0
+
+
+def accessories_report(deliveries: list[dict[str, Any]], lines: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    deals = [f for f in deliveries if f["statement"]]
+    sound = ins.price_check(deliveries)
+    by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for fact in deals:
+        by_model[_model(fact)].append(fact)
+    model_rupees = {m: sum(_accessories(f) for f in members) / len(members) for m, members in by_model.items()}
+
+    def block(members: list[dict[str, Any]]) -> dict[str, Any]:
+        takers = [f for f in members if _accessories(f) > 0]
+        amount = sum(_accessories(f) for f in members)
+        expected = sum(model_rupees[_model(f)] for f in members)
+        billed = [f for f in takers if f["dealSheet"]]
+        return {
+            "deals": len(members), "takers": len(takers), "attachPercent": ins._pct(len(takers), len(members)),
+            "none": len(members) - len(takers), "amount": ins._rupees(amount) or 0,
+            "perDelivery": _avg(amount, len(members)),
+            "typicalOfTakers": _median_or_none(_accessories(f) for f in takers),
+            "percentOfPrice": _median_or_none((100.0 * _accessories(f) / f["exShowroom"] for f in takers
+                                               if f["dealSheet"] and sound(f) and f["exShowroom"]), 2),
+            # What the group would bill at the network's rupees per delivery for each of its models.
+            "expectedPerDelivery": _avg(expected, len(members)),
+            "gap": ins._rupees(amount - expected),
+            # Takers whose discount lines add up to the accessories billed, or more.
+            "coveredByDiscount": sum(1 for f in billed if ins._given(f) >= _accessories(f)),
+            "coveredByDiscountPercent": ins._pct(sum(1 for f in billed if ins._given(f) >= _accessories(f)), len(billed)),
+        }
+
+    lines = lines or []
+    with_lines: dict[str, float] = defaultdict(float)
+    delivered_ids = {f["journeyId"] for f in deliveries}
+    for line in lines:
+        if line["journeyId"] in delivered_ids:
+            with_lines[line["journeyId"]] += line["net"]
+    takers = [f for f in deals if _accessories(f) > 0]
+    both = [(_accessories(f), with_lines[f["journeyId"]]) for f in takers if with_lines.get(f["journeyId"], 0) > 0]
+    billed = [f for f in deals if f["dealSheet"]]
+    with_acc = [f for f in billed if _accessories(f) > 0]
+    without = [f for f in billed if _accessories(f) <= 0]
+    kit = [f for f in deals if any(d["key"] == "ACCESSORIES_KIT" for d in f["discounts"])]
+    return {
+        "basis": {"deliveries": len(deliveries), "statementDeals": len(deals),
+                  "withoutStatement": len(deliveries) - len(deals), "thinBelow": ins.THIN_SAMPLE,
+                  "consultantDeals": CONSULTANT_DEALS},
+        "network": block(deals),
+        **_cuts(deals, block, sound),
+        "valueBands": [{"band": label, "deals": sum(1 for f in deals if low <= _accessories(f) < high)}
+                       for label, low, high in ACCESSORY_BANDS],
+        "discount": {
+            "withAccessories": {"deals": len(with_acc), "perCar": _avg(sum(ins._given(f) for f in with_acc), len(with_acc))},
+            "withoutAccessories": {"deals": len(without), "perCar": _avg(sum(ins._given(f) for f in without), len(without))},
+            "kitDiscountDeals": len(kit),
+            "kitDiscount": ins._rupees(sum(d["amount"] for f in kit for d in f["discounts"] if d["key"] == "ACCESSORIES_KIT")),
+        },
+        "invoices": {
+            "takers": len(takers), "withInvoice": sum(1 for f in takers if f["journeyId"] in with_lines),
+            "chargedNoInvoice": sum(1 for f in takers if f["journeyId"] not in with_lines),
+            "invoiceNoCharge": sum(1 for f in deals if _accessories(f) <= 0 and f["journeyId"] in with_lines),
+            "compared": len(both), "agree": sum(1 for a, b in both if abs(a - b) <= 0.05 * a),
+            "statementHigher": sum(1 for a, b in both if a > 1.05 * b),
+            "invoiceHigher": sum(1 for a, b in both if b > 1.05 * a),
+        },
+        "items": ins._accessory_block(deals, lines),
+        "notes": [
+            ("Of deliveries (the vehicle's VIN or chassis number on file) with the account statement (NDC) on "
+             "file. Accessories are what the statement charges for accessories; rupees per delivery divides "
+             "them by all the deliveries of the group, takers or not."),
+            ("Expected is what the group would bill at the network's rupees per delivery for each of its "
+             "models, so an outlet selling pick-ups is not measured against one selling SUVs. Gap is actual "
+             "minus expected in rupees: below zero is accessories business the same models bring elsewhere."),
+            ("Covered by discount counts the takers whose discount lines on the Deal add up to the accessories "
+             "billed or more: the customer was billed accessories and given at least as much back. It does "
+             "not say the discount was given for the accessories."),
+            ("The items are read from the accessory tax invoices on file. A statement that charges accessories "
+             "with no accessory invoice on file, and an invoice with nothing on the statement, are counted "
+             "under the invoice check; totals agree when they are within 5%."),
+            f"A consultant is listed from {CONSULTANT_DEALS} deliveries with a statement.",
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- who buys what
+
+_BIRTH_SQL = """
+    SELECT f.journey_id, f.field_key, f.effective_value #>> '{}' AS value
+    FROM auditcore.journey_document_extracted_fields f
+    JOIN auditcore.evidence e
+      ON e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
+     AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
+    WHERE f.tenant_id = :t AND f.field_key IN ('date_of_birth', 'gender') AND f.effective_value IS NOT NULL
+      AND jsonb_typeof(f.effective_value) = 'string'
+"""
+
+
+def birth_year(value: Any, *, latest: int) -> int | None:
+    """The year of birth a KYC paper prints: a full date, or the year alone (older Aadhaar cards)."""
+    raw = str(value or "").strip()
+    year = int(raw) if re.fullmatch(r"(19|20)[0-9]{2}", raw) else getattr(parse_extracted_date(raw), "year", None)
+    return year if year is not None and 1920 <= year <= latest else None
+
+
+def load_buyers(connection: Connection, *, tenant_id: str, facts: list[dict[str, Any]], today: date) -> None:
+    """Adds ``age`` (in the year of delivery, from the year of birth most of the Journey's KYC papers
+    print) and ``gender`` ("M" / "F") to every fact; None where the papers give none."""
+    years: dict[str, Counter[int]] = defaultdict(Counter)
+    genders: dict[str, Counter[str]] = defaultdict(Counter)
+    for r in ins._rows(connection, _BIRTH_SQL, t=tenant_id):
+        jid = str(r["journey_id"])
+        if r["field_key"] == "date_of_birth":
+            if (year := birth_year(r["value"], latest=today.year - 18)) is not None:
+                years[jid][year] += 1
+        else:
+            word = str(r["value"] or "").upper()
+            if "FEMALE" in word:
+                genders[jid]["F"] += 1
+            elif "MALE" in word:
+                genders[jid]["M"] += 1
+    for fact in facts:
+        jid = fact["journeyId"]
+        fact["age"], fact["gender"] = None, None
+        if years.get(jid):
+            reference = fact.get("deliveryDate") or fact["bookingDate"] or today
+            fact["age"] = reference.year - years[jid].most_common(1)[0][0]
+        if genders.get(jid):
+            fact["gender"] = genders[jid].most_common(1)[0][0]
+
+
+def age_group(age: int) -> str:
+    return next((label for label, low, high in AGE_GROUPS if low <= age < high), AGE_GROUPS[-1][0])
+
+
+def buyers_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
+    people = [f for f in deliveries if (f.get("customerType") or "INDIVIDUAL") == "INDIVIDUAL"]
+    aged = [f for f in people if f.get("age") is not None and 18 <= f["age"] <= 95]
+    sound = ins.price_check(deliveries)
+    labels = [label for label, _low, _high in AGE_GROUPS]
+
+    def profile(members: list[dict[str, Any]]) -> dict[str, Any]:
+        deals = [f for f in members if f["statement"]]
+        billed = [f for f in members if f["dealSheet"]]
+        return {
+            "deliveries": len(members), "sharePercent": ins._pct(len(members), len(aged)),
+            "typicalAge": _median_or_none(f["age"] for f in members if f.get("age") is not None),
+            "passengerPercent": ins._pct(sum(1 for f in members if (f["category"] or "") in ("PV", "EV")), len(members)),
+            "commercialPercent": ins._pct(sum(1 for f in members if f["category"] == "CV"), len(members)),
+            "electricPercent": ins._pct(sum(1 for f in members if f["category"] == "EV"), len(members)),
+            "typicalExShowroom": ins._rupees(ins._median(f["exShowroom"] for f in billed if sound(f) and f["exShowroom"])),
+            "statementDeals": len(deals),
+            "financedPercent": ins._pct(sum(1 for f in deals if ins._taken(f, "finance")), len(deals)),
+            "inhouseInsurancePercent": ins._pct(sum(1 for f in deals if _inhouse(f)), len(deals)),
+            "accessoriesPerDelivery": _avg(sum(_accessories(f) for f in deals), len(deals)),
+            "extendedWarrantyPercent": ins._pct(sum(1 for f in deals if ins._taken(f, "extendedWarranty")), len(deals)),
+            "discountPerCar": _avg(sum(ins._given(f) for f in billed), len(billed)),
+            "topModels": [{"model": model, "deliveries": n}
+                          for model, n in Counter(_model(f) for f in members).most_common(5)],
+        }
+
+    def split(members: list[dict[str, Any]]) -> dict[str, int]:
+        counts = Counter(age_group(f["age"]) for f in members)
+        return {label: counts[label] for label in labels}
+
+    def grouped(key_of: Callable[[dict[str, Any]], tuple[str, str, str | None]]) -> list[dict[str, Any]]:
+        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        names: dict[str, tuple[str, str | None]] = {}
+        for fact in aged:
+            key, label, parent = key_of(fact)
+            groups[key].append(fact)
+            names[key] = (label, parent)
+        rows = []
+        for key, members in groups.items():
+            bands = split(members)
+            rows.append({
+                "key": key, "label": names[key][0], "parent": names[key][1], "deliveries": len(members),
+                "thin": len(members) < ins.THIN_SAMPLE,
+                "typicalAge": _median_or_none(f["age"] for f in members), "bands": bands,
+                "under36Percent": ins._pct(bands[labels[0]] + bands[labels[1]], len(members)),
+                "over45Percent": ins._pct(bands[labels[3]] + bands[labels[4]], len(members)),
+                "femalePercent": ins._pct(sum(1 for f in members if f.get("gender") == "F"),
+                                          sum(1 for f in members if f.get("gender"))),
+            })
+        return sorted(rows, key=lambda r: (-r["deliveries"], r["label"]))
+
+    known = [f for f in people if f.get("gender")]
+    return {
+        "basis": {
+            "deliveries": len(deliveries), "individuals": len(people), "notIndividuals": len(deliveries) - len(people),
+            "withAge": len(aged), "withoutAge": len(people) - len(aged), "withGender": len(known),
+            "thinBelow": ins.THIN_SAMPLE,
+        },
+        "ageGroups": labels,
+        "network": profile(aged),
+        "groups": [{"group": label, **profile([f for f in aged if age_group(f["age"]) == label])} for label in labels],
+        "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
+        "categories": grouped(lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
+        "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
+        "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
+        "genders": [{"gender": name, **profile([f for f in known if f["gender"] == key])}
+                    for key, name in (("M", "Men"), ("F", "Women"))],
+        "notes": [
+            ("Deliveries to Individual customers (the vehicle's VIN or chassis number on file). A Corporate or "
+             "Company delivery is left out: the date of birth on its file is the signatory's."),
+            ("Age is the customer's age in the year of delivery, from the year of birth on the Aadhaar, PAN or "
+             "KYC form on the Journey; where the papers print different years, the year most of them print. "
+             "Gender is as the Aadhaar prints it. A customer whose papers give neither is not in the figures."),
+            ("Product and discount figures of an age group are on its deliveries with the account statement "
+             "(NDC) or deal sheet on file. These describe who bought; they are not a reason to treat a "
+             "customer differently."),
+            f"A model or outlet with fewer than {ins.THIN_SAMPLE} such deliveries is marked.",
+        ],
+    }
+
+
 # --------------------------------------------------------------------------- the endpoint
 
 def _in_scope(fact: dict[str, Any], *, outlet_ids: set[str] | None, dealer_id: UUID | None,
@@ -1112,6 +1460,13 @@ def build_report(
         body = products_report(deliveries)
     elif report == "discount":
         body = discount_report(deliveries)
+    elif report == "insurance":
+        body = insurance_report(deliveries)
+    elif report == "accessories":
+        body = accessories_report(deliveries, ins.accessory_lines(connection, tenant_id=tenant_id))
+    elif report == "buyers":
+        load_buyers(connection, tenant_id=tenant_id, facts=deliveries, today=today)
+        body = buyers_report(deliveries)
     elif report == "consultants":
         body = consultants_report(deliveries)
     elif report == "stock":
