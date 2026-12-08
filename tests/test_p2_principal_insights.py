@@ -353,6 +353,24 @@ def test_growth_sets_the_state_the_maker_and_the_dealership_against_the_year_bef
     assert body["state"]["segments"][0]["dealers"][0]["sharePercent"][-3:] == [33.3, 50.0, None]
 
 
+def test_the_dealerships_together_are_compared_only_on_months_every_one_of_them_is_measured_in():
+    deliveries = ([_fact(deliveryDate=date(2026, 11, 12)) for _ in range(90)]
+                  + [_fact(deliveryDate=date(2026, 12, 2)) for _ in range(5)]
+                  + [_fact(deliveryDate=date(2026, 12, 2), dealer="Dealer B", dealerId="d2") for _ in range(7)]
+                  + [_fact(deliveryDate=date(2026, 11, 20), dealer="Dealer B", dealerId="d2") for _ in range(40)])
+    register = (_register("Dealer A", date(2026, 10, 2), 100) + _register("Dealer A", date(2026, 11, 5), 88)
+                + _register("Dealer B", date(2026, 11, 1), 60) + _register("Dealer B", date(2026, 11, 2), 3))
+    growth = principal.market_report(deliveries, figures=_state(), today=date(2026, 12, 8), register=register)["growth"]
+    together = growth["all"]
+    # October is whole for Dealer A only, so the two together are measured from November.
+    assert together["months"] == ["2026-10", "2026-11", "2026-12"] and together["units"] == [100, 153, 12]
+    assert together["measured"] == [False, True, False] and together["changes"] == []
+    assert together["sharePercent"] == [None, 85.0, None]
+    # The month to date adds both dealerships' days; the same days of November come from each one's record.
+    assert together["monthToDate"] == {"month": "2026-12", "throughDay": 2, "units": 12, "previousMonth": "2026-11",
+                                       "previousSameDays": 63}
+
+
 def test_a_register_row_takes_its_segment_from_its_journey_else_from_the_registers_own_model_text():
     facts = [_fact(journeyId="j1", category="CV"), _fact(journeyId="j2", category="EV")]
     register = [

@@ -1144,8 +1144,11 @@ def growth_block(raw: dict[str, Any], own: dict[str, Any], *, home_maker: str) -
         if current in mine:
             def chosen(name: str, month: str) -> Counter[tuple[str, date]]:
                 return days[record[(name, month)]["source"]] if (name, month) in record else Counter()
-            this_month = {day: n for name in names for (who, day), n in chosen(name, current).items()
-                          if who == name and _month(day) == current}
+            this_month: Counter[date] = Counter()
+            for name in names:
+                for (who, day), n in chosen(name, current).items():
+                    if who == name and _month(day) == current:
+                        this_month[day] += n
             if this_month:
                 through = max(this_month).day
                 earlier = max((m for m in mine if m < current), default=None)
