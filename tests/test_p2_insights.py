@@ -5,6 +5,7 @@ and the endpoint on a real Postgres."""
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
@@ -186,12 +187,17 @@ def test_insurance_report_names_the_agents_outside_policies_went_through():
     network = report["network"]
     assert (network["deals"], network["inhouse"], network["outside"], network["noPolicy"]) == (6, 2, 3, 1)
     assert network["inhousePremium"] == 90000 and network["outsidePremium"] == 75000
-    assert network["inhousePercent"] == 33.3 and network["channels"][insights.OUTSIDE_UNCONFIRMED] == 2
+    assert network["inhousePercent"] == 33.3
+    # One uniform answer per deal (owner, 2026-12-08): in-house, outside or no policy -- never
+    # which document or whose answer decided it.
+    assert network["channels"] == {"INHOUSE": 2, "OUTSIDE": 3, "NO_POLICY": 1}
+    assert report["channelLabels"] == {"INHOUSE": "In-house", "OUTSIDE": "Outside", "NO_POLICY": "No policy on file"}
+    assert not re.search(r"\bPC\b|confirm", json.dumps(report, default=str), re.IGNORECASE)
     # Two spellings of one agent code are one agent, across outlets.
     first = report["outsideAgents"][0]
     assert (first["agent"], first["policies"], first["premium"]) == ("Saswati Dhar", 2, 50000)
     assert {o["outlet"] for o in first["outlets"]} == {"Outlet 1", "Outlet 2"}
-    assert report["outsideAgents"][1]["agent"] == "Policy Bazaar" and report["outsideAgents"][1]["confirmedOutside"] == 1
+    assert report["outsideAgents"][1]["agent"] == "Policy Bazaar" and "confirmedOutside" not in report["outsideAgents"][1]
     assert report["dealerCodeOffStatement"]["policies"] == 1 and report["dealerCodeOffStatement"]["premium"] == 40000
     assert report["insurers"][0] == {"insurer": "ICICI Lombard", "policies": 5, "premium": 165000, "inhouse": 2,
                                      "outside": 3, "sharePercent": 100.0}

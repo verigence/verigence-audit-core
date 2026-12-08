@@ -3,6 +3,8 @@ arithmetic of every report is tested on facts written here; the reading of the f
 checked on the live data by the one-shot verify workflow (tools/principal_insights_verify.py)."""
 from __future__ import annotations
 
+import json
+import re
 from datetime import date
 from uuid import uuid4
 
@@ -64,6 +66,12 @@ def test_a_delivery_is_counted_in_its_delivery_month_and_a_booking_only_as_open(
     assert body["network"]["typicalDaysToDeliver"] == 10.0 and body["basis"]["dealTypeNotSet"] == 1
 
 
+def _uniform_insurance(body):
+    """Insurance is reported one way (owner, 2026-12-08): in-house, outside or no policy on
+    file. Which document or whose answer decided it is never in what a report returns."""
+    assert not re.search(r"\bPC\b|confirm", json.dumps(body, default=str), re.IGNORECASE)
+
+
 def test_products_are_of_deliveries_with_the_statement_and_charged_per_delivery():
     deliveries = [
         _fact(charged={"rsa_amount": 2000.0, "fastag_amount": 600.0, "accessories_cost": 30000.0}),
@@ -77,6 +85,8 @@ def test_products_are_of_deliveries_with_the_statement_and_charged_per_delivery(
     assert cells["rsa"]["count"] == 1 and cells["rsa"]["percent"] == 25.0
     assert cells["accessories"]["count"] == 2 and cells["accessories"]["perDelivery"] == 10000
     assert body["network"]["perDelivery"] == round((2000 + 600 + 30000 + 10000) / 4)
+    _uniform_insurance(body)
+    assert body["insuranceChannels"] == [{"key": "NO_POLICY", "label": "No policy on file", "deals": 4, "inhouse": False}]
 
 
 def test_outscope_is_set_against_inscope_model_by_model():
@@ -293,6 +303,8 @@ def test_insurance_sets_inhouse_against_outside_and_prices_what_went_outside():
     cover = next(c for c in body["covers"] if c["cover"] == insights.cover_group("Engine Protect"))
     assert (cover["inhousePercent"], cover["outsidePercent"]) == (100.0, 0.0)
     assert body["statementCheck"]["compared"] == 7 and body["statementCheck"]["equal"] == 7
+    _uniform_insurance(body)
+    assert [(c["label"], c["deals"]) for c in body["channels"]] == [("In-house", 7), ("Outside", 5)]
 
 
 def test_accessories_are_measured_against_what_the_same_models_bring():

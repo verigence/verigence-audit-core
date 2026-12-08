@@ -135,7 +135,7 @@ DOCUMENT_GAP = 5_000
 PRODUCTS: tuple[tuple[str, str, str], ...] = (
     ("finance", "Finance", "A finance record stands on the Journey."),
     ("insurance", "In-house insurance",
-     "The PC confirmed in-house, the statement charges the premium, or the policy carries the dealer's code."),
+     "The insurance on the vehicle was placed through the dealership."),
     ("accessories", "Accessories", "The statement charges accessories."),
     ("fastag", "FASTag", "The statement charges FASTag."),
     ("rsa", "RSA", "The statement charges roadside assistance."),
@@ -146,17 +146,25 @@ PRODUCTS: tuple[tuple[str, str, str], ...] = (
 INHOUSE_CONFIRMED, INHOUSE_STATEMENT = "INHOUSE_CONFIRMED", "INHOUSE_STATEMENT"
 INHOUSE_DEALER_CODE, INHOUSE_INVOICE = "INHOUSE_DEALER_CODE", "INHOUSE_INVOICE"
 EXTERNAL_CONFIRMED, OUTSIDE_UNCONFIRMED, NO_POLICY = "EXTERNAL_CONFIRMED", "OUTSIDE_UNCONFIRMED", "NO_POLICY"
-CHANNEL_LABELS = {
-    INHOUSE_STATEMENT: "In-house: premium on the statement",
-    INHOUSE_DEALER_CODE: "In-house: dealer's code on the policy",
-    INHOUSE_INVOICE: "In-house: premium on the dealer invoice",
-    INHOUSE_CONFIRMED: "In-house: confirmed by the PC",
-    EXTERNAL_CONFIRMED: "Outside: confirmed by the PC",
-    OUTSIDE_UNCONFIRMED: "Outside the dealer's code, not confirmed",
-    NO_POLICY: "No policy on file",
-}
 _INHOUSE = (INHOUSE_CONFIRMED, INHOUSE_STATEMENT, INHOUSE_DEALER_CODE, INHOUSE_INVOICE)
 _OUTSIDE = (EXTERNAL_CONFIRMED, OUTSIDE_UNCONFIRMED)
+# What a report shows of a Journey's insurance (owner, 2026-12-08): in-house, outside,
+# or no policy on file -- one uniform answer. The channels above are how the one rule
+# reached it (which document, whose answer); that stays inside and is never reported.
+PLACED_INHOUSE, PLACED_OUTSIDE = "INHOUSE", "OUTSIDE"
+PLACEMENT_LABELS = {PLACED_INHOUSE: "In-house", PLACED_OUTSIDE: "Outside", NO_POLICY: "No policy on file"}
+
+
+def placement(channel: str) -> str:
+    """The uniform answer a report shows for one of the rule's channels."""
+    if channel in _INHOUSE:
+        return PLACED_INHOUSE
+    return PLACED_OUTSIDE if channel in _OUTSIDE else NO_POLICY
+
+
+def placement_counts(members: list[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter(placement(f["channel"]) for f in members)
+    return {key: counts.get(key, 0) for key in PLACEMENT_LABELS}
 
 OVER, KIT_AS_CASH, UNKNOWN, UNDER = "OVER_ENTITLEMENT", "KIT_AS_CASH", "ENTITLEMENT_UNKNOWN", "UNDER_ENTITLEMENT"
 UNLESS_INHOUSE = "OVER_UNLESS_INHOUSE"
@@ -951,17 +959,17 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
                      or (fact["policy"] or {}).get("premium") or 0.0)
 
     def channel_block(members: list[dict[str, Any]]) -> dict[str, Any]:
-        counts = Counter(f["channel"] for f in members)
+        counts = placement_counts(members)
         inhouse = [f for f in members if f["channel"] in _INHOUSE]
         outside = [f for f in members if f["channel"] in _OUTSIDE]
         return {
             "deals": len(members),
-            "channels": {key: counts.get(key, 0) for key in CHANNEL_LABELS},
+            "channels": counts,
             "inhouse": len(inhouse), "inhousePercent": _pct(len(inhouse), len(members)),
             "inhousePremium": _rupees(sum(premium(f) for f in inhouse)),
             "outside": len(outside), "outsidePercent": _pct(len(outside), len(members)),
             "outsidePremium": _rupees(sum(premium(f) for f in outside)),
-            "noPolicy": counts.get(NO_POLICY, 0),
+            "noPolicy": counts[NO_POLICY],
         }
 
     def grouped(key_of: Callable[[dict[str, Any]], tuple[str, str, str | None]]) -> list[dict[str, Any]]:
@@ -982,12 +990,11 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
             continue
         key, name, code = _agent(fact["policy"] or {})
         entry = agents.setdefault(key, {"key": key, "names": Counter(), "code": code, "policies": 0,
-                                        "premium": 0.0, "confirmedOutside": 0, "dealers": Counter(),
+                                        "premium": 0.0, "dealers": Counter(),
                                         "outlets": Counter(), "journeys": []})
         entry["names"][name] += 1
         entry["policies"] += 1
         entry["premium"] += premium(fact)
-        entry["confirmedOutside"] += fact["channel"] == EXTERNAL_CONFIRMED
         entry["dealers"][fact["dealer"]] += 1
         entry["outlets"][fact["outlet"]] += 1
         entry["journeys"].append({"journeyId": fact["journeyId"], "reference": fact["reference"]})
@@ -1009,13 +1016,13 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
         first["journeys"].extend(entry["journeys"])
         first["codes"].extend(c for c in entry["codes"] if c not in first["codes"])
         first["code"] = first["code"] or entry["code"]
-        for field in ("policies", "premium", "confirmedOutside"):
+        for field in ("policies", "premium"):
             first[field] += entry[field]
     agents = {a["key"]: a for a in by_name.values()}
     agent_rows = [{
         "key": a["key"], "agent": a["names"].most_common(1)[0][0], "code": a["code"], "codes": a["codes"],
         "policies": a["policies"],
-        "premium": _rupees(a["premium"]), "confirmedOutside": a["confirmedOutside"],
+        "premium": _rupees(a["premium"]),
         "dealers": [name for name, _n in a["dealers"].most_common()],
         "outlets": [{"outlet": name, "policies": n} for name, n in a["outlets"].most_common()],
         "journeys": a["journeys"][:25],
@@ -1065,7 +1072,7 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
                   "policiesWithCovers": len(with_covers),
                   "renewalDatesRead": sum(1 for f in with_policy if f["policyEnd"] is not None),
                   "thinBelow": THIN_SAMPLE},
-        "channelLabels": CHANNEL_LABELS,
+        "channelLabels": PLACEMENT_LABELS,
         "network": channel_block(deals),
         "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
@@ -1080,11 +1087,10 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
         "covers": cover_rows,
         "renewals": renewal_rows,
         "notes": [
-            ("In-house, in this order: the PC's confirmation; the premium charged on the dealer's statement or "
-            "cost sheet; the dealer's own Agent / MISP code on the policy; the premium billed on a dealer "
-            "invoice. A policy on file with none of these is outside the dealer's code and not confirmed."),
+            ("In-house is insurance placed through the dealership; outside is a policy placed elsewhere. A deal "
+            "with no policy on file is counted on its own."),
             "Premium is the statement's insurance charge; where the statement charges none, the policy's premium.",
-            ("Outside agents lists every policy that is outside the dealer's code, grouped by the agent code "
+            ("Outside agents lists every outside policy, grouped by the agent code "
             "printed on the policy (by the agent's name where no code was read)."),
             "Add-on covers are counted once per policy, on the policies where the cover list was read.",
         ],

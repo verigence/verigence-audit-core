@@ -493,15 +493,15 @@ def products_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
                  "perDelivery": earned(members)} for key, members in groups.items()]
         return sorted(rows, key=lambda r: (-r["deals"], r["label"]))
 
-    channels = Counter(f["channel"] for f in deals)
+    placed = ins.placement_counts(deals)
     return {
         "basis": {"deliveries": len(deliveries), "statementDeals": len(deals),
                   "withoutStatement": len(deliveries) - len(deals), "thinBelow": ins.THIN_SAMPLE},
         "products": [{"key": key, "label": label, "how": how} for key, label, how in ins.PRODUCTS],
         "network": {"deals": len(deals), "products": cells(deals), "perDelivery": earned(deals)},
-        "insuranceChannels": [{"key": key, "label": ins.CHANNEL_LABELS[key], "deals": channels[key],
-                               "inhouse": key in ins._INHOUSE}
-                              for key in ins.CHANNEL_LABELS if channels[key]],
+        "insuranceChannels": [{"key": key, "label": label, "deals": placed[key],
+                               "inhouse": key == ins.PLACED_INHOUSE}
+                              for key, label in ins.PLACEMENT_LABELS.items() if placed[key]],
         "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
         "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
@@ -510,9 +510,9 @@ def products_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
             ("Every figure is of deliveries (the vehicle's VIN or chassis number on file) that have the account "
              "statement (NDC) or Tally customer ledger on file: the statement is where FASTag, RSA, extended "
              "warranty, accessories and insurance are charged. A delivery with no statement yet is not counted."),
-            ("A product is taken when the statement charges it; in-house insurance by the one insurance rule "
-             "(the PC's answer, the premium on the statement, the dealer's code on the policy, or a dealer "
-             "invoice); finance when a finance record stands; scrappage when a Certificate of Deposit is on file."),
+            ("A product is taken when the statement charges it; in-house insurance when the insurance was placed "
+             "through the dealership; finance when a finance record stands; scrappage when a Certificate of "
+             "Deposit is on file."),
             ("Charged per delivery adds the insurance premium, accessories, FASTag, RSA and extended warranty "
              "charged with the car and divides by all the deliveries of the group, taken or not. It is what "
              "the customer was charged, not the dealership's margin."),
@@ -1163,8 +1163,8 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
                   "coversReadOutside": read["outside"]},
         "network": block(deals),
         **_cuts(deals, block, sound),
-        "channels": [{"key": key, "label": ins.CHANNEL_LABELS[key], "deals": n, "inhouse": key in ins._INHOUSE}
-                     for key, n in Counter(f["channel"] for f in deals).most_common()],
+        "channels": [{"key": key, "label": label, "deals": n, "inhouse": key == ins.PLACED_INHOUSE}
+                     for key, label in ins.PLACEMENT_LABELS.items() if (n := ins.placement_counts(deals)[key])],
         "insurers": sorted(({**i, "premium": ins._rupees(i["premium"])} for i in insurers.values()),
                            key=lambda r: (-(r["inhouse"] + r["outside"]), r["insurer"]))[:20],
         "covers": sorted(({"cover": name, "inhousePercent": ins._pct(c["inhouse"], read["inhouse"]),
@@ -1178,8 +1178,7 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "notes": [
             ("Of deliveries (the vehicle's VIN or chassis number on file) with the account statement (NDC) on "
-             "file. In-house is decided by the one insurance rule: the PC's answer, the premium on the "
-             "statement, the dealer's code on the policy, or a dealer invoice. Everything else, a delivery "
+             "file. In-house is insurance placed through the dealership. Everything else, a delivery "
              "with no policy on file included, is outside."),
             ("Premium is the statement's insurance charge, else the premium on the policy. Premium rate is the "
              "premium as a share of the billed ex-showroom, the middle one of the group."),
