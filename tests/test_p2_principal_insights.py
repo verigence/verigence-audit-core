@@ -241,17 +241,128 @@ def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deli
     pv = next(h for h in body["home"] if h["segment"] == "PV")
     assert pv["units"] == [50000, 60000, None] and pv["changePercent"] == [None, 20.0, None]
     assert pv["industryChangePercent"] == [None, 25.0, None]
-    # One delivery in September is no base to measure October's change or a rate from.
-    assert pv["dealerships"] == [1, 60, 90] and pv["dealershipsChangePercent"] == [None, None, 50.0]
+    # With no DMS delivery register, the first month with enough deliveries (October) may be a part
+    # month, and November is the month to date: neither is a base to measure a change or a share from.
+    assert pv["dealerships"] == [1, 60, 90] and pv["dealershipsChangePercent"] == [None, None, None]
     assert pv["perThousand"] == [None, 1.0, None]
-    # In the state: the maker's registrations, and the dealerships' deliveries as a share of them.
+    # In the state: the maker's registrations, and the dealerships' deliveries beside them.
     odisha = body["state"]["segments"][0]
     assert odisha["home"] == [1000, 1200, 900] and odisha["homeSharePercent"] == [25.0, 24.0, 30.0]
-    assert odisha["dealerships"] == [1, 60, 90] and odisha["dealershipsSharePercent"] == [None, 5.0, 10.0]
-    assert odisha["dealers"] == [{"dealer": "Dealer A", "units": [1, 60, 90], "sharePercent": [None, 5.0, 10.0]}]
+    assert odisha["dealerships"] == [1, 60, 90] and odisha["dealershipsSharePercent"] == [None, None, None]
+    assert odisha["dealers"] == [{"dealer": "Dealer A", "units": [1, 60, 90], "sharePercent": [None, None, None]}]
+    assert body["growth"] is None and body["territory"] is None      # no year-before months, no districts on file
     assert "state note" in body["notes"]
     a = next(d for d in body["dealers"] if d["dealer"] == "Dealer A")
     assert a["total"] == [1, 60, 90] and a["segments"] == [{"segment": "PV", "units": [1, 60, 90]}]
+
+
+def _state(**over):
+    """Two years of a small state: the market and the home maker month by month."""
+    months = [f"{year}-{month:02d}" for year in (2025, 2026) for month in range(1, 13)]
+    market = [1000] * 12 + [1200] * 9 + [2000, 1500, 300]
+    home = [100] * 12 + [150] * 9 + [300, 180, 40]
+    rival = [400] * 12 + [420] * 9 + [700, 600, 100]
+    state = {
+        "geography": "Odisha", "collectedOn": "2026-12-08", "monthToDate": "2026-12", "months": months,
+        "source": {"title": "VAHAN", "url": "https://example.org"}, "notes": [],
+        "segments": [{"segment": "PV", "label": "Cars", "totalLabel": "Makers listed", "total": market,
+                      "makers": [{"maker": "Mahindra & Mahindra", "units": home}, {"maker": "Rival", "units": rival}],
+                      "electric": {"maker": "Mahindra & Mahindra", "units": [10] * 12 + [30] * 12}}],
+        "districts": {"months": months, "rows": [
+            {"district": "Cuttack", "offices": ["Kataka"],
+             "PV": {"home": [60] * 12 + [90] * 9 + [180, 100, 20], "total": [600] * 12 + [700] * 9 + [1200, 900, 200]},
+             "CV": {"home": [0] * 24, "total": [0] * 24}},
+            {"district": "Puri", "offices": ["Puri"],
+             "PV": {"home": [40] * 12 + [60] * 9 + [120, 80, 20], "total": [400] * 12 + [500] * 9 + [800, 600, 100]},
+             "CV": {"home": [0] * 24, "total": [0] * 24}}]},
+    }
+    return {"geography": "India", "collectedOn": "2026-12-08", "notes": [], "sources": [], "series": [],
+            "state": {**state, **over}}
+
+
+def _register(dealer, day, n, *, model="SUV", segment="PV"):
+    return [{"dealerId": dealer, "dealer": dealer, "outletId": None, "day": day, "journeyId": None, "model": model,
+             "segment": segment} for _ in range(n)]
+
+
+def test_a_dealership_is_counted_from_the_fuller_of_its_two_records_and_measured_only_on_whole_months():
+    # October: Verigence holds 60 of the 100 vehicles in the dealership's own DMS delivery register.
+    deliveries = ([_fact(deliveryDate=date(2026, 10, 20)) for _ in range(60)]
+                  + [_fact(deliveryDate=date(2026, 11, 12)) for _ in range(90)]
+                  + [_fact(deliveryDate=date(2026, 12, 3)) for _ in range(12)])
+    register = (_register("Dealer A", date(2026, 10, 2), 100) + _register("Dealer A", date(2026, 11, 5), 88)
+                + _register("Dealer A", date(2026, 12, 4), 9))
+    held = principal.own_units(deliveries, register, today=date(2026, 12, 8))
+    assert held["record"][("Dealer A", "2026-10")] == {"verigence": 60, "register": 100, "source": "DMS"}
+    assert held["record"][("Dealer A", "2026-11")] == {"verigence": 90, "register": 88, "source": "VERIGENCE"}
+    assert held["units"][("Dealer A", "2026-10", "PV")] == 100 and held["units"][("Dealer A", "2026-11", "PV")] == 90
+    # The register starts on 2 October, so October is whole; December is the month to date.
+    assert held["measured"]["Dealer A"] == {"2026-10", "2026-11"}
+    # A register that starts mid-month leaves that month out.
+    late = principal.own_units(deliveries, _register("Dealer A", date(2026, 10, 19), 70) + register[100:],
+                               today=date(2026, 12, 8))
+    assert late["measured"]["Dealer A"] == {"2026-11"}
+
+
+def test_growth_sets_the_state_the_maker_and_the_dealership_against_the_year_before():
+    deliveries = ([_fact(deliveryDate=date(2026, 10, 20)) for _ in range(60)]
+                  + [_fact(deliveryDate=date(2026, 11, 12), district="Cuttack") for _ in range(50)]
+                  + [_fact(deliveryDate=date(2026, 11, 12), district="Puri") for _ in range(30)]
+                  + [_fact(deliveryDate=date(2026, 11, 12)) for _ in range(10)]
+                  + [_fact(deliveryDate=date(2026, 12, 3)) for _ in range(12)])
+    register = _register("Dealer A", date(2026, 10, 2), 100) + _register("Dealer A", date(2026, 11, 5), 88)
+    body = principal.market_report(deliveries, figures=_state(), today=date(2026, 12, 8), register=register)
+    growth = body["growth"]
+    assert growth["year"] == "2026" and growth["through"] == "2026-11" and len(growth["months"]) == 11
+    pv = growth["segments"][0]
+    # January to November: 1,200 x 9 + 2,000 + 1,500 against 1,000 x 11.
+    assert pv["ytd"]["market"] == 14300 and pv["ytd"]["marketLastYear"] == 11000 and pv["ytd"]["marketYoyPercent"] == 30.0
+    assert pv["ytd"]["home"] == 1830 and pv["ytd"]["homeYoyPercent"] == 66.4
+    assert pv["ytd"]["sharePercent"] == 12.8 and pv["ytd"]["shareLastYearPercent"] == 10.0 and pv["ytd"]["sharePoints"] == 2.8
+    assert pv["marketYoyPercent"][-1] == 50.0 and pv["homeYoyPercent"][-1] == 80.0 and pv["sharePoints"][-1] == 2.0
+    assert pv["recent"]["months"] == ["2026-09", "2026-10", "2026-11"] and pv["recent"]["marketYoyPercent"] == 56.7
+    assert [(m["maker"], m["units"], m["yoyPercent"], m["sharePoints"], m["home"]) for m in pv["makers"]] == [
+        ("Rival", 5080, 15.5, -4.5, False), ("Mahindra & Mahindra", 1830, 66.4, 2.8, True)]
+    assert pv["electric"] == {"units": 330, "lastYear": 110, "yoyPercent": 200.0}
+    dealer = growth["dealers"][0]
+    assert dealer["months"] == ["2026-10", "2026-11", "2026-12"] and dealer["units"] == [100, 90, 12]
+    assert dealer["verigence"] == [60, 90, 12] and dealer["register"] == [100, 88, None]
+    assert dealer["fromRegister"] == [True, False, False] and dealer["measured"] == [True, True, False]
+    # Of the maker's registrations in the state: 100 of 300, then 90 of 180; December is to date.
+    assert dealer["sharePercent"] == [33.3, 50.0, None]
+    change = dealer["changes"][0]
+    assert (change["from"], change["to"], change["dealerPercent"]) == ("2026-10", "2026-11", -10.0)
+    assert change["homePercent"] == -40.0 and change["marketPercent"] == -25.0
+    # The market fell, the maker lost share of it, and the dealership took more of the maker: the parts add up.
+    assert change["marketEffect"] < 0 and change["homeShareEffect"] < 0 and change["ownShareEffect"] > 0
+    assert round(change["marketEffect"] + change["homeShareEffect"] + change["ownShareEffect"], 1) == -10.0
+    assert dealer["monthToDate"] == {"month": "2026-12", "throughDay": 3, "units": 12, "previousMonth": "2026-11",
+                                     "previousSameDays": 0}
+    assert growth["all"] is None                                     # one dealership: no line for them together
+    # District by district, the latest whole month (November).
+    territory = body["territory"]
+    assert territory["month"] == "2026-11" and territory["coverage"] == {"deliveries": 90, "withDistrict": 80}
+    cuttack = next(d for d in territory["districts"] if d["district"] == "Cuttack")
+    assert cuttack["pv"]["home"] == 90 * 9 + 280 and cuttack["pv"]["market"] == 700 * 9 + 2100
+    assert cuttack["pv"]["sharePercent"] == 13.0 and cuttack["deliveries"] == 50 and cuttack["monthHome"] == 100
+    assert cuttack["pv"]["shareLastYearPercent"] == 10.0 and cuttack["pv"]["sharePoints"] == 3.0
+    assert cuttack["pv"]["homeYoyPercent"] == 65.2 and cuttack["pv"]["marketYoyPercent"] == 27.3
+    assert cuttack["shareOfHomePercent"] == 50.0 and cuttack["dealers"] == [{"dealer": "Dealer A", "deliveries": 50, "pv": 50, "cv": 0}]
+    assert territory["state"]["pv"]["sharePercent"] == 12.8
+    # The state's own block: a share only for the months the dealership is measured in.
+    assert body["state"]["segments"][0]["dealers"][0]["sharePercent"][-3:] == [33.3, 50.0, None]
+
+
+def test_a_register_row_takes_its_segment_from_its_journey_else_from_the_registers_own_model_text():
+    facts = [_fact(journeyId="j1", category="CV"), _fact(journeyId="j2", category="EV")]
+    register = [
+        {"journeyId": "j1", "model": "MAXX HD"}, {"journeyId": "j2", "model": "XEV 9E"},
+        {"journeyId": None, "model": "Maxx-HD"},            # the same text as a matched row
+        {"journeyId": None, "model": "MAXX CITY 1.3"},      # the same first word
+        {"journeyId": None, "model": "UNKNOWN THING"}, {"journeyId": None, "model": None},
+    ]
+    principal.register_segments(register, facts)
+    assert [r["segment"] for r in register] == ["CV", "PV", "CV", "CV", "Other", "Other"]
 
 
 def test_the_published_figures_on_file_are_whole_and_named():

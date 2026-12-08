@@ -60,6 +60,7 @@ Vehicle age
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
@@ -112,6 +113,8 @@ LOCALITIES_SHOWN = 6
 # A month with fewer units than this is too thin to measure a change or a share from
 # (the programme's first, part month).
 MARKET_MIN_UNITS = 50
+# A district's share is worked out from this many of the maker's registrations in the month.
+TERRITORY_MIN_UNITS = 10
 _PRODUCT_KEYS = tuple(key for key, _label, _how in ins.PRODUCTS)
 # A consultant is measured on insurance and accessories from this many deliveries with a statement.
 CONSULTANT_DEALS = 8
@@ -303,6 +306,62 @@ def dms_bookings(connection: Connection, *, tenant_id: str) -> list[dict[str, An
     return out
 
 
+_REGISTER_KEY = "upper(regexp_replace(COALESCE(r.chassis, ''), '[^A-Za-z0-9]', '', 'g'))"
+_DMS_REGISTER_SQL = f"""
+    SELECT DISTINCT ON (r.dealer_id, {_REGISTER_KEY})
+           r.dealer_id, d.dealer_name, r.outlet_id, r.event_date, r.journey_id, r.model
+    FROM auditcore.p2_dms_dump_rows r
+    JOIN auditcore.p2_dms_dumps u
+      ON u.tenant_id = r.tenant_id AND u.dump_id = r.dump_id AND u.status = 'ACTIVE'
+    JOIN auditcore.dealers d ON d.tenant_id = r.tenant_id AND d.dealer_id = r.dealer_id
+    WHERE r.tenant_id = :t AND r.dump_kind = 'DELIVERY' AND {_REGISTER_KEY} <> ''
+    ORDER BY r.dealer_id, {_REGISTER_KEY}, u.business_date DESC, u.uploaded_at_utc DESC, r.row_no
+"""
+
+
+def delivery_register(connection: Connection, *, tenant_id: str, today: date) -> list[dict[str, Any]]:
+    """Every vehicle in the dealerships' DMS delivery dumps, once (by chassis), as the newest dump
+    has it: the dealership's own register of what it delivered, whether or not the file is in
+    Verigence yet. A row with no chassis or no sane delivery date is left out."""
+    out = []
+    for r in ins._rows(connection, _DMS_REGISTER_SQL, t=tenant_id):
+        day = r["event_date"]
+        if day is None or day.year < 2000 or day > today:
+            continue
+        out.append({"dealerId": str(r["dealer_id"]), "dealer": r["dealer_name"],
+                    "outletId": None if r["outlet_id"] is None else str(r["outlet_id"]), "day": day,
+                    "journeyId": None if r["journey_id"] is None else str(r["journey_id"]),
+                    "model": (r["model"] or "").strip().upper() or None})
+    return out
+
+
+def _model_key(value: str | None) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+
+
+def _model_family(value: str | None) -> str:
+    return (re.split(r"[^A-Z0-9]+", (value or "").upper().strip()) or [""])[0]
+
+
+def register_segments(register: list[dict[str, Any]], facts: list[dict[str, Any]]) -> None:
+    """Sets each register row's segment (PV / CV / Other). A row matched to a Journey takes the
+    Journey's; an unmatched row takes what the register's own model text means on the matched
+    rows (the same text first, else the same first word), so no model list is kept here."""
+    by_id = {f["journeyId"]: f for f in facts}
+    same: dict[str, Counter[str]] = defaultdict(Counter)
+    family: dict[str, Counter[str]] = defaultdict(Counter)
+    for row in register:
+        fact = by_id.get(row["journeyId"] or "")
+        row["segment"] = _SEGMENTS.get((fact or {}).get("category") or "")
+        if row["segment"] and row["model"]:
+            same[_model_key(row["model"])][row["segment"]] += 1
+            family[_model_family(row["model"])][row["segment"]] += 1
+    for row in register:
+        if row["segment"] is None:
+            seen = same.get(_model_key(row["model"])) or family.get(_model_family(row["model"]))
+            row["segment"] = seen.most_common(1)[0][0] if seen else "Other"
+
+
 def load_extras(
     connection: Connection, *, tenant_id: str, facts: list[dict[str, Any]], today: date,
     dms: list[dict[str, Any]] | None = None,
@@ -464,6 +523,14 @@ def _days_to_deliver(fact: dict[str, Any]) -> int | None:
 
 # --------------------------------------------------------------------------- products
 
+def charged_per_delivery(members: list[dict[str, Any]]) -> int | None:
+    """Rupees charged with the car per delivery: insurance premium, accessories, FASTag,
+    RSA and extended warranty (the loan is the financier's money, not the dealership's)."""
+    total = sum((ins._value(f, key) or 0) for f in members for key in _PRODUCT_KEYS
+                if key not in ("finance", "scrappage") and ins._taken(f, key))
+    return _avg(total, len(members))
+
+
 def products_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     deals = [f for f in deliveries if f["statement"]]
 
@@ -473,12 +540,7 @@ def products_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
             cell["perDelivery"] = _avg(cell["amount"] or 0, len(members)) if key != "finance" else None
         return out
 
-    def earned(members: list[dict[str, Any]]) -> int | None:
-        """Rupees charged with the car per delivery: insurance premium, accessories, FASTag,
-        RSA and extended warranty (the loan is the financier's money, not the dealership's)."""
-        total = sum((ins._value(f, key) or 0) for f in members for key in _PRODUCT_KEYS
-                    if key not in ("finance", "scrappage") and ins._taken(f, key))
-        return _avg(total, len(members))
+    earned = charged_per_delivery
 
     def grouped(key_of: Callable[[dict[str, Any]], tuple[str, str, str | None]]) -> list[dict[str, Any]]:
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -643,6 +705,10 @@ def consultants_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
             "statementDeals": len(deals),
             "products": {key: ins._pct(sum(1 for f in deals if ins._taken(f, key)), len(deals))
                          for key in _PRODUCT_KEYS},
+            # Rupees of accessories billed per delivery with a statement, none counted as nil.
+            "accessoriesPerDelivery": _avg(sum(_accessories(f) for f in deals), len(deals)),
+            # Rupees charged with the car per delivery (premium, accessories, FASTag, RSA, warranty).
+            "chargedPerDelivery": charged_per_delivery(deals),
             "outscope": sum(1 for f in members if _scope_of(f) == OUTSCOPE),
         }
 
@@ -661,6 +727,9 @@ def consultants_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "products": [{"key": key, "label": label, "how": how} for key, label, how in ins.PRODUCTS],
         "network": {**scope_block(billed, sound), "statementDeals": sum(1 for f in deliveries if f["statement"]),
+                    "accessoriesPerDelivery": _avg(sum(_accessories(f) for f in deliveries if f["statement"]),
+                                                   sum(1 for f in deliveries if f["statement"])),
+                    "chargedPerDelivery": charged_per_delivery([f for f in deliveries if f["statement"]]),
                     "products": {key: ins._pct(sum(1 for f in deliveries if f["statement"] and ins._taken(f, key)),
                                                sum(1 for f in deliveries if f["statement"]))
                                  for key in _PRODUCT_KEYS}},
@@ -913,9 +982,273 @@ def market_figures() -> dict[str, Any]:
     return json.loads(MARKET_FILE.read_text(encoding="utf-8"))
 
 
+_OWN_SEGMENTS = ("PV", "CV", "Other")
+
+
+def _pct_change(after: float | None, before: float | None, *, least: int = 1) -> float | None:
+    if after is None or not before or before < least:
+        return None
+    return round(100.0 * (after - before) / before, 1)
+
+
+def _share(part: float | None, whole: float | None, digits: int = 1) -> float | None:
+    return round(100.0 * part / whole, digits) if part is not None and whole else None
+
+
+def _points(now: float | None, before: float | None) -> float | None:
+    return round(now - before, 1) if now is not None and before is not None else None
+
+
+def _next_month(month: str) -> str:
+    year, number = int(month[:4]), int(month[5:7])
+    return f"{year + (number == 12)}-{number % 12 + 1:02d}"
+
+
+def own_units(deliveries: list[dict[str, Any]], register: list[dict[str, Any]], *, today: date) -> dict[str, Any]:
+    """Each dealership's deliveries month by month, from the fuller of its two records: the
+    deliveries in Verigence (VIN on file) and its own DMS delivery register. A month counts as
+    measured (fit to compare with another) from the first month the register covers from its
+    start, or, with no register, from the month after the first with enough deliveries in
+    Verigence; the current month never is."""
+    counts: dict[str, Counter[tuple[str, str, str]]] = {"VERIGENCE": Counter(), "DMS": Counter()}
+    days: dict[str, Counter[tuple[str, date]]] = {"VERIGENCE": Counter(), "DMS": Counter()}
+    for fact in deliveries:
+        if fact["deliveryDate"] is not None:
+            segment = _SEGMENTS.get(fact["category"] or "") or "Other"
+            counts["VERIGENCE"][(fact["dealer"], _month(fact["deliveryDate"]), segment)] += 1
+            days["VERIGENCE"][(fact["dealer"], fact["deliveryDate"])] += 1
+    for row in register:
+        counts["DMS"][(row["dealer"], _month(row["day"]), row.get("segment") or "Other")] += 1
+        days["DMS"][(row["dealer"], row["day"])] += 1
+    current = _month(today)
+    units: dict[tuple[str, str, str], int] = {}
+    record: dict[tuple[str, str], dict[str, Any]] = {}
+    measured: dict[str, set[str]] = {}
+    dealers = sorted({key[0] for kind in counts.values() for key in kind})
+    for dealer in dealers:
+        months = sorted({key[1] for kind in counts.values() for key in kind if key[0] == dealer})
+        register_days = sorted(day for (name, day) in days["DMS"] if name == dealer)
+        for month in months:
+            both = {kind: sum(counts[kind][(dealer, month, s)] for s in _OWN_SEGMENTS) for kind in counts}
+            source = "DMS" if both["DMS"] > both["VERIGENCE"] else "VERIGENCE"
+            record[(dealer, month)] = {"verigence": both["VERIGENCE"], "register": both["DMS"] or None, "source": source}
+            for segment in _OWN_SEGMENTS:
+                units[(dealer, month, segment)] = counts[source][(dealer, month, segment)]
+        if register_days:
+            first = register_days[0]
+            start = _month(first) if first.day <= 7 else _next_month(_month(first))
+            covered = {m for m in months if start <= m <= _month(register_days[-1])}
+        else:
+            enough = [m for m in months if record[(dealer, m)]["verigence"] >= MARKET_MIN_UNITS]
+            covered = set(enough[1:])
+        measured[dealer] = {m for m in covered if m < current}
+    return {"dealers": dealers, "units": units, "record": record, "measured": measured, "days": days, "current": current}
+
+
+def growth_block(raw: dict[str, Any], own: dict[str, Any], *, home_maker: str) -> dict[str, Any] | None:
+    """The state market against the same months a year before, the home maker inside it, and each
+    dealership inside the home maker: who grew, and where each dealership's change came from."""
+    months: list[str] = raw["months"]
+    at = {m: i for i, m in enumerate(months)}
+    complete = [m for m in months if m < raw["monthToDate"]]
+    if not complete:
+        return None
+    year = complete[-1][:4]
+    this = [m for m in complete if m[:4] == year]
+    before = [f"{int(m[:4]) - 1}{m[4:]}" for m in this]
+    if any(m not in at for m in before):
+        return None
+
+    def take(series: list[int | None], wanted: list[str]) -> list[int | None]:
+        return [series[at[m]] for m in wanted]
+
+    def total(values: list[int | None]) -> int:
+        return sum(v or 0 for v in values)
+
+    def compare(market: list[int | None], last: list[int | None], home: list[int | None],
+                home_last: list[int | None]) -> dict[str, Any]:
+        share, share_last = _share(total(home), total(market)), _share(total(home_last), total(last))
+        return {"market": total(market), "marketLastYear": total(last),
+                "marketYoyPercent": _pct_change(total(market), total(last)),
+                "home": total(home), "homeLastYear": total(home_last),
+                "homeYoyPercent": _pct_change(total(home), total(home_last)),
+                "sharePercent": share, "shareLastYearPercent": share_last, "sharePoints": _points(share, share_last)}
+
+    state_home: dict[str, int] = Counter()
+    state_market: dict[str, int] = Counter()
+    segments = []
+    for seg in raw["segments"]:
+        home_all = next((m["units"] for m in seg["makers"] if m["maker"] == home_maker), [None] * len(months))
+        for m in months:
+            state_home[m] += home_all[at[m]] or 0
+            state_market[m] += seg["total"][at[m]] or 0
+        market, last = take(seg["total"], this), take(seg["total"], before)
+        home, home_last = take(home_all, this), take(home_all, before)
+        share = [_share(a, b) for a, b in zip(home, market, strict=True)]
+        share_last = [_share(a, b) for a, b in zip(home_last, last, strict=True)]
+        makers = []
+        for maker in seg["makers"]:
+            units, earlier = total(take(maker["units"], this)), total(take(maker["units"], before))
+            now_share, then_share = _share(units, total(market)), _share(earlier, total(last))
+            makers.append({"maker": maker["maker"], "home": maker["maker"] == home_maker, "units": units,
+                           "lastYear": earlier, "yoyPercent": _pct_change(units, earlier, least=MARKET_MIN_UNITS),
+                           "sharePercent": now_share, "sharePoints": _points(now_share, then_share)})
+        makers.sort(key=lambda r: -r["units"])
+        recent = this[-3:]
+        recent_before = before[-3:]
+        segments.append({
+            "segment": seg["segment"], "label": seg["label"], "totalLabel": seg["totalLabel"],
+            "market": market, "marketLastYear": last,
+            "marketYoyPercent": [_pct_change(a, b) for a, b in zip(market, last, strict=True)],
+            "home": home, "homeLastYear": home_last,
+            "homeYoyPercent": [_pct_change(a, b) for a, b in zip(home, home_last, strict=True)],
+            "sharePercent": share, "shareLastYearPercent": share_last,
+            "sharePoints": [_points(a, b) for a, b in zip(share, share_last, strict=True)],
+            "ytd": compare(market, last, home, home_last),
+            "recent": {"months": recent, **compare(take(seg["total"], recent), take(seg["total"], recent_before),
+                                                   take(home_all, recent), take(home_all, recent_before))},
+            "makers": makers,
+            # The home maker's electric cars inside its figure, where the source lists them apart.
+            "electric": None if not seg.get("electric") else {
+                "units": total(take(seg["electric"]["units"], this)),
+                "lastYear": total(take(seg["electric"]["units"], before)),
+                "yoyPercent": _pct_change(total(take(seg["electric"]["units"], this)),
+                                          total(take(seg["electric"]["units"], before)), least=MARKET_MIN_UNITS)},
+        })
+
+    units, record, days = own["units"], own["record"], own["days"]
+    current = own["current"]
+
+    def line(names: list[str], label: str) -> dict[str, Any] | None:
+        mine = sorted({month for (name, month) in record if name in names and month in at})
+        if not mine:
+            return None
+        sold = {m: sum(units.get((n, m, s), 0) for n in names for s in _OWN_SEGMENTS) for m in mine}
+        measured = [m for m in mine if all(m in own["measured"][n] for n in names if (n, m) in record)
+                    and all((n, m) in record for n in names)]
+        changes = []
+        for a, b in pairwise(measured):
+            if b != _next_month(a) or not sold[a] or not sold[b] or not state_home[a] or not state_home[b]:
+                continue
+            whole = math.log(sold[b] / sold[a])
+            parts = (math.log(state_market[b] / state_market[a]),
+                     math.log((state_home[b] / state_market[b]) / (state_home[a] / state_market[a])),
+                     math.log((sold[b] / state_home[b]) / (sold[a] / state_home[a])))
+            change = 100.0 * (sold[b] - sold[a]) / sold[a]
+            effects = [round(change * part / whole, 1) if whole else 0.0 for part in parts]
+            changes.append({"from": a, "to": b, "units": [sold[a], sold[b]], "dealerPercent": round(change, 1),
+                            "homePercent": _pct_change(state_home[b], state_home[a]),
+                            "marketPercent": _pct_change(state_market[b], state_market[a]),
+                            "marketEffect": effects[0], "homeShareEffect": effects[1], "ownShareEffect": effects[2]})
+        to_date = None
+        if current in mine:
+            def chosen(name: str, month: str) -> Counter[tuple[str, date]]:
+                return days[record[(name, month)]["source"]] if (name, month) in record else Counter()
+            this_month = {day: n for name in names for (who, day), n in chosen(name, current).items()
+                          if who == name and _month(day) == current}
+            if this_month:
+                through = max(this_month).day
+                earlier = max((m for m in mine if m < current), default=None)
+                same_days = None if earlier is None else sum(
+                    n for name in names for (who, day), n in chosen(name, earlier).items()
+                    if who == name and _month(day) == earlier and day.day <= through)
+                to_date = {"month": current, "throughDay": through, "units": sum(this_month.values()),
+                           "previousMonth": earlier, "previousSameDays": same_days}
+        return {
+            "dealer": label, "months": mine, "units": [sold[m] for m in mine],
+            "segments": [{"segment": s, "units": [sum(units.get((n, m, s), 0) for n in names) for m in mine]}
+                         for s in _OWN_SEGMENTS],
+            "verigence": [sum(record[(n, m)]["verigence"] for n in names if (n, m) in record) for m in mine],
+            "register": [sum(record[(n, m)]["register"] or 0 for n in names if (n, m) in record) or None for m in mine],
+            "fromRegister": [any(record[(n, m)]["source"] == "DMS" for n in names if (n, m) in record) for m in mine],
+            "measured": [m in measured for m in mine],
+            "homeUnits": [state_home[m] or None for m in mine],
+            "sharePercent": [_share(sold[m], state_home[m]) if m in measured else None for m in mine],
+            "changes": changes, "monthToDate": to_date,
+        }
+
+    dealers = [row for name in own["dealers"] if (row := line([name], name)) is not None]
+    return {
+        "year": year, "lastYear": str(int(year) - 1), "months": this, "through": this[-1],
+        "monthToDate": raw["monthToDate"], "segments": segments, "dealers": dealers,
+        "all": line(own["dealers"], "All dealerships") if len(dealers) > 1 else None,
+    }
+
+
+def territory_block(raw: dict[str, Any], deliveries: list[dict[str, Any]], *, home_maker: str) -> dict[str, Any] | None:
+    """District by district: the home maker's share of what was registered there this year, and
+    how many of its registrations in the latest full month were the dealerships' deliveries to
+    customers of that district (by the KYC address)."""
+    table = raw.get("districts")
+    if not table:
+        return None
+    months: list[str] = table["months"]
+    whole_months = [m for m in months if m < raw["monthToDate"]]
+    if not whole_months:
+        return None
+    month = whole_months[-1]
+    last = months.index(month)
+    # This year's whole months, and the same months a year before where the file holds them.
+    complete = [i for i, m in enumerate(months) if m in whole_months and m[:4] == month[:4]]
+    earlier = [months.index(f"{int(months[i][:4]) - 1}{months[i][4:]}") for i in complete
+               if f"{int(months[i][:4]) - 1}{months[i][4:]}" in months]
+    earlier = earlier if len(earlier) == len(complete) else []
+    sold: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    in_month = placed = 0
+    for fact in deliveries:
+        if _month(fact["deliveryDate"]) != month:
+            continue
+        in_month += 1
+        if fact.get("district"):
+            placed += 1
+            sold[str(fact["district"]).casefold()][(fact["dealer"], _SEGMENTS.get(fact["category"] or "") or "Other")] += 1
+
+    def side(block: dict[str, list[int]]) -> dict[str, Any]:
+        market, home = sum(block["total"][i] for i in complete), sum(block["home"][i] for i in complete)
+        market_then, home_then = sum(block["total"][i] for i in earlier), sum(block["home"][i] for i in earlier)
+        share = _share(home, market) if market >= MARKET_MIN_UNITS else None
+        share_then = _share(home_then, market_then) if market_then >= MARKET_MIN_UNITS else None
+        return {"market": market, "home": home, "sharePercent": share,
+                "homeLastYear": home_then if earlier else None,
+                "homeYoyPercent": _pct_change(home, home_then, least=MARKET_MIN_UNITS) if earlier else None,
+                "marketYoyPercent": _pct_change(market, market_then, least=MARKET_MIN_UNITS) if earlier else None,
+                "shareLastYearPercent": share_then, "sharePoints": _points(share, share_then),
+                "monthMarket": block["total"][last], "monthHome": block["home"][last]}
+
+    whole = {"PV": {"total": [0] * len(months), "home": [0] * len(months)},
+             "CV": {"total": [0] * len(months), "home": [0] * len(months)}}
+    rows = []
+    for entry in table["rows"]:
+        for segment in ("PV", "CV"):
+            for kind in ("total", "home"):
+                whole[segment][kind] = [a + b for a, b in zip(whole[segment][kind], entry[segment][kind], strict=True)]
+        mine = sold.get(entry["district"].casefold(), Counter())
+        dealers = sorted({dealer for dealer, _s in mine})
+        delivered = sum(n for (_d, segment), n in mine.items() if segment in ("PV", "CV"))
+        pv, cv = side(entry["PV"]), side(entry["CV"])
+        registered = pv["monthHome"] + cv["monthHome"]
+        rows.append({
+            "district": entry["district"], "offices": entry["offices"], "pv": pv, "cv": cv,
+            "deliveries": sum(mine.values()),
+            "dealers": [{"dealer": d, "deliveries": sum(n for (who, _s), n in mine.items() if who == d),
+                         "pv": mine[(d, "PV")], "cv": mine[(d, "CV")]} for d in dealers],
+            "monthHome": registered,
+            # Of the maker's registrations in the district that month, the part the dealerships delivered.
+            "shareOfHomePercent": _share(delivered, registered) if registered >= TERRITORY_MIN_UNITS else None,
+        })
+    rows.sort(key=lambda r: -(r["pv"]["home"] + r["cv"]["home"]))
+    return {"year": month[:4], "month": month, "months": [months[i] for i in complete], "homeMaker": home_maker,
+            "state": {"pv": side(whole["PV"]), "cv": side(whole["CV"])},
+            "coverage": {"deliveries": in_month, "withDistrict": placed},
+            "districts": rows}
+
+
 def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] | None = None,
-                  home_maker: str = "Mahindra & Mahindra", today: date | None = None) -> dict[str, Any]:
+                  home_maker: str = "Mahindra & Mahindra", today: date | None = None,
+                  register: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     figures = figures or market_figures()
+    today = today or datetime.now(UTC).date()
+    held = own_units(deliveries, register or [], today=today)
     series = figures["series"]
     months = sorted({row["month"] for row in series})
     segments = sorted({row["segment"] for row in series})
@@ -939,12 +1272,7 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
                        for maker, _units in makers.most_common()],
         })
 
-    own: dict[tuple[str, str, str], int] = Counter()
-    for fact in deliveries:
-        month = _month(fact["deliveryDate"])
-        segment = _SEGMENTS.get(fact["category"] or "")
-        if month is not None:
-            own[(fact["dealer"], month, segment or "Other")] += 1
+    own: dict[tuple[str, str, str], int] = {key: n for key, n in held["units"].items() if n}
     own_months = sorted({month for _dealer, month, _segment in own})
     all_months = sorted(set(months) | set(own_months))
     dealers = []
@@ -965,16 +1293,22 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
                        if before and before >= MARKET_MIN_UNITS and after is not None else None)
         return out
 
+    names = held["dealers"]
+    measured_all = {m for m in all_months if names and all(m in held["measured"][n] for n in names)}
     home = []
     for segment in segments:
         units = [(figure(segment, m, home_maker) or {}).get("units") for m in all_months]
         total = [(figure(segment, m, "Industry") or {}).get("units") for m in all_months]
         mine = [sum(own.get((d, m, segment), 0) for d in {x for x, _m, _s in own}) or None for m in all_months]
+        mine_change: list[float | None] = [None]
+        for (a, before_units), (b, after_units) in pairwise(zip(all_months, mine, strict=True)):
+            mine_change.append(_pct_change(after_units, before_units, least=MARKET_MIN_UNITS)
+                               if a in measured_all and b in measured_all else None)
         home.append({
             "segment": segment, "maker": home_maker, "units": units, "changePercent": change(units),
             "sharePercent": [(figure(segment, m, home_maker) or {}).get("sharePercent") for m in all_months],
             "industry": total, "industryChangePercent": change(total),
-            "dealerships": mine, "dealershipsChangePercent": change(mine),
+            "dealerships": mine, "dealershipsChangePercent": mine_change,
             # The dealerships' deliveries for every 1,000 the maker retailed in the country that month.
             "perThousand": [round(1000.0 * a / b, 2) if a and a >= MARKET_MIN_UNITS and b else None
                             for a, b in zip(mine, units, strict=False)],
@@ -992,25 +1326,30 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
             home_units = next((m["units"] for m in seg["makers"] if m["maker"] == home_maker), [None] * len(state_months))
             all_own = [sum(own.get((d, m, segment), 0) for d in {x for x, _m, _s in own}) for m in state_months]
 
-            def share(units: list[int], *, base: list[int | None] = home_units, whole: list[int] = all_own,
-                      ) -> list[float | None]:
-                return [round(100.0 * a / b, 1) if b and total >= MARKET_MIN_UNITS else None
-                        for a, b, total in zip(units, base, whole, strict=False)]
+            def share(units: list[int], fit: set[str], *, base: list[int | None] = home_units) -> list[float | None]:
+                # A share is of a month the dealership is measured in: a part month would understate it.
+                return [round(100.0 * a / b, 1) if b and m in fit else None
+                        for a, b, m in zip(units, base, state_months, strict=False)]
             rows = []
             for dealer in sorted({d for d, _m, _s in own}):
                 units = [own.get((dealer, m, segment), 0) for m in state_months]
                 if any(units):
-                    rows.append({"dealer": dealer, "units": [u or None for u in units], "sharePercent": share(units)})
+                    rows.append({"dealer": dealer, "units": [u or None for u in units],
+                                 "sharePercent": share(units, held["measured"][dealer])})
             blocks.append({
                 "segment": segment, "label": seg["label"], "totalLabel": seg["totalLabel"], "total": seg["total"],
                 "makers": seg["makers"], "home": home_units,
                 "homeSharePercent": [round(100.0 * a / b, 1) if a is not None and b else None
                                      for a, b in zip(home_units, seg["total"], strict=False)],
                 "homeChangePercent": change(home_units),
-                "dealers": rows, "dealerships": [u or None for u in all_own], "dealershipsSharePercent": share(all_own),
+                "dealers": rows, "dealerships": [u or None for u in all_own],
+                "dealershipsSharePercent": share(all_own, measured_all),
             })
         state = {"geography": raw["geography"], "collectedOn": raw["collectedOn"], "monthToDate": raw["monthToDate"],
                  "months": state_months, "source": raw["source"], "segments": blocks}
+    growth = growth_block(figures["state"], held, home_maker=home_maker) if figures.get("state") else None
+    territory = (territory_block(figures["state"], deliveries, home_maker=home_maker)
+                 if figures.get("state") else None)
     return {
         "basis": {
             "publishedMonths": months, "deliveryMonths": own_months, "monthsInBoth": overlap,
@@ -1023,13 +1362,22 @@ def market_report(deliveries: list[dict[str, Any]], *, figures: dict[str, Any] |
         "home": home,
         "dealers": dealers,
         "state": state,
+        "growth": growth,
+        "territory": territory,
         "sources": figures["sources"],
         "notes": [
             *figures["notes"],
             *((figures.get("state") or {}).get("notes") or []),
-            ("A dealership's line is its deliveries in Verigence (VIN on file) by delivery month: passenger "
-             "vehicles and EVs under PV, commercial vehicles under CV, a delivery with no model set yet under "
-             "Other. The current month is to date."),
+            ("A dealership's line is its deliveries by delivery month, from the fuller of its two records: the "
+             "deliveries in Verigence (VIN on file) and its own DMS delivery register, counted once per chassis. "
+             "Passenger vehicles and EVs are under PV, commercial vehicles under CV, a vehicle whose model is not "
+             "placed under Other. The current month is to date."),
+            ("A dealership's month is compared with another only when its DMS delivery register covers the month "
+             "from its start (with no register, from the month after its first in Verigence): the months before "
+             "that hold part of what was delivered, and a change worked out from them would not be true."),
+            ("Where a dealership's change came from: its deliveries are the state's registrations, times the "
+             "maker's share of them, times the dealership's share of the maker. The three parts add up to the "
+             "dealership's change."),
             (f"A change or a rate is not worked out from a month with fewer than {MARKET_MIN_UNITS} units "
              "(the programme's first, part month)."),
             ("Verigence holds deliveries from the month the programme started, and the industry figures are "
@@ -1471,7 +1819,12 @@ def build_report(
         body = stock_report(deliveries)
     elif report == "market":
         # The market is read month by month: the date filters do not narrow it.
-        body = market_report([f for f in scoped if f["delivered"]], today=today)
+        register = [r for r in delivery_register(connection, tenant_id=tenant_id, today=today)
+                    if (wide or (r["dealerId"] in scope_dealers and (r["outletId"] is None or r["outletId"] in in_scope)))
+                    and (dealer_id is None or r["dealerId"] == str(dealer_id))
+                    and (outlet_id is None or r["outletId"] == str(outlet_id))]
+        register_segments(register, facts)
+        body = market_report([f for f in scoped if f["delivered"]], today=today, register=register)
         date_basis = "Every month on record; the date filters do not apply"
     else:
         rows = [r for r in dms
