@@ -9,6 +9,7 @@ on:
       - '.github/workflows/one-shot-principal-insights-verify.yml'
       - 'tools/principal_insights_verify.py'
       - 'src/audit_core/uc03_p2_principal_insights.py'
+      - 'src/audit_core/uc03_p2_delivery_facts.py'
 
 permissions:
   contents: read

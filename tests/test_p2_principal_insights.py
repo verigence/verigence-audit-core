@@ -3,6 +3,8 @@ arithmetic of every report is tested on facts written here; the reading of the f
 checked on the live data by the one-shot verify workflow (tools/principal_insights_verify.py)."""
 from __future__ import annotations
 
+import json
+import re
 from datetime import date
 from uuid import uuid4
 
@@ -64,6 +66,12 @@ def test_a_delivery_is_counted_in_its_delivery_month_and_a_booking_only_as_open(
     assert body["network"]["typicalDaysToDeliver"] == 10.0 and body["basis"]["dealTypeNotSet"] == 1
 
 
+def _uniform_insurance(body):
+    """Insurance is reported one way (owner, 2026-12-08): in-house, outside or no policy on
+    file. Which document or whose answer decided it is never in what a report returns."""
+    assert not re.search(r"\bPC\b|confirm", json.dumps(body, default=str), re.IGNORECASE)
+
+
 def test_products_are_of_deliveries_with_the_statement_and_charged_per_delivery():
     deliveries = [
         _fact(charged={"rsa_amount": 2000.0, "fastag_amount": 600.0, "accessories_cost": 30000.0}),
@@ -77,6 +85,8 @@ def test_products_are_of_deliveries_with_the_statement_and_charged_per_delivery(
     assert cells["rsa"]["count"] == 1 and cells["rsa"]["percent"] == 25.0
     assert cells["accessories"]["count"] == 2 and cells["accessories"]["perDelivery"] == 10000
     assert body["network"]["perDelivery"] == round((2000 + 600 + 30000 + 10000) / 4)
+    _uniform_insurance(body)
+    assert body["insuranceChannels"] == [{"key": "NO_POLICY", "label": "No policy on file", "deals": 4, "inhouse": False}]
 
 
 def test_outscope_is_set_against_inscope_model_by_model():
@@ -258,3 +268,91 @@ def test_the_published_figures_on_file_are_whole_and_named():
         for segment in ("PV", "CV"):
             assert any(r["maker"] == "Industry" for r in figures["series"] if r["month"] == month and r["segment"] == segment)
             assert any(s["month"] == month and s["segment"] == segment for s in figures["sources"])
+
+
+def _policy(premium, covers=(), insurer="Universal Sompo General Insurance"):
+    return {"insurer": insurer, "policyNumber": "P-1", "premium": float(premium), "insuranceBy": None,
+            "confirmed": None, "agentName": None, "agentCode": None, "mispCode": None, "covers": list(covers)}
+
+
+def test_insurance_sets_inhouse_against_outside_and_prices_what_went_outside():
+    inhouse = {"channel": insights.INHOUSE_STATEMENT}
+    outside = {"channel": insights.OUTSIDE_UNCONFIRMED}
+    deliveries = (
+        [_fact(**inhouse, charged={"insurance_amount": 40000.0}, policy=_policy(40000, ["Zero Depreciation", "Engine Protect"]))
+         for _ in range(6)]
+        + [_fact(**outside, policy=_policy(26000, ["Zero Depreciation"], insurer="The Oriental Insurance Co")) for _ in range(2)]
+        + [_fact(model="Truck", category="CV", dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2",
+                 exShowroom=800_000.0, **inhouse, charged={"insurance_amount": 30000.0}, policy=_policy(30000))]
+        + [_fact(model="Truck", category="CV", dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2",
+                 exShowroom=800_000.0, **outside, policy=_policy(24000)) for _ in range(3)]
+        + [_fact(statement=False, **outside)]                       # no NDC yet: not counted
+    )
+    body = principal.insurance_report(deliveries)
+    net = body["network"]
+    assert (net["deals"], net["inhouse"], net["outside"], net["inhousePercent"]) == (12, 7, 5, 58.3)
+    assert (net["inhouseRate"], net["outsideRate"]) == (4.0, 3.0)   # premium over ex-showroom, the middle one
+    # Two SUVs outside at the SUV's 40,000 and three trucks at the truck's 30,000.
+    assert net["lostPremium"] == 2 * 40000 + 3 * 30000
+    b = _row(body["dealers"], "Dealer B")
+    # Trucks are written in-house one time in four across the network: Dealer B is at its mix.
+    assert (b["inhousePercent"], b["expectedPercent"], b["gapPolicies"]) == (25.0, 25.0, 0)
+    assert _row(body["models"], "SUV")["inhousePercent"] == 75.0
+    names = {i["insurer"]: (i["inhouse"], i["outside"]) for i in body["insurers"]}
+    assert names[insights.insurer_group("The Oriental Insurance Co")] == (0, 2)
+    cover = next(c for c in body["covers"] if c["cover"] == insights.cover_group("Engine Protect"))
+    assert (cover["inhousePercent"], cover["outsidePercent"]) == (100.0, 0.0)
+    assert body["statementCheck"]["compared"] == 7 and body["statementCheck"]["equal"] == 7
+    _uniform_insurance(body)
+    assert [(c["label"], c["deals"]) for c in body["channels"]] == [("In-house", 7), ("Outside", 5)]
+
+
+def test_accessories_are_measured_against_what_the_same_models_bring():
+    deliveries = (
+        [_fact(charged={"accessories_cost": 30000.0}, discounts=_given(40000)) for _ in range(2)]
+        + [_fact(charged={"accessories_cost": 10000.0})]
+        + [_fact()]
+        + [_fact(dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2", charged={"accessories_cost": 2000.0})
+           for _ in range(2)]
+        + [_fact(model="Truck", category="CV", dealer="Dealer B", dealerId="d2", outletId="o2", outlet="Outlet 2",
+                 charged={"accessories_cost": 5000.0})]
+    )
+    lines = [{"journeyId": deliveries[0]["journeyId"], "label": "Seat cover set", "units": 1.0, "net": 30000.0},
+             {"journeyId": deliveries[3]["journeyId"], "label": "Mud flap", "units": 1.0, "net": 900.0}]
+    body = principal.accessories_report(deliveries, lines)
+    net = body["network"]
+    assert (net["deals"], net["takers"], net["none"], net["attachPercent"]) == (7, 6, 1, 85.7)
+    assert net["amount"] == 79000 and net["perDelivery"] == 11286 and net["coveredByDiscount"] == 2
+    # An SUV brings 74,000 / 6 = 12,333 across the network; a truck 5,000.
+    a, b = _row(body["dealers"], "Dealer A"), _row(body["dealers"], "Dealer B")
+    assert (a["perDelivery"], a["expectedPerDelivery"], a["gap"]) == (17500, 12333, 20667)
+    assert (b["perDelivery"], b["expectedPerDelivery"], b["gap"]) == (3000, 9889, -20667)
+    assert [x["deals"] for x in body["valueBands"]] == [1, 2, 2, 0, 2, 0]
+    inv = body["invoices"]
+    assert (inv["takers"], inv["withInvoice"], inv["chargedNoInvoice"], inv["invoiceNoCharge"]) == (6, 1, 5, 1)
+    assert (inv["compared"], inv["agree"]) == (1, 1) and body["items"]["journeysWithInvoice"] == 2
+    assert body["discount"]["withAccessories"] == {"deals": 6, "perCar": 13333}
+
+
+def test_buyers_are_individuals_by_age_group_and_model():
+    assert principal.birth_year("1988", latest=2008) == 1988 and principal.birth_year("14/02/1990", latest=2008) == 1990
+    assert principal.birth_year("2015-01-01", latest=2008) is None and principal.birth_year("n/a", latest=2008) is None
+    assert principal.age_group(25) == "18–25" and principal.age_group(26) == "26–35" and principal.age_group(70) == "56 and above"
+    deliveries = (
+        [_fact(age=24, gender="M", model="Truck", category="CV") for _ in range(2)]
+        + [_fact(age=30, gender="F", charged={"accessories_cost": 20000.0}) for _ in range(3)]
+        + [_fact(age=60, gender="M", exShowroom=2_000_000.0, charged={"accessories_cost": 50000.0})]
+        + [_fact(age=None, gender=None)]                               # papers gave no date of birth
+        + [_fact(age=45, gender="M", customerType="CORPORATE")]        # the signatory's age: left out
+    )
+    body = principal.buyers_report(deliveries)
+    assert body["basis"]["individuals"] == 7 and body["basis"]["withAge"] == 6 and body["basis"]["notIndividuals"] == 1
+    groups = {g["group"]: g for g in body["groups"]}
+    assert groups["18–25"]["deliveries"] == 2 and groups["18–25"]["commercialPercent"] == 100.0
+    assert groups["26–35"]["accessoriesPerDelivery"] == 20000 and groups["26–35"]["sharePercent"] == 50.0
+    assert groups["56 and above"]["typicalExShowroom"] == 2_000_000 and groups["36–45"]["deliveries"] == 0
+    suv = _row(body["models"], "SUV")
+    assert suv["bands"] == {"18–25": 0, "26–35": 3, "36–45": 0, "46–55": 0, "56 and above": 1}
+    assert (suv["typicalAge"], suv["under36Percent"], suv["over45Percent"], suv["femalePercent"]) == (30, 75.0, 25.0, 75.0)
+    women = next(g for g in body["genders"] if g["gender"] == "Women")
+    assert women["deliveries"] == 3 and women["topModels"] == [{"model": "SUV", "deliveries": 3}]

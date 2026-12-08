@@ -40,6 +40,32 @@ def head(report, b):
                 "dealers": [(r["label"], side(r["inscope"]), side(r["outscope"]), r["perCarGap"]) for r in b["dealers"]],
                 "ageBands": [(x["band"], x["deliveries"], x["perCar"], x["excessPerCar"]) for x in b["ageBands"]],
                 "byDiscount": [(k["label"], k["inscope"], k["outscope"]) for k in b["byDiscount"]]}
+    if report == "insurance":
+        n = b["network"]
+        return {"basis": b["basis"], "network": n, "statementCheck": b["statementCheck"],
+                "dealers": [(r["label"], r["deals"], r["inhousePercent"], r["expectedPercent"], r["gapPolicies"], r["lostPremium"]) for r in b["dealers"]],
+                "outlets worst gap": sorted(((r["label"], r["deals"], r["inhousePercent"], r["expectedPercent"], r["gapPolicies"]) for r in b["outlets"]), key=lambda x: x[4])[:5],
+                "models": [(r["label"], r["deals"], r["inhousePercent"], r["inhouseRate"], r["outsideRate"]) for r in b["models"][:8]],
+                "customerTypes": [(r["label"], r["deals"], r["inhousePercent"]) for r in b["customerTypes"]],
+                "priceBands": [(r["label"], r["deals"], r["inhousePercent"]) for r in b["priceBands"]],
+                "months": [(r["label"], r["deals"], r["inhousePercent"]) for r in b["months"]],
+                "consultants": len(b["consultants"]), "districts": len(b["districts"]),
+                "insurers": [(i["insurer"], i["inhouse"], i["outside"]) for i in b["insurers"][:8]],
+                "covers": [(c["cover"], c["inhousePercent"], c["outsidePercent"]) for c in b["covers"][:6]]}
+    if report == "accessories":
+        return {"basis": b["basis"], "network": b["network"], "valueBands": b["valueBands"], "discount": b["discount"],
+                "invoices": b["invoices"],
+                "dealers": [(r["label"], r["deals"], r["attachPercent"], r["perDelivery"], r["expectedPerDelivery"], r["gap"]) for r in b["dealers"]],
+                "outlets worst gap": sorted(((r["label"], r["deals"], r["perDelivery"], r["expectedPerDelivery"], r["gap"]) for r in b["outlets"]), key=lambda x: x[4])[:5],
+                "models": [(r["label"], r["deals"], r["attachPercent"], r["perDelivery"], r["percentOfPrice"]) for r in b["models"][:8]],
+                "consultants": len(b["consultants"]), "items": (b["items"]["journeysWithInvoice"], b["items"]["itemsSeen"], len(b["items"]["items"]))}
+    if report == "buyers":
+        return {"basis": b["basis"], "network": {k: v for k, v in b["network"].items() if k != "topModels"},
+                "groups": [(g["group"], g["deliveries"], g["sharePercent"], g["commercialPercent"], g["typicalExShowroom"], g["financedPercent"],
+                            g["inhouseInsurancePercent"], g["accessoriesPerDelivery"], g["discountPerCar"], g["topModels"][:3]) for g in b["groups"]],
+                "models": [(r["label"], r["deliveries"], r["typicalAge"], r["under36Percent"], r["over45Percent"], r["femalePercent"]) for r in b["models"][:10]],
+                "dealers": [(r["label"], r["deliveries"], r["typicalAge"], r["bands"]) for r in b["dealers"]],
+                "genders": [(g["gender"], g["deliveries"], g["typicalAge"], g["commercialPercent"], g["typicalExShowroom"], g["accessoriesPerDelivery"], g["topModels"][:3]) for g in b["genders"]]}
     if report == "consultants":
         rows = b["consultants"]
         return {"basis": b["basis"], "network": {k: v for k, v in b["network"].items() if k != "products"},
@@ -95,6 +121,10 @@ for tenant_id, name in tenants:
             j(f"{report} [{round(time.time() - t0, 1)}s, {size // 1024} KB]", head(report, body))
         # A month's filter, and one dealership's: the totals must add up.
         first, last = now.date().replace(day=1), now.date()
+        # The older Sales analytics reports count a delivery the same way (uc03_p2_delivery_facts).
+        from audit_core import uc03_p2_insights as insights
+        old = insights.sales_report(insights.load_facts(c, tenant_id=tenant_id))
+        j("sales analytics network", {k: old["network"].get(k) for k in ("journeys", "delivered", "deliveryStarted")})
         month = principal.build_report(c, tenant_id=tenant_id, report="deliveries", actor_id="verify", admin=True, first=first, last=last, now=now)
         j("deliveries this month", {"network": month["network"]["deliveries"], "open": month["network"]["openBookings"],
                                     "dealers": [(r["label"], r["deliveries"], r["openBookings"]) for r in month["dealers"]],
