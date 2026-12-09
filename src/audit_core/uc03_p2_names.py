@@ -15,6 +15,8 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any
 
+from audit_core import memory_release
+
 _HONORIFICS = frozenset({
     "MR", "MRS", "MS", "MISS", "MX", "DR", "SHRI", "SRI", "SMT", "KUMARI", "KU", "MASTER", "PROF",
     "M/S", "MS.", "MESSRS",
@@ -455,3 +457,8 @@ def is_relatives_name(name: object, relatives: object) -> bool:
     if isinstance(relatives, str) or not isinstance(relatives, list | tuple | set | frozenset):
         relatives = [relatives]
     return any(isinstance(r, str) and person_tokens(r) == words for r in relatives)
+
+
+# Both caches fill during one job (a DMS report's rows against the Journeys' names) and are
+# let go once nobody has asked them anything for ten minutes (memory_release, 9 Dec 2026).
+memory_release.empty_when_idle(_sound_key, _same_person)

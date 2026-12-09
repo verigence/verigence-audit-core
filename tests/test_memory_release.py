@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from audit_core import memory_release
 
 
@@ -209,3 +211,73 @@ def test_an_allocator_that_refuses_the_setting_never_takes_the_process_down():
             raise OSError("no")
 
     assert memory_release.limit_arenas(Refuses()) is False
+
+
+# ---- caches emptied once idle (9 Dec 2026) ----
+
+def _cache(entries: int):
+    from functools import lru_cache
+
+    @lru_cache(maxsize=1_000_000)
+    def answer(n: int) -> int:
+        return n * 2
+
+    for n in range(entries):
+        answer(n)
+    return answer
+
+
+@pytest.fixture
+def idle_caches(monkeypatch):
+    monkeypatch.setattr(memory_release, "_idle_caches", [])
+    monkeypatch.setattr(memory_release, "_idle_seen", {})
+    monkeypatch.setenv("MEMORY_IDLE_CACHE_SECONDS", "600")
+    monkeypatch.setenv("MEMORY_IDLE_CACHE_ENTRIES", "100")
+
+
+def test_a_large_cache_nobody_asks_is_emptied_after_the_idle_time(idle_caches):
+    cache = _cache(500)
+    memory_release.empty_when_idle(cache)
+    assert memory_release.empty_idle_caches(now=0.0) == 0      # first look: only noted
+    assert memory_release.empty_idle_caches(now=599.0) == 0    # not idle long enough yet
+    assert cache.cache_info().currsize == 500
+    assert memory_release.empty_idle_caches(now=600.0) == 500
+    assert cache.cache_info().currsize == 0
+    assert cache(7) == 14                                      # it fills again when needed
+    assert memory_release.empty_idle_caches(now=1300.0) == 0
+
+
+def test_a_cache_in_use_is_never_touched(idle_caches):
+    cache = _cache(500)
+    memory_release.empty_when_idle(cache)
+    for minute in range(0, 3000, 60):
+        cache(minute % 500)                                    # asked once a minute, an answer it has
+        assert memory_release.empty_idle_caches(now=float(minute)) == 0
+    assert cache.cache_info().currsize == 500
+    # ...and from the moment the asking stops, the idle time starts
+    assert memory_release.empty_idle_caches(now=3000.0) == 0
+    assert memory_release.empty_idle_caches(now=3500.0) == 0
+    assert memory_release.empty_idle_caches(now=3600.0) == 500
+
+
+def test_a_small_cache_is_left_alone_and_zero_idle_time_switches_it_off(idle_caches, monkeypatch):
+    small, large = _cache(100), _cache(500)
+    memory_release.empty_when_idle(small, large, large)
+    assert memory_release._idle_caches == [small, large]       # registered once
+    memory_release.empty_idle_caches(now=0.0)
+    assert memory_release.empty_idle_caches(now=10_000.0) == 500
+    assert small.cache_info().currsize == 100
+    monkeypatch.setenv("MEMORY_IDLE_CACHE_SECONDS", "0")
+    again = _cache(500)
+    memory_release.empty_when_idle(again)
+    memory_release.empty_idle_caches(now=20_000.0)
+    assert memory_release.empty_idle_caches(now=90_000.0) == 0
+    assert again.cache_info().currsize == 500
+
+
+def test_the_name_comparisons_are_registered():
+    from audit_core import uc03_p2_names
+
+    assert uc03_p2_names._same_person in memory_release._idle_caches
+    assert uc03_p2_names._sound_key in memory_release._idle_caches
+    assert uc03_p2_names.same_person("RASMI RANJAN SAHOO", "RASMIRANJAN SAHU") is True
