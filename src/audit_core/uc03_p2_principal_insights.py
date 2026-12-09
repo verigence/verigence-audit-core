@@ -964,7 +964,7 @@ def _pin_list(rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                    for e in rows.values()), key=lambda r: (-r["bookings"], r["label"]))[:300]
 
 
-NOT_IN_DMS = "Not in the DMS booking dump"
+NOT_IN_DMS = "No DMS booking matched"
 
 
 def delivery_rows(deliveries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1012,7 +1012,8 @@ _OUTREACH_NOTES = {
          "that booking is matched to the file by its booking or enquiry number. By the KYC PIN it is placed "
          "where the address proof on its file says. A delivery with neither cannot be placed on that map."),
         ("Enquiry source, enquiry type, purchase type and fuel are what the delivery's own DMS booking says. "
-         f"A delivery whose booking is not in a booking dump on file is listed as '{NOT_IN_DMS}'."),
+         "A delivery whose booking is not in a booking dump on file (the dumps start with the first one "
+         f"uploaded), or is not matched to it by number, is listed as '{NOT_IN_DMS}'."),
     ],
 }
 
