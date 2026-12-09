@@ -25,7 +25,7 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
       AUDIT_SERVICE: verigence-audit-core
-      HOURS: '40'  # run 3: Monday 7 Dec
+      HOURS: '62'  # run 4: Monday 7 Dec to Wednesday 9 Dec midday
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
