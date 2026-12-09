@@ -44,14 +44,20 @@ def explain(c, label: str, sql: str, params: dict) -> None:
             continue
         name = f"{m.group(1)} {m.group(2) or ''} on {m.group(3) or m.group(4)}".replace("  ", " ")
         loops = int(m.group(7))
-        buffers = next((x for x in plan[i + 1:i + 4] if "Buffers:" in x), "")
+        buffers = ""
+        for following in plan[i + 1:i + 12]:
+            if "->" in following or "SubPlan" in following or "InitPlan" in following:
+                break
+            if "Buffers:" in following:
+                buffers = following
+                break
         mb = sum(int(x) for x in re.findall(r"shared hit=(\d+)", buffers) + re.findall(r" read=(\d+)", buffers)) * 8 / 1024
         cell = busy.setdefault(name, [0.0, 0.0, 0.0, 0.0])
         cell[0] += float(m.group(5)) * loops
         cell[1] += float(m.group(6)) * loops
         cell[2] += loops
         cell[3] += mb
-    for name, (took, rows, loops, mb) in sorted(busy.items(), key=lambda kv: -kv[1][3])[:10]:
+    for name, (took, rows, loops, mb) in sorted(busy.items(), key=lambda kv: -kv[1][3])[:12]:
         print(QUOTED.sub("<v>", f"  {name}: {mb:.0f} MB, {took:.0f} ms, rows={rows:.0f}, loops={loops:.0f}"))
     hashed = sum(1 for line in plan if "hashed SubPlan" in line)
     if hashed:
@@ -95,13 +101,8 @@ def main() -> None:
             base["date_floor"] = date(1900, 1, 1)
         combos = [
             ("no filter", {}, {}),
-            ("this month, by upload", {}, {"month": month}),
             ("this month, business dates", {}, {"month": month, "month_basis": "business"}),
-            ("last month, business dates", {}, {"month": last_month, "month_basis": "business"}),
             ("deliveries only", {"kind": "delivery"}, {}),
-            ("bookings only, this month business", {"kind": "booking"}, {"month": month, "month_basis": "business"}),
-            ("date range, this month", {"date_from": today.replace(day=1), "date_to": today}, {}),
-            ("search by mobile", {"search": "98765"}, {}),
         ]
         for who, actor in (("whole-Project person", wide), ("outlet person", narrow)):
             print(f"\n==================== {who}")
