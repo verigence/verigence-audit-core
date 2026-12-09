@@ -120,7 +120,11 @@ from audit_core.uc03_p2_runtime import (
     swept_pending_sql,
 )
 from audit_core.uc03_p2_stage import recompute_journey_stage
-from audit_core.uc03_p2_storage import P2DocumentStorageError, get_p2_document_storage
+from audit_core.uc03_p2_storage import (
+    P2DocumentStorageError,
+    get_p2_document_storage,
+    send_stored_to_upload_address,
+)
 from audit_core.uc03_p2_task_producer import (
     FILE_NOT_SPLIT_IN_TIME_REASON,
     FILE_NOT_UPLOADED_IN_TIME_REASON,
@@ -1832,14 +1836,16 @@ def _ingest_document(engine: Engine, work: WorkItem) -> None:
     upload = uploads[0]
     di_document_id = UUID(str(upload["documentId"]))
 
-    with httpx.Client(timeout=45.0) as client:
-        response = client.put(
-            str(upload["uploadUrl"]),
-            headers=dict(upload.get("uploadHeaders") or {}),
-            content=page_payload,
-        )
-        response.raise_for_status()
-    logger.info("p2_di_upload_sent", file_bytes=len(page_payload))  # outbound bytes, measured (6 Dec 2026)
+    upload_headers = {str(k): str(v) for k, v in (upload.get("uploadHeaders") or {}).items()}
+    # The page is in storage already: where DI's address is in our own bucket it is copied there
+    # inside storage and nothing is uploaded (9 Dec 2026, send_stored_to_upload_address).
+    if not send_stored_to_upload_address(
+        storage, str(row["page_object_key"]), str(upload["uploadUrl"]), upload_headers, payload=page_payload,
+    ):
+        with httpx.Client(timeout=45.0) as client:
+            response = client.put(str(upload["uploadUrl"]), headers=upload_headers, content=page_payload)
+            response.raise_for_status()
+        logger.info("p2_di_upload_sent", file_bytes=len(page_payload))  # outbound bytes, measured (6 Dec 2026)
 
     v2_client.finalize_document(
         token=token,

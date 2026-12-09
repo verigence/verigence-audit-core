@@ -11,6 +11,8 @@ from audit_core.uc03_p2_storage import (
     P2DocumentStorageError,
     P2DocumentStorageSettings,
     copy_stored,
+    key_of_upload_address,
+    send_stored_to_upload_address,
     stored_kind,
 )
 
@@ -183,3 +185,69 @@ def test_a_project_id_at_the_front_of_a_key_is_never_the_label():
     assert stored_kind(f"{tenant}/oem-masters/MAHINDRA/2026-12/file.xlsx") == "oem-masters"
     assert stored_kind(f"{tenant}/file.bin") == "other"
     assert stored_kind("file.bin") == "other"
+
+
+# ---- a file a signed upload address asks for (Document Intelligence's, 9 Dec 2026) ----
+
+class _Ours(_Copying):
+    """Storage that also says where it is, as P2DocumentStorage does."""
+
+    endpoint_url = "https://account.storage.test"
+    bucket = "verigence"
+
+
+@pytest.mark.parametrize(("address", "key"), [
+    # the bucket in the path, and in the host
+    ("https://account.storage.test/verigence/di/t1/doc-1.pdf?X-Amz-Signature=abc", "di/t1/doc-1.pdf"),
+    ("https://verigence.account.storage.test/di/t1/doc-1.pdf?X-Amz-Signature=abc", "di/t1/doc-1.pdf"),
+    ("https://ACCOUNT.storage.test/verigence/di/a%20b/doc%2B1.pdf?X-Amz-Signature=abc", "di/a b/doc+1.pdf"),
+    # anywhere else: another bucket, another storage, another port or scheme, no key at all
+    ("https://account.storage.test/another/di/t1/doc-1.pdf", None),
+    ("https://another.account.storage.test/di/t1/doc-1.pdf", None),
+    ("https://elsewhere.test/verigence/di/t1/doc-1.pdf", None),
+    ("https://account.storage.test:8443/verigence/di/t1/doc-1.pdf", None),
+    ("http://account.storage.test/verigence/di/t1/doc-1.pdf", None),
+    ("https://account.storage.test/verigence/", None),
+    ("https://account.storage.test/verigence", None),
+    ("https://verigence.account.storage.test/", None),
+    ("", None),
+    ("not an address", None),
+])
+def test_the_key_of_an_upload_address_is_read_only_when_it_is_in_our_own_bucket(address, key):
+    assert key_of_upload_address(_Ours(), address) == key
+
+
+def test_storage_that_does_not_say_where_it_is_reads_no_key():
+    assert key_of_upload_address(_Copying(), "https://account.storage.test/verigence/di/doc.pdf") is None
+
+
+_ADDRESS = "https://account.storage.test/verigence/di/t1/doc-1.pdf?X-Amz-Signature=abc"
+
+
+def test_a_page_wanted_at_an_address_in_our_bucket_is_copied_there_inside_storage():
+    storage = _Ours()
+    assert send_stored_to_upload_address(
+        storage, "from", _ADDRESS, {"Content-Type": "application/pdf"}, payload=PAYLOAD) is True
+    assert storage.copied == [("from", "di/t1/doc-1.pdf", "application/pdf")]
+    assert storage.uploaded == []
+    assert storage.objects["di/t1/doc-1.pdf"] == PAYLOAD
+
+
+@pytest.mark.parametrize(("address", "headers"), [
+    ("https://elsewhere.test/verigence/di/t1/doc-1.pdf", {"Content-Type": "application/pdf"}),  # not our bucket
+    (_ADDRESS, {}),                                                                            # no content type signed
+    (_ADDRESS, {"Content-Type": ""}),
+    (_ADDRESS, {"Content-Type": "application/pdf", "x-amz-meta-owner": "di"}),                  # more is signed
+    (_ADDRESS, {"x-amz-checksum-sha256": "abc"}),
+])
+def test_anything_else_is_left_to_the_upload(address, headers):
+    storage = _Ours()
+    assert send_stored_to_upload_address(storage, "from", address, headers, payload=PAYLOAD) is False
+    assert storage.copied == [] and storage.uploaded == []  # nothing is written here: the caller uploads
+
+
+def test_a_copy_that_fails_or_is_not_the_page_is_left_to_the_upload():
+    for storage in (_Ours(fails=True), _Ours(etag="0" * 32)):
+        assert send_stored_to_upload_address(
+            storage, "from", _ADDRESS, {"content-type": "application/pdf"}, payload=PAYLOAD) is False
+        assert storage.uploaded == []
