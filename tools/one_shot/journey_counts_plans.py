@@ -93,12 +93,17 @@ def main() -> None:
         wide = actors[0][0]
         narrow = next((a[0] for a in reversed(actors) if not a[1]), wide)
         print(f"people with a current assignment: {len(actors)}; whole Project: {sum(1 for a in actors if a[1])}")
+        print("vehicle-number index:", [tuple(r) for r in c.execute(text(
+            "SELECT c.relname, i.indisvalid, round(pg_relation_size(c.oid) / 1048576.0, 2) AS mb, "
+            "(SELECT reltuples::bigint FROM pg_class WHERE oid = c.oid) AS entries FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ix_extracted_fields_vehicle_number'")).all()])
         base = {"tenant_id": tenant, "date_floor": date(2026, 1, 1), "timezone": timezone, "month": None, "month_basis": None}
         try:
             from audit_core.uc03_p2_dates import programme_date_floor
             base["date_floor"] = programme_date_floor() or date(1900, 1, 1)
         except Exception:  # noqa: BLE001
             base["date_floor"] = date(1900, 1, 1)
+        # 9 Dec 18:15 UTC: run again with migration 0276 live.
         combos = [
             ("no filter", {}, {}),
             ("this month, business dates", {}, {"month": month, "month_basis": "business"}),
