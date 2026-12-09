@@ -558,3 +558,64 @@ def test_journey_360_lists_each_uploaded_file_and_opens_it_as_uploaded(pipeline)
     assert file["pages"] == 3 and file["sizeBytes"] == len(pdf) and file["uploadedAtUtc"]
     link = client.get(f"{base}/uploads/{file['batchId']}/file").json()
     assert link["url"].startswith("https://storage.test/get/") and link["filename"] == "booking-packet.pdf"
+
+
+def test_a_page_goes_to_document_intelligence_inside_storage_when_its_address_is_in_our_bucket(pipeline, monkeypatch):
+    """Hosting cost, 9 Dec 2026: DI's files are in the same bucket as ours, so a page already in
+    storage is copied to the address DI signs for it and not uploaded a second time. The run
+    ends exactly as it does with the upload."""
+    import hashlib
+
+    journey, storage, di = pipeline
+    di.fail_next_finalize = False
+    storage.endpoint_url, storage.bucket = "https://account.storage.test", "verigence"
+    copied: list[tuple[str, str, str]] = []
+
+    def copy_object(source_key, object_key, *, content_type):
+        copied.append((source_key, object_key, content_type))
+        storage.objects[object_key] = storage.objects[source_key]
+        return hashlib.md5(storage.objects[source_key], usedforsecurity=False).hexdigest()
+
+    storage.copy_object = copy_object
+    intents = di.create_upload_intents
+
+    def in_our_bucket(**kwargs):
+        answer = intents(**kwargs)
+        for upload in answer["uploads"]:
+            upload["uploadUrl"] = f"https://account.storage.test/verigence/di/{upload['documentId']}.pdf?X-Amz-Signature=s"
+            upload["uploadHeaders"] = {"Content-Type": "application/pdf"}
+        return answer
+
+    monkeypatch.setattr(di, "create_upload_intents", in_our_bucket)
+    puts: list[str] = []
+
+    class _CountedPut(_Put):
+        def put(self, url, headers=None, content=None):
+            puts.append(url)
+            return super().put(url, headers=headers, content=content)
+
+    monkeypatch.setattr(worker, "httpx", SimpleNamespace(Client=_CountedPut))
+
+    client = TestClient(app, raise_server_exceptions=False)
+    base = f"/p2/v1/tenants/{journey.tenant_id}/journeys/{journey.journey_id}"
+    pdf = _three_page_pdf()
+    [upload] = client.post(f"{base}/uploads:init", json={"files": [{
+        "filename": "booking-packet.pdf", "contentType": "application/pdf", "sizeBytes": len(pdf),
+        "clientUploadId": "e2e-packet-inside"}]}).json()["uploads"]
+    storage.objects[upload["uploadUrl"].split("https://storage.test/", 1)[1]] = pdf
+    assert client.post(f"{base}/uploads/{upload['batchId']}:finalize").status_code == 202
+    _drain(journey)
+
+    with journey.engine.begin() as connection:
+        set_tenant_context(connection, journey.tenant_id)
+        pages = connection.execute(
+            text("SELECT queue_status, di_document_id, page_object_key FROM auditcore.p2_document_queue "
+                 "WHERE tenant_id=:t AND unit_kind='PAGE' ORDER BY page_number"), {"t": journey.tenant_id},
+        ).mappings().all()
+    assert len(pages) == 3 and all(p["di_document_id"] is not None for p in pages)
+    assert puts == []  # nothing was uploaded to DI's address
+    to_di = [c for c in copied if c[1].startswith("di/")]
+    assert len(to_di) >= 3 and {c[2] for c in to_di} == {"application/pdf"}
+    for source, target, _type in to_di:
+        assert storage.objects[target] == storage.objects[source]  # DI has the page itself
+    assert {p["page_object_key"] for p in pages} <= {c[0] for c in to_di}
