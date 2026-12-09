@@ -359,10 +359,86 @@ def standard_price(conn) -> None:
         WHERE created_at_utc > now() - interval '7 days' GROUP BY 1, 2 ORDER BY 3 DESC""")
 
 
+def reading_bill(conn) -> None:
+    """Where the reading model's bill goes: by day, by kind of document, and by what the tokens
+    are (what is sent, what is answered, what is thought). Numbers and document type keys only."""
+    ist = "AT TIME ZONE 'Asia/Kolkata'"
+    cost = "(i.usage_metrics->>'cost_usd')::numeric"
+
+    def tok(name: str) -> str:
+        return f"coalesce((i.usage_metrics->>'{name}')::numeric, 0)"
+
+    show(conn, "reading: recorded cost by day (IST), last 10 days", f"""
+        SELECT (i.started_at_utc {ist})::date AS day, count(*) AS readings, round(sum({cost}), 2) AS usd,
+               count(*) FILTER (WHERE i.usage_metrics->>'service_tier' = 'STANDARD') AS at_standard,
+               round(sum({cost}) FILTER (WHERE i.usage_metrics->>'service_tier' = 'STANDARD'), 2) AS usd_standard
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '10 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS' AND i.usage_metrics ? 'cost_usd'
+        GROUP BY 1 ORDER BY 1""")
+    show(conn, "classification: recorded cost by day (IST), last 10 days", f"""
+        SELECT (created_at_utc {ist})::date AS day, count(*) AS jobs,
+               round(sum((usage_metrics->>'cost_usd')::numeric), 2) AS usd
+        FROM docintel.document_capture_v2_classification_jobs
+        WHERE created_at_utc > now() - interval '10 days' AND usage_metrics ? 'cost_usd'
+        GROUP BY 1 ORDER BY 1""")
+    show(conn, "reading: what the tokens are, last 7 days (all tiers)", f"""
+        SELECT count(*) AS readings, round(sum({cost}), 2) AS usd,
+               round(avg({tok('prompt_tokens')})) AS mean_sent, round(avg({tok('response_tokens')})) AS mean_answer,
+               round(avg({tok('thoughts_tokens')})) AS mean_thought,
+               round(avg({tok('billed_output_tokens')})) AS mean_billed_output,
+               round(100 * sum({tok('prompt_tokens')} * coalesce((i.usage_metrics->>'price_input_per_mtok')::numeric, 0))
+                     / NULLIF(sum({tok('prompt_tokens')} * coalesce((i.usage_metrics->>'price_input_per_mtok')::numeric, 0)
+                                  + {tok('billed_output_tokens')} * coalesce((i.usage_metrics->>'price_output_per_mtok')::numeric, 0)), 0))
+                 AS pct_of_cost_sent,
+               round(100 * sum({tok('thoughts_tokens')}) / NULLIF(sum({tok('billed_output_tokens')}), 0)) AS pct_of_output_thought
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS' AND i.usage_metrics ? 'cost_usd'""")
+    show(conn, "reading: by kind of document, last 7 days (most costly first)", f"""
+        SELECT coalesce(dt.document_type_key, '-') AS document_type, count(*) AS readings,
+               round(sum({cost}), 2) AS usd, round(avg({cost}), 5) AS mean_usd,
+               round(avg({tok('prompt_tokens')})) AS mean_sent, round(avg({tok('response_tokens')})) AS mean_answer,
+               round(avg({tok('thoughts_tokens')})) AS mean_thought,
+               count(DISTINCT r.document_id) AS documents
+        FROM docintel.processor_invocations i
+        JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+        JOIN docintel.documents d ON d.tenant_id = r.tenant_id AND d.document_id = r.document_id
+        LEFT JOIN docintel.document_types dt ON dt.document_type_id = d.document_type_id
+        WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS' AND i.usage_metrics ? 'cost_usd'
+        GROUP BY 1 ORDER BY 3 DESC NULLS LAST LIMIT 30""")
+    show(conn, "reading: by run type and tier, last 7 days", f"""
+        SELECT r.run_type, coalesce(i.usage_metrics->>'service_tier', '-') AS tier, count(*) AS readings,
+               round(sum({cost}), 2) AS usd, count(DISTINCT r.document_id) AS documents
+        FROM docintel.processor_invocations i
+        JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+        WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome = 'SUCCESS' AND i.usage_metrics ? 'cost_usd'
+        GROUP BY 1, 2 ORDER BY 4 DESC NULLS LAST""")
+    show(conn, "documents read more than once in the last 7 days", """
+        WITH per AS (
+            SELECT r.tenant_id, r.document_id, count(*) AS readings,
+                   sum((i.usage_metrics->>'cost_usd')::numeric) AS usd
+            FROM docintel.processor_invocations i
+            JOIN docintel.processing_runs r ON r.tenant_id = i.tenant_id AND r.processing_run_id = i.processing_run_id
+            WHERE i.started_at_utc > now() - interval '7 days' AND i.capability = 'VISION_EXTRACTION'
+              AND i.outcome = 'SUCCESS' AND i.usage_metrics ? 'cost_usd'
+            GROUP BY 1, 2)
+        SELECT least(readings, 5) AS times_read, count(*) AS documents, round(sum(usd), 2) AS usd
+        FROM per GROUP BY 1 ORDER BY 1""")
+    show(conn, "pages read on their own and then merged into a document that is read again, last 7 days", """
+        SELECT q.unit_kind, q.queue_status, count(*) AS units,
+               count(*) FILTER (WHERE q.di_document_id IS NOT NULL) AS sent_to_reading
+        FROM auditcore.p2_document_queue q
+        WHERE q.created_at_utc > now() - interval '7 days'
+        GROUP BY 1, 2 ORDER BY 1, 3 DESC""")
+
+
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        standard_price(conn)  # 6 Dec: earlier parts are in earlier runs' logs
+        reading_bill(conn)  # 9 Dec: earlier parts are in earlier runs' logs
 
 
 if __name__ == "__main__":
