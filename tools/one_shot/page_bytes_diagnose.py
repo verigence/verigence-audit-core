@@ -298,6 +298,64 @@ def refused(conn) -> None:
         GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
 
 
+def flex_timing(conn) -> None:
+    """9 Dec 2026: before a second Flex try is added. How long a refused Flex reading takes to be
+    refused, how late after receipt it ends, and how the attempts after it went."""
+    base = """
+        FROM docintel.processing_jobs j
+        JOIN docintel.document_capture_v2_uploads u ON u.tenant_id = j.tenant_id AND u.document_id = j.document_id
+        WHERE j.created_at_utc > now() - interval '14 days' AND u.gemini_tier = 'FLEX'
+          AND j.job_type IN ('INITIAL', 'V2_FAST_RETRY')"""
+    show(conn, "reading jobs of Flex uploads, 14 days: by kind, attempt, end and error; seconds the attempt took; minutes after receipt it ended", f"""
+        SELECT j.job_type, j.attempt_no, j.job_status, coalesce(j.error_code, '-') AS error, count(*) AS jobs,
+               round(percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM j.completed_at_utc - j.started_at_utc))) AS took_s_p50,
+               round(percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM j.completed_at_utc - j.started_at_utc))) AS took_s_p90,
+               round(max(extract(epoch FROM j.completed_at_utc - j.started_at_utc))) AS took_s_max,
+               round(percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM j.completed_at_utc - u.created_at_utc) / 60)::numeric, 1) AS end_min_p50,
+               round(percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM j.completed_at_utc - u.created_at_utc) / 60)::numeric, 1) AS end_min_p90,
+               round(max(extract(epoch FROM j.completed_at_utc - u.created_at_utc) / 60)::numeric, 1) AS end_min_max
+        {base}
+        GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4""")
+    show(conn, "refused first readings (Flex): how many ended later than 5, 10, 15 minutes after receipt", f"""
+        SELECT count(*) AS refused,
+               count(*) FILTER (WHERE j.completed_at_utc - u.created_at_utc > interval '5 minutes') AS after_5,
+               count(*) FILTER (WHERE j.completed_at_utc - u.created_at_utc > interval '10 minutes') AS after_10,
+               count(*) FILTER (WHERE j.completed_at_utc - u.created_at_utc > interval '15 minutes') AS after_15,
+               count(*) FILTER (WHERE j.completed_at_utc - j.started_at_utc > interval '60 seconds') AS took_over_60s
+        {base} AND j.job_type = 'INITIAL' AND j.job_status = 'FAILED' AND j.error_code = 'DOCUMENT_AI_UNAVAILABLE'""")
+    show(conn, "the same by day (IST)", f"""
+        SELECT (j.created_at_utc AT TIME ZONE 'Asia/Kolkata')::date AS day,
+               count(*) FILTER (WHERE j.job_type = 'INITIAL') AS first_readings,
+               count(*) FILTER (WHERE j.job_type = 'INITIAL' AND j.error_code = 'DOCUMENT_AI_UNAVAILABLE') AS first_refused,
+               count(*) FILTER (WHERE j.job_type = 'V2_FAST_RETRY' AND j.attempt_no = 2) AS second_tries,
+               count(*) FILTER (WHERE j.job_type = 'V2_FAST_RETRY' AND j.attempt_no = 2 AND j.job_status = 'COMPLETED') AS second_read,
+               count(*) FILTER (WHERE j.job_type = 'V2_FAST_RETRY' AND j.attempt_no >= 3) AS third_tries,
+               count(*) FILTER (WHERE j.job_type = 'V2_FAST_RETRY' AND j.attempt_no >= 3 AND j.job_status = 'COMPLETED') AS third_read
+        {base}
+        GROUP BY 1 ORDER BY 1""")
+    show(conn, "classification of Flex uploads, 14 days: attempts used and how it ended", """
+        SELECT c.job_status, c.attempt_no, coalesce(c.error_code, '-') AS error,
+               coalesce(c.usage_metrics->>'service_tier', '-') AS tier_of_last_call, count(*) AS jobs
+        FROM docintel.document_capture_v2_classification_jobs c
+        JOIN docintel.document_capture_v2_uploads u ON u.tenant_id = c.tenant_id AND u.document_id = c.document_id
+        WHERE c.created_at_utc > now() - interval '14 days' AND u.gemini_tier = 'FLEX'
+        GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4""")
+    show(conn, "Flex reading calls refused: seconds from call to refusal", """
+        SELECT count(*) AS refused,
+               round(percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at_utc - i.started_at_utc))) AS s_p50,
+               round(percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at_utc - i.started_at_utc))) AS s_p90,
+               round(percentile_cont(0.99) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at_utc - i.started_at_utc))) AS s_p99,
+               round(max(extract(epoch FROM i.completed_at_utc - i.started_at_utc))) AS s_max
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '14 days' AND i.capability = 'VISION_EXTRACTION'
+          AND i.outcome <> 'SUCCESS' AND i.error_detail IS NOT NULL""")
+    show(conn, "reading calls by outcome (to read the row above)", """
+        SELECT i.outcome, coalesce(i.usage_metrics->>'service_tier', '-') AS tier, count(*) AS n
+        FROM docintel.processor_invocations i
+        WHERE i.started_at_utc > now() - interval '14 days' AND i.capability = 'VISION_EXTRACTION'
+        GROUP BY 1, 2 ORDER BY 1, 2""")
+
+
 def price(conn) -> None:
     """What one answered call costs on each tier (the cost Document Intelligence recorded)."""
     show(conn, "reading: recorded cost of an answered call by tier, last 7 days", """
@@ -438,7 +496,7 @@ def reading_bill(conn) -> None:
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        reading_bill(conn)  # 9 Dec: earlier parts are in earlier runs' logs
+        flex_timing(conn)  # 9 Dec: earlier parts are in earlier runs' logs
 
 
 if __name__ == "__main__":
