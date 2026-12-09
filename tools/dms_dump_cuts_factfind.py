@@ -1,11 +1,11 @@
-"""Read-only: how many customers (by mobile) hold DMS bookings at more than one dealership, and
-how those bookings ended; and customers with several bookings at one dealership. Counts and
-dealership names only; no mobile, name or booking number is printed. Never writes."""
+"""Read-only: what the audit side holds per dealership that the Dealer principal view does not
+show yet: observation severity and its reasons, receipts found in the bank, cash, and the DMS
+delivery register against the files in Verigence. Counts, amounts and dealership names only.
+Never writes."""
 from __future__ import annotations
 
 import json
 import os
-from collections import Counter, defaultdict
 
 from sqlalchemy import create_engine, text
 
@@ -13,26 +13,13 @@ from audit_core.db import set_tenant_context
 
 engine = create_engine(os.environ["DATABASE_URL"], connect_args={"options": "-c statement_timeout=300000"})
 
-SQL = """
-    WITH latest AS (
-      SELECT DISTINCT ON (r.dealer_id, upper(btrim(r.booking_number)))
-             r.dealer_id, right(regexp_replace(coalesce(r.mobile, ''), '[^0-9]', '', 'g'), 10) AS mobile,
-             upper(btrim(coalesce(r.raw ->> 'BOOKING STAGE', ''))) AS stage,
-             upper(btrim(coalesce(r.raw ->> 'PRODUCT FAMILY', ''))) AS family,
-             upper(btrim(coalesce(r.raw ->> 'PURCHASE TYPE', ''))) AS purchase, r.event_date
-      FROM auditcore.p2_dms_dump_rows r
-      JOIN auditcore.p2_dms_dumps u ON u.tenant_id = r.tenant_id AND u.dump_id = r.dump_id AND u.status = 'ACTIVE'
-      WHERE r.tenant_id = :t AND r.dump_kind = 'BOOKING' AND btrim(coalesce(r.booking_number, '')) <> ''
-        AND r.event_date >= DATE '2026-11-01'
-      ORDER BY r.dealer_id, upper(btrim(r.booking_number)), u.business_date DESC, u.uploaded_at_utc DESC, r.row_no)
-    SELECT d.dealer_name, l.mobile, l.stage, l.family, l.purchase, l.event_date
-    FROM latest l JOIN auditcore.dealers d ON d.tenant_id = :t AND d.dealer_id = l.dealer_id
-    WHERE length(l.mobile) = 10
-"""
-
 
 def j(label, value):
     print(f"## {label} = " + json.dumps(value, default=str, sort_keys=True), flush=True)
+
+
+def rows(c, sql, **p):
+    return [dict(r._mapping) for r in c.execute(text(sql), p)]
 
 
 with engine.connect() as c:
@@ -41,40 +28,44 @@ with engine.connect() as c:
 for tenant_id, name in tenants:
     with engine.connect() as c:
         set_tenant_context(c, tenant_id)
-        rows = [dict(r._mapping) for r in c.execute(text(SQL), {"t": tenant_id})]
-        if not rows:
+        n = c.execute(text("SELECT count(*) FROM auditcore.p2_dms_dump_rows WHERE tenant_id = :t"), {"t": tenant_id}).scalar_one()
+        if not n:
             continue
+        t = tenant_id
         print(f"\n===== {name}", flush=True)
-        by_mobile = defaultdict(list)
-        for r in rows:
-            by_mobile[r["mobile"]].append(r)
-        by_mobile = {m: v for m, v in by_mobile.items() if len(v) <= 8}  # a number on many bookings is a desk phone, not a customer
-        j("bookings since 1 Nov with a mobile, customers", (sum(len(v) for v in by_mobile.values()), len(by_mobile)))
-        cross = {m: v for m, v in by_mobile.items() if len({r["dealer_name"] for r in v}) > 1}
-        pairs, ended, same_family, gap = Counter(), Counter(), 0, Counter()
-        won = Counter()
-        for v in cross.values():
-            dealers = sorted({r["dealer_name"] for r in v})
-            pairs[" + ".join(dealers)] += 1
-            invoiced = {r["dealer_name"] for r in v if r["stage"] == "INVOICED"}
-            ended["invoiced at one" if len(invoiced) == 1 else "invoiced at more than one" if invoiced else "none invoiced yet"] += 1
-            for dealer in invoiced:
-                won[dealer] += 1
-            if len({r["family"] for r in v}) < len(v):
-                same_family += 1
-            days = abs((max(r["event_date"] for r in v) - min(r["event_date"] for r in v)).days)
-            gap["same day" if days == 0 else "within 7 days" if days <= 7 else "8 days or more"] += 1
-        j("customers booked at more than one dealership", {"customers": len(cross), "bookings": sum(len(v) for v in cross.values()),
-          "pairs": pairs, "ended": ended, "invoicedAt": won, "sameModelFamily": same_family, "daysBetweenBookings": gap,
-          "cancelling": sum(1 for v in cross.values() for r in v if r["stage"].startswith("CANCEL"))})
-        multi = defaultdict(Counter)
-        for v in by_mobile.values():
-            per = Counter(r["dealer_name"] for r in v)
-            for dealer, n in per.items():
-                if n > 1:
-                    multi[dealer]["customers"] += 1
-                    multi[dealer]["bookings"] += n
-                    multi[dealer]["invoiced"] += sum(1 for r in v if r["dealer_name"] == dealer and r["stage"] == "INVOICED")
-                    multi[dealer]["additionalBuy"] += sum(1 for r in v if r["dealer_name"] == dealer and r["purchase"] == "ADDITIONAL BUY")
-        j("customers with more than one booking at the same dealership", multi)
+        j("journeys by dealership", rows(c, """
+            SELECT d.dealer_name, count(*) AS journeys FROM auditcore.journeys jn
+            JOIN auditcore.dealers d ON d.tenant_id = jn.tenant_id AND d.dealer_id = jn.dealer_id
+            WHERE jn.tenant_id = :t GROUP BY 1 ORDER BY 1""", t=t))
+        j("observation severity by dealership", rows(c, """
+            SELECT d.dealer_name, COALESCE(s.override_severity, s.system_severity) AS severity, count(*) AS journeys,
+                   count(*) FILTER (WHERE s.override_severity IS NOT NULL) AS set_by_a_person
+            FROM auditcore.p2_observation_severity s
+            JOIN auditcore.journeys jn ON jn.tenant_id = s.tenant_id AND jn.journey_id = s.journey_id
+            JOIN auditcore.dealers d ON d.tenant_id = jn.tenant_id AND d.dealer_id = jn.dealer_id
+            WHERE s.tenant_id = :t AND COALESCE(s.override_severity, s.system_severity) IS NOT NULL
+            GROUP BY 1, 2 ORDER BY 1, 2""", t=t))
+        j("system reasons by dealership (code, journeys)", rows(c, """
+            SELECT d.dealer_name, r ->> 'code' AS code, r ->> 'severity' AS severity, count(DISTINCT s.journey_id) AS journeys
+            FROM auditcore.p2_observation_severity s
+            JOIN auditcore.journeys jn ON jn.tenant_id = s.tenant_id AND jn.journey_id = s.journey_id
+            JOIN auditcore.dealers d ON d.tenant_id = jn.tenant_id AND d.dealer_id = jn.dealer_id,
+                 jsonb_array_elements(s.system_reasons) r
+            WHERE s.tenant_id = :t AND s.system_severity IS NOT NULL GROUP BY 1, 2, 3 ORDER BY 1, 4 DESC""", t=t))
+        j("bank status by dealership (journeys, non-cash receipts Rs, found in bank Rs, left Rs, cash Rs)", rows(c, """
+            SELECT d.dealer_name, b.status, count(*) AS journeys, round(sum(b.bank_receipts)) AS bank_receipts,
+                   round(sum(b.verified)) AS verified, round(sum(b.left_to_verify)) AS left_to_verify, round(sum(b.cash)) AS cash
+            FROM auditcore.p2_journey_bank_status b
+            JOIN auditcore.dealers d ON d.tenant_id = b.tenant_id AND d.dealer_id = b.dealer_id
+            WHERE b.tenant_id = :t GROUP BY 1, 2 ORDER BY 1, 2""", t=t))
+        j("bank statements loaded", rows(c, """
+            SELECT d.dealer_name, count(*) AS statements FROM auditcore.p2_bank_statements s
+            JOIN auditcore.dealers d ON d.tenant_id = s.tenant_id AND d.dealer_id = s.dealer_id
+            WHERE s.tenant_id = :t GROUP BY 1 ORDER BY 1""", t=t))
+        j("cash by size on journeys with cash (dealership, journeys, of them cash Rs 2 lakh or more, total cash Rs)", rows(c, """
+            SELECT d.dealer_name, count(*) AS journeys, count(*) FILTER (WHERE b.cash >= 200000) AS two_lakh_or_more,
+                   round(sum(b.cash)) AS cash
+            FROM auditcore.p2_journey_bank_status b
+            JOIN auditcore.dealers d ON d.tenant_id = b.tenant_id AND d.dealer_id = b.dealer_id
+            WHERE b.tenant_id = :t AND b.cash > 0 GROUP BY 1 ORDER BY 1""", t=t))
 print("done", flush=True)
