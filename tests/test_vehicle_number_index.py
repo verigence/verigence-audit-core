@@ -22,8 +22,8 @@ _INDEX = "ix_extracted_fields_vehicle_number"
 
 @pytest.fixture
 def project():
-    """One Project of forty Journeys; every other one has a vehicle paper with a VIN, and each
-    has 150 other values on file (what makes walking a Journey's values costly)."""
+    """One Project of forty Journeys; a quarter of them have a vehicle paper with a VIN, and each
+    has ten other papers with 150 values on file (what makes walking a Journey's file costly)."""
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL is required")
@@ -83,20 +83,32 @@ def project():
                        "v": json.dumps(value)})
             if is_delivery:
                 delivered.add(journey)
+        # Ten more papers on file for every Journey, fifteen values each: what a Journey's file
+        # looks like, and what makes walking its values (or its papers) the long way round.
+        c.execute(text("""
+            INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id, di_document_id,
+                document_type_key, evidence_purpose, process_area, association_status)
+            SELECT j.tenant_id, j.journey_id, j.customer_id, gen_random_uuid(),
+                   CAST(md5(j.journey_id::text || d::text) AS uuid), 'booking_form', 'JOURNEY_DOCUMENT', 'BOOKING', 'ACTIVE'
+            FROM auditcore.journeys j CROSS JOIN generate_series(1, 10) d WHERE j.tenant_id = :t
+        """), {"t": tenant})
         c.execute(text("""
             INSERT INTO auditcore.journey_document_extracted_fields (tenant_id, journey_id, di_document_id,
                 source_fact_version, field_key, stage_code, source_canonical_field_id, source_document_type_key,
                 extracted_value, effective_value, confidence_score, confidence_scale)
-            SELECT j.tenant_id, j.journey_id, CAST(md5(j.journey_id::text || (g / 15)::text) AS uuid), 1, 'field_' || g::text, 'BOOKING',
-                   'cf-' || g::text, 'booking_form', to_jsonb(md5(g::text)), to_jsonb(md5(g::text)), 95, 'PERCENT'
-            FROM auditcore.journeys j CROSS JOIN generate_series(1, 150) g WHERE j.tenant_id = :t
+            SELECT j.tenant_id, j.journey_id, CAST(md5(j.journey_id::text || d::text) AS uuid), 1,
+                   'field_' || g::text, 'BOOKING', 'cf-' || d::text || '-' || g::text, 'booking_form',
+                   to_jsonb(md5(g::text)), to_jsonb(md5(g::text)), 95, 'PERCENT'
+            FROM auditcore.journeys j CROSS JOIN generate_series(1, 10) d CROSS JOIN generate_series(1, 15) g
+            WHERE j.tenant_id = :t
         """), {"t": tenant})
     engine.dispose()
     engine = create_engine(database_url)
     with engine.connect() as c:
         work = c.begin()
         c.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant})
-        c.execute(text("ANALYZE auditcore.journey_document_extracted_fields"))
+        for table in ("journey_document_extracted_fields", "evidence", "journeys"):
+            c.execute(text(f"ANALYZE auditcore.{table}"))
         try:
             yield c, tenant, journeys, delivered
         finally:
@@ -142,7 +154,15 @@ def test_the_rule_is_answered_from_the_index_for_the_applications_own_role(proje
     before = _scans(c)
     found = {str(r) for r in c.execute(text(_EVERY_JOURNEY), {"t": tenant}).scalars().all()}
     assert found == delivered
-    assert _scans(c) > before, "the delivery rule did not use the vehicle-number index"
+    plan = [str(r[0]) for r in c.execute(text("EXPLAIN " + _EVERY_JOURNEY), {"t": tenant}).all()]
+    assert _scans(c) > before, "the delivery rule did not use the vehicle-number index:\n" + "\n".join(plan)
+    # ...and one Journey's own question (delivery_has_started) goes to it as well.
+    one = "SELECT " + DELIVERY_STARTED_SQL.format(t=":t", j="CAST(:j AS uuid)")
+    before = _scans(c)
+    for journey in sorted(delivered)[:3]:
+        assert c.execute(text(one), {"t": tenant, "j": journey}).scalar_one() is True
+    plan = [str(r[0]) for r in c.execute(text("EXPLAIN " + one), {"t": tenant, "j": min(delivered)}).all()]
+    assert _scans(c) > before, "one Journey's question did not use the vehicle-number index:\n" + "\n".join(plan)
     with_index = _pages(c, _EVERY_JOURNEY, {"t": tenant})
     # Without it (as before 0276) the same question walks each Journey's values.
     c.execute(text("SET LOCAL enable_indexscan = off"))
