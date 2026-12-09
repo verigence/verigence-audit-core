@@ -21,7 +21,7 @@ from audit_core.db import set_tenant_context
 
 QUOTED = re.compile(r"'[^']*'")
 NODE = re.compile(r"(Seq Scan|Index Scan|Index Only Scan|Bitmap Index Scan|Bitmap Heap Scan|CTE Scan|Function Scan)"
-                  r"[^(]*?(?:using |on )(\S+).*actual rows=([\d.]+) loops=(\d+)")
+                  r"[^(]*?(?:using (\S+) on (\S+)|on (\S+)).*actual time=[\d.]+\.\.([\d.]+) rows=([\d.]+) loops=(\d+)")
 STEP = re.compile(r"->\s+([A-Za-z ]+?)\s+(?:on |using |\(|$)")
 
 
@@ -37,22 +37,25 @@ def explain(c, label: str, sql: str, params: dict) -> None:
     pages = next((sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", line)) for line in plan
                   if line.strip().startswith("Buffers")), 0)
     print(f"\n{label}: {ms:.0f} ms (planning {plan_ms:.0f} ms), {pages * 8 / 1024:.0f} MB touched")
-    busy = []
+    busy: dict[str, list[float]] = {}
     for i, line in enumerate(plan):
         m = NODE.search(line)
         if not m:
             continue
-        rows = float(m.group(3)) * int(m.group(4))
-        t = re.search(r"actual time=[\d.]+\.\.([\d.]+)", line)
-        took = float(t.group(1)) * int(m.group(4)) if t else 0.0
-        buffers = plan[i + 1] if i + 1 < len(plan) and "Buffers" in plan[i + 1] else ""
-        mb = sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", buffers)) * 8 / 1024
-        busy.append((took, f"  {m.group(1)} {m.group(2)}: rows={rows:.0f} loops={m.group(4)} ~{took:.0f} ms {mb:.0f} MB"))
-    for _took, line in sorted(busy, reverse=True)[:9]:
-        print(QUOTED.sub("<v>", line))
-    sub = [QUOTED.sub("<v>", line.strip())[:150] for line in plan if "SubPlan" in line or "hashed" in line]
-    if sub:
-        print("  subplans: " + " | ".join(sub[:8]))
+        name = f"{m.group(1)} {m.group(2) or ''} on {m.group(3) or m.group(4)}".replace("  ", " ")
+        loops = int(m.group(7))
+        buffers = next((x for x in plan[i + 1:i + 4] if "Buffers:" in x), "")
+        mb = sum(int(x) for x in re.findall(r"shared hit=(\d+)", buffers) + re.findall(r" read=(\d+)", buffers)) * 8 / 1024
+        cell = busy.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+        cell[0] += float(m.group(5)) * loops
+        cell[1] += float(m.group(6)) * loops
+        cell[2] += loops
+        cell[3] += mb
+    for name, (took, rows, loops, mb) in sorted(busy.items(), key=lambda kv: -kv[1][3])[:10]:
+        print(QUOTED.sub("<v>", f"  {name}: {mb:.0f} MB, {took:.0f} ms, rows={rows:.0f}, loops={loops:.0f}"))
+    hashed = sum(1 for line in plan if "hashed SubPlan" in line)
+    if hashed:
+        print(f"  hashed subplans: {hashed}")
 
 
 def main() -> None:
@@ -98,8 +101,6 @@ def main() -> None:
             ("deliveries only", {"kind": "delivery"}, {}),
             ("bookings only, this month business", {"kind": "booking"}, {"month": month, "month_basis": "business"}),
             ("date range, this month", {"date_from": today.replace(day=1), "date_to": today}, {}),
-            ("severity high", {"severity": "HIGH"}, {}),
-            ("search by name", {"search": "kumar"}, {}),
             ("search by mobile", {"search": "98765"}, {}),
         ]
         for who, actor in (("whole-Project person", wide), ("outlet person", narrow)):
