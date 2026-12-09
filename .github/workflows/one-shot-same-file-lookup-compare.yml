@@ -1,0 +1,59 @@
+name: One-shot same-file lookups before and after (live, read-only)
+
+# Read-only (SET TRANSACTION READ ONLY): the application's own duplicate lookups on the bookings
+# checked most recently, each under EXPLAIN ANALYZE. Values are never printed. Never writes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/diagnose-db-cost-0212]
+    paths:
+      - 'tools/one_shot/same_file_lookup_compare.run'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-same-file-lookup-compare
+  cancel-in-progress: true
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          path: dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install ./dev 'psycopg[binary]>=3.2,<4' pytest
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Resolve the database connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json >/tmp/audit-vars.json
+          raw="$(python - <<'PY'
+          import json
+          from pathlib import Path
+          variables = json.loads(Path('/tmp/audit-vars.json').read_text())
+          print(variables.get('DATABASE_PUBLIC_URL') or variables.get('DATABASE_URL') or '')
+          PY
+          )"
+          rm -f /tmp/audit-vars.json
+          [[ -n "$raw" ]] || { echo '::error::no DATABASE_URL on the service.'; exit 1; }
+          echo "::add-mask::$raw"
+          echo "DATABASE_URL=$raw" >> "$GITHUB_ENV"
+      - name: Old statements against the new functions, read-only
+        run: python tools/one_shot/same_file_lookup_compare.py
