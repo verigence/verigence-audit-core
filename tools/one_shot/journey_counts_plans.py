@@ -1,0 +1,121 @@
+"""Read-only: the Journey list's counts statement exactly as the application builds it, run
+under EXPLAIN ANALYZE for the filter combinations the screens send, as the application's own
+role. For each: time, pages touched and the busiest steps of the plan (names only, no values).
+
+Why (9 Dec 2026): GET journeys:counts answered HTTP 500 97 times on 8 Dec, each after 10 s
+("canceling statement due to statement timeout"), and the statement is the second heaviest
+reader of the database's pages.
+
+Needs the application's code installed (pip install ./dev).
+"""
+from __future__ import annotations
+
+import os
+import re
+from datetime import UTC, date, datetime, timedelta
+
+from sqlalchemy import create_engine, text
+
+from audit_core import uc03_p2_journey_views as views
+from audit_core.db import set_tenant_context
+
+QUOTED = re.compile(r"'[^']*'")
+NODE = re.compile(r"(Seq Scan|Index Scan|Index Only Scan|Bitmap Index Scan|Bitmap Heap Scan|CTE Scan|Function Scan)"
+                  r"[^(]*?(?:using |on )(\S+).*actual rows=([\d.]+) loops=(\d+)")
+STEP = re.compile(r"->\s+([A-Za-z ]+?)\s+(?:on |using |\(|$)")
+
+
+def explain(c, label: str, sql: str, params: dict) -> None:
+    try:
+        with c.begin_nested():
+            plan = [r[0] for r in c.execute(text("EXPLAIN (ANALYZE, BUFFERS, TIMING ON) " + sql), params).all()]
+    except Exception as exc:  # noqa: BLE001 - one combination failing must not hide the others
+        print(f"{label}: not run: {type(exc).__name__}: {QUOTED.sub('<v>', str(exc))[:160]}")
+        return
+    ms = next((float(m.group(1)) for line in plan if (m := re.search(r"Execution Time: ([\d.]+)", line))), 0.0)
+    plan_ms = next((float(m.group(1)) for line in plan if (m := re.search(r"Planning Time: ([\d.]+)", line))), 0.0)
+    pages = next((sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", line)) for line in plan
+                  if line.strip().startswith("Buffers")), 0)
+    print(f"\n{label}: {ms:.0f} ms (planning {plan_ms:.0f} ms), {pages * 8 / 1024:.0f} MB touched")
+    busy = []
+    for i, line in enumerate(plan):
+        m = NODE.search(line)
+        if not m:
+            continue
+        rows = float(m.group(3)) * int(m.group(4))
+        t = re.search(r"actual time=[\d.]+\.\.([\d.]+)", line)
+        took = float(t.group(1)) * int(m.group(4)) if t else 0.0
+        buffers = plan[i + 1] if i + 1 < len(plan) and "Buffers" in plan[i + 1] else ""
+        mb = sum(int(x) for x in re.findall(r"(?:hit|read)=(\d+)", buffers)) * 8 / 1024
+        busy.append((took, f"  {m.group(1)} {m.group(2)}: rows={rows:.0f} loops={m.group(4)} ~{took:.0f} ms {mb:.0f} MB"))
+    for _took, line in sorted(busy, reverse=True)[:9]:
+        print(QUOTED.sub("<v>", line))
+    sub = [QUOTED.sub("<v>", line.strip())[:150] for line in plan if "SubPlan" in line or "hashed" in line]
+    if sub:
+        print("  subplans: " + " | ".join(sub[:8]))
+
+
+def main() -> None:
+    url = os.environ["DATABASE_URL"]
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            url = "postgresql+psycopg://" + url[len(prefix):]
+    engine = create_engine(url)
+    with engine.connect() as c:
+        c.execute(text("SELECT set_config('app.platform_super_admin', 'true', false)"))
+        tenant = c.execute(text("SELECT tenant_id FROM auditcore.journeys GROUP BY 1 ORDER BY count(*) DESC LIMIT 1")).scalar_one()
+        c.commit()
+    today = datetime.now(UTC).date()
+    month = today.strftime("%Y-%m")
+    last_month = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    with engine.connect() as c:
+        c.execute(text("SET TRANSACTION READ ONLY"))
+        c.execute(text("SET LOCAL statement_timeout = '120s'"))
+        c.execute(text("SET LOCAL ROLE audit_core_runtime"))
+        set_tenant_context(c, tenant)
+        timezone = c.execute(text("SELECT COALESCE(timezone_name, 'Asia/Kolkata') FROM auditcore.projects WHERE tenant_id = :t"),
+                             {"t": tenant}).scalar_one()
+        actors = c.execute(text("""
+            SELECT ba.security_actor_id, bool_or(ba.dealer_id IS NULL) AS whole, count(*) AS assignments
+            FROM auditcore.business_assignments ba
+            WHERE ba.tenant_id = :t AND ba.assignment_status = 'ACTIVE' AND ba.effective_from <= now()
+              AND (ba.effective_to IS NULL OR ba.effective_to >= now())
+            GROUP BY 1 ORDER BY 2 DESC, 3 DESC"""), {"t": tenant}).all()
+        wide = actors[0][0]
+        narrow = next((a[0] for a in reversed(actors) if not a[1]), wide)
+        print(f"people with a current assignment: {len(actors)}; whole Project: {sum(1 for a in actors if a[1])}")
+        base = {"tenant_id": tenant, "date_floor": date(2026, 1, 1), "timezone": timezone, "month": None, "month_basis": None}
+        try:
+            from audit_core.uc03_p2_dates import programme_date_floor
+            base["date_floor"] = programme_date_floor() or date(1900, 1, 1)
+        except Exception:  # noqa: BLE001
+            base["date_floor"] = date(1900, 1, 1)
+        combos = [
+            ("no filter", {}, {}),
+            ("this month, by upload", {}, {"month": month}),
+            ("this month, business dates", {}, {"month": month, "month_basis": "business"}),
+            ("last month, business dates", {}, {"month": last_month, "month_basis": "business"}),
+            ("deliveries only", {"kind": "delivery"}, {}),
+            ("bookings only, this month business", {"kind": "booking"}, {"month": month, "month_basis": "business"}),
+            ("date range, this month", {"date_from": today.replace(day=1), "date_to": today}, {}),
+            ("severity high", {"severity": "HIGH"}, {}),
+            ("search by name", {"search": "kumar"}, {}),
+            ("search by mobile", {"search": "98765"}, {}),
+        ]
+        for who, actor in (("whole-Project person", wide), ("outlet person", narrow)):
+            print(f"\n==================== {who}")
+            for label, scope, extra in combos:
+                params = {**base, "actor_id": actor, **views.scope_params(
+                    search=scope.get("search"), kind=scope.get("kind"), severity=scope.get("severity"),
+                    date_from=scope.get("date_from"), date_to=scope.get("date_to")), **extra}
+                explain(c, f"counts | {label}", views.COUNTS_SQL, params)
+                if label in ("no filter", "this month, business dates"):
+                    explain(c, f"counts with breakdown | {label}", views.COUNTS_WITH_BREAKDOWN_SQL, params)
+                    where, order = views.view_sql("needs_action")
+                    explain(c, f"list page ids, needs action | {label}",
+                            "WITH " + views.SCOPED_SQL + f" SELECT s.journey_id FROM scoped s WHERE {where} "
+                            f"ORDER BY {order} LIMIT 50 OFFSET 0", params)
+
+
+if __name__ == "__main__":
+    main()
