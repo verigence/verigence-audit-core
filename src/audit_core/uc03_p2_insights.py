@@ -950,6 +950,59 @@ def _agent(policy: dict[str, Any]) -> tuple[str, str, str | None]:
     return "none", "No agent or code on the policy", None
 
 
+def outside_agents(deals: list[dict[str, Any]], premium: Callable[[dict[str, Any]], float | None]) -> list[dict[str, Any]]:
+    """The agents behind the outside policies of ``deals``: who placed them, how many, for what
+    premium, with which insurers, on which dealerships' and outlets' deals."""
+    agents: dict[str, dict[str, Any]] = {}
+    for fact in deals:
+        if fact["channel"] not in _OUTSIDE:
+            continue
+        key, name, code = _agent(fact["policy"] or {})
+        entry = agents.setdefault(key, {"key": key, "names": Counter(), "code": code, "policies": 0,
+                                        "premium": 0.0, "dealers": Counter(), "outlets": Counter(),
+                                        "insurers": Counter(), "journeys": []})
+        entry["names"][name] += 1
+        entry["policies"] += 1
+        entry["premium"] += premium(fact) or 0.0
+        entry["dealers"][fact["dealer"]] += 1
+        entry["outlets"][fact["outlet"]] += 1
+        entry["insurers"][insurer_group((fact["policy"] or {}).get("insurer")) or "Insurer not read"] += 1
+        entry["journeys"].append({"journeyId": fact["journeyId"], "reference": fact["reference"]})
+    # One agent whose code was read two ways (a digit dropped) is one agent: groups that
+    # carry the same name are joined, the code read most often stands and all are listed.
+    by_name: dict[str, dict[str, Any]] = {}
+    for entry in sorted(agents.values(), key=lambda a: -a["policies"]):
+        name = entry["names"].most_common(1)[0][0]
+        name_key = re.sub(r"[^A-Z0-9]", "", name.upper())
+        joinable = entry["key"] != "none" and name != "Name not read" and len(name_key) >= 4
+        first = by_name.get(name_key) if joinable else None
+        entry["codes"] = [entry["code"]] if entry["code"] else []
+        if first is None:
+            by_name[name_key if joinable else entry["key"]] = entry
+            continue
+        first["names"].update(entry["names"])
+        first["dealers"].update(entry["dealers"])
+        first["outlets"].update(entry["outlets"])
+        first["insurers"].update(entry["insurers"])
+        first["journeys"].extend(entry["journeys"])
+        first["codes"].extend(c for c in entry["codes"] if c not in first["codes"])
+        first["code"] = first["code"] or entry["code"]
+        for field in ("policies", "premium"):
+            first[field] += entry[field]
+    rows = [{
+        "key": a["key"], "agent": a["names"].most_common(1)[0][0], "code": a["code"], "codes": a["codes"],
+        "policies": a["policies"],
+        "premium": _rupees(a["premium"]),
+        "dealers": [name for name, _n in a["dealers"].most_common()],
+        "byDealer": dict(a["dealers"]),
+        "outlets": [{"outlet": name, "policies": n} for name, n in a["outlets"].most_common()],
+        "insurers": [{"insurer": name, "policies": n} for name, n in a["insurers"].most_common()],
+        "journeys": a["journeys"][:25],
+    } for a in by_name.values()]
+    rows.sort(key=lambda r: (-r["policies"], -(r["premium"] or 0), r["agent"]))
+    return rows
+
+
 def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) -> dict[str, Any]:
     today = today or datetime.now(UTC).date()
     deals = [f for f in facts if f["statement"]]
@@ -984,50 +1037,7 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
                 for key, members in groups.items()]
         return sorted(rows, key=lambda r: (-r["deals"], r["label"]))
 
-    agents: dict[str, dict[str, Any]] = {}
-    for fact in deals:
-        if fact["channel"] not in _OUTSIDE:
-            continue
-        key, name, code = _agent(fact["policy"] or {})
-        entry = agents.setdefault(key, {"key": key, "names": Counter(), "code": code, "policies": 0,
-                                        "premium": 0.0, "dealers": Counter(),
-                                        "outlets": Counter(), "journeys": []})
-        entry["names"][name] += 1
-        entry["policies"] += 1
-        entry["premium"] += premium(fact)
-        entry["dealers"][fact["dealer"]] += 1
-        entry["outlets"][fact["outlet"]] += 1
-        entry["journeys"].append({"journeyId": fact["journeyId"], "reference": fact["reference"]})
-    # One agent whose code was read two ways (a digit dropped) is one agent: groups that
-    # carry the same name are joined, the code read most often stands and all are listed.
-    by_name: dict[str, dict[str, Any]] = {}
-    for entry in sorted(agents.values(), key=lambda a: -a["policies"]):
-        name = entry["names"].most_common(1)[0][0]
-        name_key = re.sub(r"[^A-Z0-9]", "", name.upper())
-        joinable = entry["key"] != "none" and name != "Name not read" and len(name_key) >= 4
-        first = by_name.get(name_key) if joinable else None
-        entry["codes"] = [entry["code"]] if entry["code"] else []
-        if first is None:
-            by_name[name_key if joinable else entry["key"]] = entry
-            continue
-        first["names"].update(entry["names"])
-        first["dealers"].update(entry["dealers"])
-        first["outlets"].update(entry["outlets"])
-        first["journeys"].extend(entry["journeys"])
-        first["codes"].extend(c for c in entry["codes"] if c not in first["codes"])
-        first["code"] = first["code"] or entry["code"]
-        for field in ("policies", "premium"):
-            first[field] += entry[field]
-    agents = {a["key"]: a for a in by_name.values()}
-    agent_rows = [{
-        "key": a["key"], "agent": a["names"].most_common(1)[0][0], "code": a["code"], "codes": a["codes"],
-        "policies": a["policies"],
-        "premium": _rupees(a["premium"]),
-        "dealers": [name for name, _n in a["dealers"].most_common()],
-        "outlets": [{"outlet": name, "policies": n} for name, n in a["outlets"].most_common()],
-        "journeys": a["journeys"][:25],
-    } for a in agents.values()]
-    agent_rows.sort(key=lambda r: (-r["policies"], -(r["premium"] or 0), r["agent"]))
+    agent_rows = outside_agents(deals, premium)
 
     # The dealer's own code on the policy while the statement charges no premium: the
     # premium was collected somewhere other than the statement.
@@ -1383,7 +1393,7 @@ def _map_cells(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "products": dict.fromkeys((key for key, _label, _how in PRODUCTS), 0),
         })
         cell["journeys"] += 1
-        cell["delivered"] += 1 if fact["deliveredOn"] is not None else 0
+        cell["delivered"] += 1 if fact["deliveryStarted"] else 0
         if fact["statement"]:
             cell["deals"] += 1
             for product in cell["products"]:
@@ -1527,8 +1537,8 @@ def sales_report(facts: list[dict[str, Any]], *, today: date | None = None) -> d
         days = [d for d in (_days_to_deliver(f, today) for f in members) if d is not None]
         return {
             "journeys": len(members), "sharePercent": _pct(len(members), len(facts)),
-            "deliveryStarted": sum(1 for f in members if f["deliveryStarted"]),
-            "delivered": sum(1 for f in members if f["deliveredOn"] is not None),
+            # One figure (owner, 2026-12-09): a delivery is a delivery, by the one delivery rule.
+            "delivered": sum(1 for f in members if f["deliveryStarted"]),
             "statementDeals": sum(1 for f in members if f["statement"]),
             "billedDeals": len(billed), "billedValue": _rupees(sum(f["exShowroom"] for f in billed)) or 0,
             "typicalExShowroom": _rupees(_median(f["exShowroom"] for f in billed)),
@@ -1580,7 +1590,7 @@ def sales_report(facts: list[dict[str, Any]], *, today: date | None = None) -> d
             ("A live Journey is a booking that is not cancelled, not a duplicate and not closed with no "
              "delivery. A delivery is a Journey with its own vehicle's VIN or chassis number on file, as the "
              "Journey list counts it; its date is the gate pass's, else the recorded date, else the day the "
-             "delivery was started. Delivery started and Delivered are that same count."),
+             "delivery was started."),
             ("Billed value is the ex-showroom price on the dealer's statement or cost sheet; a deal with none "
              "on file yet is not in it, and a price far from what its model bills at is left out."),
             ("By month: booked in the month of the booking date (the day the Journey was opened where no "

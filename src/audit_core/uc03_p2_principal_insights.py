@@ -89,7 +89,7 @@ from audit_core.uc03_p2_project_tracker import _scope
 
 router = APIRouter(prefix="/p2/v1/tenants/{tenant_id}", tags=["uc03-phase2-principal-insights"])
 
-REPORTS = ("deliveries", "products", "insurance", "accessories", "discount", "consultants", "buyers", "stock",
+REPORTS = ("deliveries", "products", "addons", "insurance", "accessories", "discount", "consultants", "buyers", "stock",
            "outreach", "market")
 _READ_PERMISSION = "audit.journey.read"
 _ADMIN_ROLES = ("SUPER_ADMIN", "TENANT_ADMIN")
@@ -116,6 +116,10 @@ MARKET_MIN_UNITS = 50
 _PRODUCT_KEYS = tuple(key for key, _label, _how in ins.PRODUCTS)
 # A consultant is measured on insurance and accessories from this many deliveries with a statement.
 CONSULTANT_DEALS = 8
+# The outside agents listed on the Insurance report, most policies first.
+OUTSIDE_AGENTS_SHOWN = 60
+# The accessories drill-down: the models and the items of each that are listed.
+DRILL_GROUPS, DRILL_ITEMS = 14, 15
 PRICE_BANDS: tuple[tuple[str, float, float], ...] = (
     ("Under ₹7 lakh", 0, 7e5), ("₹7–10 lakh", 7e5, 10e5), ("₹10–15 lakh", 10e5, 15e5),
     ("₹15–20 lakh", 15e5, 20e5), ("₹20 lakh and above", 20e5, 1e12),
@@ -397,6 +401,7 @@ def load_extras(
         fact["ageReference"] = c.get("age_reference_kind")
         fact["hasVin"] = bool(c.get("vin_used"))
         booking = dms_by_journey.get(jid)
+        fact["dmsBooking"] = booking
         fact["dmsPin"] = booking["pin"] if booking and booking["strongMatch"] else None
         fact["consultantKey"], fact["consultant"], fact["consultantFrom"] = None, None, None
         if booking and name_key(booking["consultant"]):
@@ -576,6 +581,79 @@ def products_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
              "charged with the car and divides by all the deliveries of the group, taken or not. It is what "
              "the customer was charged, not the dealership's margin."),
             f"A group with fewer than {ins.THIN_SAMPLE} such deliveries is marked: one deal moves its rate a lot.",
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- RSA, FASTag, extended warranty
+
+ADDON_KEYS = ("rsa", "fastag", "extendedWarranty")
+
+
+def addons_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
+    """RSA, FASTag and extended warranty on deliveries, each on its own: who sells it, on which
+    models, against what the same models take elsewhere, and what selling it as often as the
+    best dealership does would bill."""
+    deals = [f for f in deliveries if f["statement"]]
+    sound = ins.price_check(deliveries)
+    by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for fact in deals:
+        by_model[_model(fact)].append(fact)
+    model_rate = {key: {m: sum(1 for f in members if ins._taken(f, key)) / len(members)
+                        for m, members in by_model.items()} for key in ADDON_KEYS}
+
+    def cell(members: list[dict[str, Any]], key: str) -> dict[str, Any]:
+        takers = [f for f in members if ins._taken(f, key)]
+        amount = sum(ins._value(f, key) or 0 for f in takers)
+        expected = sum(model_rate[key][_model(f)] for f in members)
+        return {
+            "taken": len(takers), "percent": ins._pct(len(takers), len(members)),
+            "notTaken": len(members) - len(takers), "amount": ins._rupees(amount) or 0,
+            "typical": _median_or_none(ins._value(f, key) for f in takers),
+            # What the group would sell at the network's rate for each of its models.
+            "expectedPercent": ins._pct(expected, len(members)), "gap": round(len(takers) - expected),
+        }
+
+    def block(members: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"deals": len(members), **{key: cell(members, key) for key in ADDON_KEYS}}
+
+    cuts = _cuts(deals, block, sound)
+    network = block(deals)
+    # If every dealership sold the product as often as the one that sells it most (of those with
+    # enough deliveries to say): the extra units, priced at what the product typically bills.
+    reach = []
+    for key in ADDON_KEYS:
+        steady = [row for row in cuts["dealers"] if not row["thin"] and row[key]["percent"] is not None]
+        if not steady:
+            continue
+        best = max(steady, key=lambda row: row[key]["percent"])
+        typical = network[key]["typical"] or 0
+        rows = [{"dealer": row["label"], "percent": row[key]["percent"],
+                 "units": max(round(best[key]["percent"] / 100.0 * row["deals"]) - row[key]["taken"], 0)}
+                for row in cuts["dealers"]]
+        for row in rows:
+            row["amount"] = ins._rupees(row["units"] * typical) or 0
+        reach.append({"key": key, "bestDealer": best["label"], "bestPercent": best[key]["percent"],
+                      "typical": typical or None, "units": sum(r["units"] for r in rows),
+                      "amount": sum(r["amount"] for r in rows), "dealers": rows})
+    labels = {key: label for key, label, _how in ins.PRODUCTS}
+    return {
+        "basis": {"deliveries": len(deliveries), "statementDeals": len(deals),
+                  "withoutStatement": len(deliveries) - len(deals), "thinBelow": ins.THIN_SAMPLE,
+                  "consultantDeals": CONSULTANT_DEALS},
+        "products": [{"key": key, "label": labels[key]} for key in ADDON_KEYS],
+        "network": network, **cuts, "reach": reach,
+        "notes": [
+            ("Of deliveries (the vehicle's VIN or chassis number on file) with the account statement (NDC) on "
+             "file. A product is taken when the statement charges it; its typical charge is the middle one of "
+             "the deliveries that took it."),
+            ("Expected is what the group would sell at the network's rate for each of its models, so an outlet "
+             "selling pick-ups is not measured against one selling SUVs. Gap is actual minus expected, in "
+             "deliveries."),
+            ("Matching the best dealership counts the extra deliveries each dealership would sell the product "
+             "on at the rate of the dealership that sells it most, and prices them at the product's typical "
+             "charge. It is what would be billed, not the margin on it."),
+            f"A consultant is listed from {CONSULTANT_DEALS} deliveries with a statement.",
         ],
     }
 
@@ -847,12 +925,106 @@ def _booking_map(places: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _place_rows(places: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The placed rows by district and by PIN code (whichever PIN placed them)."""
+    district_rows: dict[str, dict[str, Any]] = {}
+    pin_rows: dict[str, dict[str, Any]] = {}
+    for place in places:
+        r = place["row"]
+        if place["districtKey"]:
+            entry = district_rows.setdefault(place["districtKey"], {
+                "key": place["districtKey"], "label": place["district"], "bookings": 0, "invoiced": 0,
+                "pins": set(), "byDealer": Counter(), "outlets": Counter()})
+            entry["bookings"] += 1
+            entry["invoiced"] += r["invoiced"]
+            entry["byDealer"][r["dealer"]] += 1
+            entry["outlets"][r["outlet"]] += 1
+            if place["pin"]:
+                entry["pins"].add(place["pin"])
+        if place["pin"]:
+            entry = pin_rows.setdefault(place["pin"], {
+                "key": place["pin"], "label": place["pin"], "district": place["district"], "bookings": 0, "invoiced": 0,
+                "localities": (place.get("localities") or [])[:LOCALITIES_SHOWN], "byDealer": Counter()})
+            entry["bookings"] += 1
+            entry["invoiced"] += r["invoiced"]
+            entry["byDealer"][r["dealer"]] += 1
+    return district_rows, pin_rows
+
+
+def _district_list(rows: dict[str, dict[str, Any]], total: int) -> list[dict[str, Any]]:
+    return sorted(({**e, "pins": len(e["pins"]), "byDealer": dict(e["byDealer"]),
+                    "sharePercent": ins._pct(e["bookings"], total),
+                    "invoicedPercent": ins._pct(e["invoiced"], e["bookings"]),
+                    "outlets": [{"outlet": name, "bookings": n} for name, n in e["outlets"].most_common(4)]}
+                   for e in rows.values()), key=lambda r: (-r["bookings"], r["label"] or ""))
+
+
+def _pin_list(rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(({**e, "byDealer": dict(e["byDealer"]), "invoicedPercent": ins._pct(e["invoiced"], e["bookings"])}
+                   for e in rows.values()), key=lambda r: (-r["bookings"], r["label"]))[:300]
+
+
+NOT_IN_DMS = "Not in the DMS booking dump"
+
+
+def delivery_rows(deliveries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The deliveries in scope, shaped like DMS booking rows, so the outreach report reads them the
+    same way: one row a delivery (the same deliveries every other report counts), carrying what
+    its own DMS booking says of the customer where that booking is matched for certain."""
+    out = []
+    for fact in deliveries:
+        booking = fact.get("dmsBooking") or {}
+        known = booking if booking.get("strongMatch") else {}
+        out.append({
+            "dealerId": fact["dealerId"], "dealer": fact["dealer"], "outletId": fact["outletId"],
+            "outlet": fact["outlet"], "bookedOn": fact["deliveryDate"], "model": fact["model"],
+            "consultant": fact.get("consultant"), "journeyId": fact["journeyId"], "strongMatch": bool(known),
+            "pin": fact.get("dmsPin"), "districtRaw": known.get("districtRaw"),
+            "source": known.get("source") or NOT_IN_DMS, "enquiryType": known.get("enquiryType") or NOT_IN_DMS,
+            "purchaseType": known.get("purchaseType") or NOT_IN_DMS, "fuel": known.get("fuel"),
+            "financeBy": known.get("financeBy"), "stage": "Delivered", "invoiced": True, "cancelled": False,
+            "dumpDate": known.get("dumpDate"), "inDms": bool(known),
+        })
+    return out
+
+
+_OUTREACH_NOTES = {
+    "bookings": [
+        ("These are the bookings in the dealerships' own DMS booking dumps (Data uploads), each booking "
+         "once as its newest dump lists it, whether or not its file is in Verigence yet. The dumps carry "
+         "the month to date, so the period starts with the first dump uploaded. The date filters here "
+         "are DMS booking dates."),
+        ("The place is the customer's mailing PIN code in the DMS (the DMS PIN). It names the district "
+         "where the postal directory knows it; otherwise the DMS's own district column is used. The PIN "
+         "on the customer's KYC papers is kept apart and is what the Customer catchment report uses."),
+        ("The map can place the same bookings by either PIN. By the KYC PIN a booking is placed where the "
+         "address proof on its Verigence file says; a booking whose file is not in Verigence yet, or whose "
+         "KYC papers gave no PIN, cannot be placed that way. The charts and tables below the map stay on the DMS PIN."),
+        ("Invoiced is the DMS's own booking stage; it is not the count of deliveries (choose Deliveries above "
+         "for those). Share invoiced is not a conversion rate of enquiries: only enquiries that became "
+         "bookings are in a booking dump."),
+        "Enquiry source, enquiry type and purchase type are as the dealership keyed them in the DMS.",
+    ],
+    "deliveries": [
+        ("These are the deliveries every other report here counts: a Journey with its own vehicle's VIN or "
+         "chassis number on file, by delivery date. The date filters here are delivery dates."),
+        ("By the DMS PIN a delivery is placed by the customer's mailing PIN code on its own DMS booking, where "
+         "that booking is matched to the file by its booking or enquiry number. By the KYC PIN it is placed "
+         "where the address proof on its file says. A delivery with neither cannot be placed on that map."),
+        ("Enquiry source, enquiry type, purchase type and fuel are what the delivery's own DMS booking says. "
+         f"A delivery whose booking is not in a booking dump on file is listed as '{NOT_IN_DMS}'."),
+    ],
+}
+
+
 def outreach_report(
     rows: list[dict[str, Any]], facts: list[dict[str, Any]], *, master: dict[str, dict[str, Any]] | None = None,
     outlet_pin: dict[str, str] | None = None, outlines: list[dict[str, Any]] | None = None,
+    basis: str = "bookings",
 ) -> dict[str, Any]:
-    """``rows``: the DMS bookings in scope (``dms_bookings``); ``facts``: the Journeys in scope,
-    for how often the DMS PIN and the PIN on the customer's KYC papers agree."""
+    """``rows``: the DMS bookings in scope (``dms_bookings``), or the deliveries in scope shaped the
+    same way (``delivery_rows``, ``basis="deliveries"``); ``facts``: the Journeys in scope, for the
+    KYC PIN of each row's own file and how often the two PINs agree."""
     master = master or {}
     places = [{"pin": r["pin"], "districtRaw": r["districtRaw"], "row": r} for r in rows]
     ins._resolve_districts(places, master)
@@ -884,27 +1056,8 @@ def outreach_report(
         out.sort(key=lambda r: (-r["bookings"], r["label"]))
         return out[:limit] if limit else out
 
-    district_rows: dict[str, dict[str, Any]] = {}
-    pin_rows: dict[str, dict[str, Any]] = {}
-    for place in places:
-        r = place["row"]
-        if place["districtKey"]:
-            entry = district_rows.setdefault(place["districtKey"], {
-                "key": place["districtKey"], "label": place["district"], "bookings": 0, "invoiced": 0,
-                "pins": set(), "byDealer": Counter(), "outlets": Counter()})
-            entry["bookings"] += 1
-            entry["invoiced"] += r["invoiced"]
-            entry["byDealer"][r["dealer"]] += 1
-            entry["outlets"][r["outlet"]] += 1
-            if r["pin"]:
-                entry["pins"].add(r["pin"])
-        if r["pin"]:
-            entry = pin_rows.setdefault(r["pin"], {
-                "key": r["pin"], "label": r["pin"], "district": place["district"], "bookings": 0, "invoiced": 0,
-                "localities": (place.get("localities") or [])[:LOCALITIES_SHOWN], "byDealer": Counter()})
-            entry["bookings"] += 1
-            entry["invoiced"] += r["invoiced"]
-            entry["byDealer"][r["dealer"]] += 1
+    district_rows, pin_rows = _place_rows(places)
+    kyc_district_rows, kyc_pin_rows = _place_rows(kyc_places)
 
     both = [f for f in facts if f.get("dmsPin") and f.get("pin")]
     same_district = sum(1 for f in both if f["dmsPin"] in master and f["pin"] in master
@@ -916,6 +1069,8 @@ def outreach_report(
             "bookings": len(rows), "invoiced": sum(1 for r in rows if r["invoiced"]),
             "cancelled": sum(1 for r in rows if r["cancelled"]),
             "inVerigence": sum(1 for r in rows if r["journeyId"]),
+            # For deliveries: how many have their own DMS booking matched for certain.
+            "inDms": sum(1 for r in rows if r.get("inDms", True)),
             "withPin": sum(1 for r in rows if r["pin"]),
             "pinOnMap": sum(1 for p in places if p["row"]["pin"] and p["onMap"]),
             "withDistrict": sum(1 for p in places if p["districtKey"]),
@@ -927,14 +1082,8 @@ def outreach_report(
             "kycSameDistrict": same_district, "thinBelow": ins.THIN_SAMPLE,
         },
         "dealerNames": sorted({r["dealer"] for r in rows}),
-        "districts": sorted(({**e, "pins": len(e["pins"]), "byDealer": dict(e["byDealer"]),
-                              "sharePercent": ins._pct(e["bookings"], len(rows)),
-                              "invoicedPercent": ins._pct(e["invoiced"], e["bookings"]),
-                              "outlets": [{"outlet": name, "bookings": n} for name, n in e["outlets"].most_common(4)]}
-                             for e in district_rows.values()), key=lambda r: (-r["bookings"], r["label"] or "")),
-        "pins": sorted(({**e, "byDealer": dict(e["byDealer"]),
-                         "invoicedPercent": ins._pct(e["invoiced"], e["bookings"])}
-                        for e in pin_rows.values()), key=lambda r: (-r["bookings"], r["label"]))[:300],
+        "districts": _district_list(district_rows, len(rows)),
+        "pins": _pin_list(pin_rows),
         "sources": table(lambda r: r["source"]),
         "enquiryTypes": table(lambda r: r["enquiryType"]),
         "purchaseTypes": table(lambda r: r["purchaseType"]),
@@ -952,23 +1101,10 @@ def outreach_report(
         },
         # The same bookings placed by the KYC PIN; the boundaries and outlets are the map's above.
         "kycMap": {**_booking_map(kyc_places), "placed": len(kyc_places),
+                   "districts": _district_list(kyc_district_rows, len(rows)), "pins": _pin_list(kyc_pin_rows),
                    "noFile": sum(1 for r in rows if not (r["journeyId"] and r["journeyId"] in by_journey)),
                    "noPin": sum(1 for r in rows if r["journeyId"] in by_journey and not by_journey[r["journeyId"]].get("pin"))},
-        "notes": [
-            ("These are the bookings in the dealerships' own DMS booking dumps (Data uploads), each booking "
-             "once as its newest dump lists it, whether or not its file is in Verigence yet. The dumps carry "
-             "the month to date, so the period starts with the first dump uploaded. The date filters here "
-             "are DMS booking dates."),
-            ("The place is the customer's mailing PIN code in the DMS (the DMS PIN). It names the district "
-             "where the postal directory knows it; otherwise the DMS's own district column is used. The PIN "
-             "on the customer's KYC papers is kept apart and is what the Customer catchment report uses."),
-            ("The map can place the same bookings by either PIN. By the KYC PIN a booking is placed where the "
-             "address proof on its Verigence file says; a booking whose file is not in Verigence yet, or whose "
-             "KYC papers gave no PIN, cannot be placed that way. The charts and tables below the map stay on the DMS PIN."),
-            ("Invoiced is the DMS's own booking stage. Share invoiced is not a conversion rate of enquiries: "
-             "only enquiries that became bookings are in a booking dump."),
-            "Enquiry source, enquiry type and purchase type are as the dealership keyed them in the DMS.",
-        ],
+        "notes": _OUTREACH_NOTES[basis],
     }
 
 
@@ -1494,6 +1630,9 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
                      for key, label in ins.PLACEMENT_LABELS.items() if (n := ins.placement_counts(deals)[key])],
         "insurers": sorted(({**i, "premium": ins._rupees(i["premium"])} for i in insurers.values()),
                            key=lambda r: (-(r["inhouse"] + r["outside"]), r["insurer"]))[:20],
+        # Who took the outside policies: the agent or code printed on each, most policies first.
+        "outsideAgents": [{k: v for k, v in agent.items() if k != "journeys"}
+                          for agent in ins.outside_agents(deals, _premium)][:OUTSIDE_AGENTS_SHOWN],
         "covers": sorted(({"cover": name, "inhousePercent": ins._pct(c["inhouse"], read["inhouse"]),
                            "outsidePercent": ins._pct(c["outside"], read["outside"])} for name, c in covers.items()),
                          key=lambda r: -(r["inhousePercent"] or 0)),
@@ -1514,6 +1653,8 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
             ("Expected is what the group would write in-house at the network's rate for each of its models, so "
              "a commercial-vehicle outlet is not measured against an SUV outlet. Gap is actual minus expected, "
              "in policies."),
+            ("Outside agents are read from the outside policies themselves: the agent or intermediary name and "
+             "code printed on each. One agent whose code was read two ways is listed once, by name."),
             ("Covers are the add-ons printed on the policies whose add-ons were read; each is a share of those "
              f"policies. A consultant is listed from {CONSULTANT_DEALS} deliveries with a statement."),
         ],
@@ -1524,6 +1665,58 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _accessories(fact: dict[str, Any]) -> float:
     return fact["charged"].get("accessories_cost") or 0.0
+
+
+def accessory_drill(deals: list[dict[str, Any]], lines: list[dict[str, Any]]) -> dict[str, Any]:
+    """Item by item, for one model or one dealership at a time: of the group's deliveries that have
+    an accessory invoice on file, how many were fitted with the item, how many units, for what,
+    and how often the rest of the network fits the same item on the same kind of delivery."""
+    by_journey = {f["journeyId"]: f for f in deals}
+    fitted: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
+    for line in lines:
+        if line["journeyId"] in by_journey:
+            label = re.sub(r"\s+", " ", str(line["label"])).strip().upper()
+            cell = fitted[line["journeyId"]][label]
+            cell[0] += line["units"]
+            cell[1] += line["net"]
+
+    def groups(key_of: Callable[[dict[str, Any]], str], other_of: Callable[[dict[str, Any]], str]) -> list[dict[str, Any]]:
+        members: dict[str, list[str]] = defaultdict(list)
+        for jid in fitted:
+            members[key_of(by_journey[jid])].append(jid)
+        out = []
+        for name, ids in sorted(members.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:DRILL_GROUPS]:
+            items: dict[str, dict[str, Any]] = {}
+            for jid in ids:
+                for label, (units, net) in fitted[jid].items():
+                    item = items.setdefault(label, {"label": label, "deliveries": 0, "units": 0.0, "value": 0.0,
+                                                    "split": Counter()})
+                    item["deliveries"] += 1
+                    item["units"] += units
+                    item["value"] += net
+                    item["split"][other_of(by_journey[jid])] += 1
+            # The same split of the group's invoiced deliveries, to turn an item's count into a rate.
+            base = Counter(other_of(by_journey[jid]) for jid in ids)
+            top = sorted(items.values(), key=lambda i: (-i["deliveries"], -i["value"], i["label"]))[:DRILL_ITEMS]
+            out.append({
+                "key": name, "label": name, "deliveries": len(ids), "itemsSeen": len(items),
+                "value": ins._rupees(sum(net for jid in ids for _u, net in fitted[jid].values())) or 0,
+                "items": [{
+                    "label": i["label"], "deliveries": i["deliveries"], "fitPercent": ins._pct(i["deliveries"], len(ids)),
+                    "units": round(i["units"]), "value": ins._rupees(i["value"]) or 0,
+                    "perUnit": _avg(i["value"], round(i["units"])) if round(i["units"]) else None,
+                    # The fit rate inside each part of the group (a model's dealerships, a dealership's models).
+                    "split": {part: ins._pct(n, base[part]) for part, n in i["split"].most_common()
+                              if base[part] >= ins.THIN_SAMPLE},
+                } for i in top],
+            })
+        return out
+
+    return {
+        "deliveriesWithInvoice": len(fitted),
+        "models": groups(_model, lambda f: f["dealer"] or "Dealership not named"),
+        "dealers": groups(lambda f: f["dealer"] or "Dealership not named", _model),
+    }
 
 
 def accessories_report(deliveries: list[dict[str, Any]], lines: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -1589,6 +1782,7 @@ def accessories_report(deliveries: list[dict[str, Any]], lines: list[dict[str, A
             "invoiceHigher": sum(1 for a, b in both if b > 1.05 * a),
         },
         "items": ins._accessory_block(deals, lines),
+        "drill": accessory_drill(deals, lines),
         "notes": [
             ("Of deliveries (the vehicle's VIN or chassis number on file) with the account statement (NDC) on "
              "file. Accessories are what the statement charges for accessories; rupees per delivery divides "
@@ -1599,6 +1793,10 @@ def accessories_report(deliveries: list[dict[str, Any]], lines: list[dict[str, A
             ("Covered by discount counts the takers whose discount lines on the Deal add up to the accessories "
              "billed or more: the customer was billed accessories and given at least as much back. It does "
              "not say the discount was given for the accessories."),
+            ("The drill-down takes one model or one dealership and lists what its deliveries were fitted with: "
+             "the share is of that group's deliveries with an accessory invoice on file, and the split beside it "
+             "is the same share inside each dealership (for a model) or each model (for a dealership), where "
+             f"that part has at least {ins.THIN_SAMPLE} such deliveries."),
             ("The items are read from the accessory tax invoices on file. A statement that charges accessories "
              "with no accessory invoice on file, and an invoice with nothing on the statement, are counted "
              "under the invoice check; totals agree when they are within 5%."),
@@ -1784,6 +1982,8 @@ def build_report(
         body = deliveries_report(deliveries, bookings, today=today)
     elif report == "products":
         body = products_report(deliveries)
+    elif report == "addons":
+        body = addons_report(deliveries)
     elif report == "discount":
         body = discount_report(deliveries)
     elif report == "insurance":
@@ -1812,9 +2012,13 @@ def build_report(
                 and (dealer_id is None or r["dealerId"] == str(dealer_id))
                 and (outlet_id is None or r["outletId"] == str(outlet_id))
                 and _between(r["bookedOn"], first, last)]
-        body = outreach_report(rows, scoped, master=ins.pin_master(connection),
-                               outlet_pin=ins.outlet_pins(connection, tenant_id), outlines=ins.boundaries(connection))
-        date_basis = "DMS booking date"
+        places = {"master": ins.pin_master(connection), "outlet_pin": ins.outlet_pins(connection, tenant_id),
+                  "outlines": ins.boundaries(connection)}
+        body = outreach_report(rows, scoped, **places)
+        # The same report of the deliveries (owner, 2026-12-09: outreach is for deliveries and for
+        # bookings, and its delivery count is the one every other report shows).
+        body["deliveries"] = outreach_report(delivery_rows(deliveries), scoped, basis="deliveries", **places)
+        date_basis = "Deliveries by delivery date; bookings by DMS booking date"
         dates = [r["bookedOn"] for r in rows if r["bookedOn"] is not None]
 
     dealers: dict[str, dict[str, Any]] = {}
