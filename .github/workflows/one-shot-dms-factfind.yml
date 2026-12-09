@@ -50,4 +50,4 @@ jobs:
           echo "::add-mask::$url"
           echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
       - name: Verify
-        run: python tools/dms_dump_fields_factfind.py
+        run: python tools/dms_dump_cuts_factfind.py
