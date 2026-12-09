@@ -356,6 +356,30 @@ def flex_timing(conn) -> None:
         GROUP BY 1, 2 ORDER BY 1, 2""")
 
 
+def since_tonight(conn) -> None:
+    """After the deploys of 9 Dec 2026 (DI 15:57 UTC): which tier each reading attempt asked,
+    and how it ended."""
+    show(conn, "reading attempts since 9 Dec 15:57 UTC: kind, attempt, tier of the call, how it ended", """
+        SELECT j.job_type, j.attempt_no, coalesce(i.usage_metrics->>'service_tier', '(refused: none kept)') AS tier,
+               i.outcome, count(*) AS calls
+        FROM docintel.processing_jobs j
+        JOIN docintel.processing_runs r ON r.tenant_id = j.tenant_id AND r.processing_job_id = j.processing_job_id
+        JOIN docintel.processor_invocations i ON i.tenant_id = r.tenant_id AND i.processing_run_id = r.processing_run_id
+        WHERE j.created_at_utc > timestamptz '2026-12-09 15:57:00+00' AND i.capability = 'VISION_EXTRACTION'
+          AND j.job_type IN ('INITIAL', 'V2_FAST_RETRY')
+        GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4""")
+    show(conn, "documents first refused since then: where each stands", """
+        SELECT j2.attempt_no AS next_attempt, j2.job_status, coalesce(j2.error_code, '-') AS error,
+               count(*) AS documents
+        FROM docintel.processing_jobs j
+        LEFT JOIN docintel.processing_jobs j2
+          ON j2.tenant_id = j.tenant_id AND j2.document_id = j.document_id AND j2.job_type = 'V2_FAST_RETRY'
+         AND j2.attempt_no = j.attempt_no + 1
+        WHERE j.created_at_utc > timestamptz '2026-12-09 15:57:00+00' AND j.job_type = 'INITIAL'
+          AND j.job_status = 'FAILED' AND j.error_code = 'DOCUMENT_AI_UNAVAILABLE'
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
+
+
 def price(conn) -> None:
     """What one answered call costs on each tier (the cost Document Intelligence recorded)."""
     show(conn, "reading: recorded cost of an answered call by tier, last 7 days", """
@@ -496,7 +520,7 @@ def reading_bill(conn) -> None:
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        flex_timing(conn)  # 9 Dec: earlier parts are in earlier runs' logs
+        since_tonight(conn)  # 9 Dec: earlier parts are in earlier runs' logs
 
 
 if __name__ == "__main__":
