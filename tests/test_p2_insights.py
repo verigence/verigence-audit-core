@@ -348,7 +348,7 @@ def test_the_pin_code_names_the_district_where_the_postal_directory_knows_it():
 def test_the_map_has_a_row_per_pin_code_outlet_and_model():
     master = {"752055": {"district": "Khordha", "localities": ["JATNI"]}}
     facts = [
-        _fact(pin="752055", model="THAR", charged={"fastag_amount": 500.0}, deliveredOn=date(2026, 10, 9)),
+        _fact(pin="752055", model="THAR", charged={"fastag_amount": 500.0}, deliveredOn=date(2026, 10, 9), deliveryStarted=True),
         _fact(pin="752055", model="THAR", statement=False, deliveredOn=None),
         _fact(pin="752055", model="THAR", outletId="o2", outlet="Outlet 2", dealerId="d2", dealer="Dealer 2"),
         _fact(pin="752055", model="XUV700"),
@@ -471,7 +471,7 @@ def test_sales_report_counts_what_was_booked_billed_and_delivered():
         _fact(bookingDate=date(2026, 10, 20), deliveredOn=date(2026, 11, 3), deliveryStarted=True),      # 14 days
         _fact(bookingDate=date(2026, 10, 25), deliveryStarted=True, exShowroom=1_200_000.0),
         # Opened on 2 Nov with no booking date read: a November booking, and no days to deliver.
-        _fact(bookingDate=date(2026, 11, 2), bookingDateRead=False, deliveredOn=date(2026, 11, 5),
+        _fact(bookingDate=date(2026, 11, 2), bookingDateRead=False, deliveredOn=date(2026, 11, 5), deliveryStarted=True,
               outletId="o2", outlet="Outlet 2", model="TRUCK", category="CV", exShowroom=800_000.0),
         _fact(bookingDate=date(2026, 11, 4), statement=False, dealSheet=False, exShowroom=None, outletId="o2",
               outlet="Outlet 2", model=None, category=None),
@@ -479,7 +479,8 @@ def test_sales_report_counts_what_was_booked_billed_and_delivered():
     ]
     report = insights.sales_report(facts)
     network = report["network"]
-    assert (network["journeys"], network["deliveryStarted"], network["delivered"]) == (6, 3, 3)
+    # One delivery figure (owner, 2026-12-09): the Journeys the delivery rule counts, dated or not.
+    assert (network["journeys"], network["delivered"]) == (6, 4) and "deliveryStarted" not in network
     assert network["statementDeals"] == 5 and network["billedDeals"] == 4      # the misread price is left out
     assert network["billedValue"] == 4_000_000 and network["typicalExShowroom"] == 1_000_000
     assert (network["typicalDaysToDeliver"], network["daysMeasuredOn"]) == (11.0, 2)
@@ -496,8 +497,8 @@ def test_sales_report_counts_what_was_booked_billed_and_delivered():
 
 def test_a_delivery_date_after_today_is_delivered_but_not_charted_or_measured():
     facts = [
-        _fact(bookingDate=date(2026, 10, 1), deliveredOn=date(2026, 10, 9)),
-        _fact(bookingDate=date(2026, 10, 3), deliveredOn=date(2027, 10, 9)),       # the year misread
+        _fact(bookingDate=date(2026, 10, 1), deliveredOn=date(2026, 10, 9), deliveryStarted=True),
+        _fact(bookingDate=date(2026, 10, 3), deliveredOn=date(2027, 10, 9), deliveryStarted=True),       # the year misread
     ]
     report = insights.sales_report(facts, today=date(2026, 11, 10))
     assert report["network"]["delivered"] == 2 and report["basis"]["deliveryDateInDoubt"] == 1
@@ -800,7 +801,7 @@ def test_the_reports_are_for_a_team_lead_and_above_over_their_own_outlets(setup)
     assert payments["cashAboveLimit"][0]["receiptNumber"] == "R-77"
 
     sales = s.client.get(f"{s.base}/sales").json()
-    assert (sales["network"]["journeys"], sales["network"]["deliveryStarted"], sales["network"]["billedValue"]) == \
+    assert (sales["network"]["journeys"], sales["network"]["delivered"], sales["network"]["billedValue"]) == \
         (1, 1, 1_600_000)
 
     insurance = s.client.get(f"{s.base}/insurance").json()

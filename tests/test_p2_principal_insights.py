@@ -25,8 +25,8 @@ def _fact(**over):
         # what load_extras adds
         "delivered": True, "deliveryDate": date(2026, 11, 3), "deliveryDateSource": "GATE_PASS",
         "dealType": "INSCOPE", "customerType": "INDIVIDUAL", "vinMonth": date(2026, 10, 1), "vehicleAgeDays": 33,
-        "ageReference": "invoice", "hasVin": True, "dmsPin": None, "consultantKey": None, "consultant": None,
-        "consultantFrom": None,
+        "ageReference": "invoice", "hasVin": True, "dmsPin": None, "dmsBooking": None, "consultantKey": None,
+        "consultant": None, "consultantFrom": None,
     }
     return {**base, **over}
 
@@ -213,6 +213,32 @@ def test_outreach_places_dms_bookings_by_the_dms_pin_and_counts_how_they_came():
     kyc = body["kycMap"]
     assert (kyc["placed"], kyc["noFile"], kyc["noPin"]) == (1, 3, 1)
     assert [(c["pin"], c["district"], c["journeys"], c["delivered"]) for c in kyc["cells"]] == [("753001", "Cuttack", 1, 1)]
+    # The district and PIN tables can follow the KYC PIN too.
+    assert [(d["label"], d["bookings"]) for d in kyc["districts"]] == [("Cuttack", 1)] and kyc["pins"][0]["label"] == "753001"
+
+
+def test_outreach_of_deliveries_counts_the_same_deliveries_and_reads_each_ones_own_dms_booking():
+    master = {"751010": {"district": "Khordha", "localities": ["Rasulgarh"]},
+              "753001": {"district": "Cuttack", "localities": []}}
+    matched = _booking(journeyId="j1", strongMatch=True, source="Broker", pin="751010")
+    loose = _booking(journeyId="j2", strongMatch=False, source="Newspaper", pin="753001")
+    deliveries = [
+        _fact(journeyId="j1", dmsBooking=matched, dmsPin="751010", pin="753001"),
+        _fact(journeyId="j2", dmsBooking=loose, dmsPin=None, pin="751010"),     # matched loosely: the DMS is not read
+        _fact(journeyId="j3", pin=None),                                         # no booking dump, no KYC PIN
+    ]
+    rows = principal.delivery_rows(deliveries)
+    body = principal.outreach_report(rows, deliveries, master=master, basis="deliveries")
+    basis = body["basis"]
+    # Every delivery is counted, placed or not: the count is the Deliveries report's own.
+    assert (basis["bookings"], basis["invoiced"], basis["inVerigence"], basis["inDms"], basis["withPin"]) == (3, 3, 3, 1, 1)
+    assert _row(body["sources"], "Broker")["bookings"] == 1
+    assert _row(body["sources"], principal.NOT_IN_DMS)["bookings"] == 2
+    assert [(d["label"], d["bookings"]) for d in body["districts"]] == [("Khordha", 1)]
+    kyc = body["kycMap"]
+    assert (kyc["placed"], kyc["noFile"], kyc["noPin"]) == (2, 0, 1)
+    assert sorted((d["label"], d["bookings"]) for d in kyc["districts"]) == [("Cuttack", 1), ("Khordha", 1)]
+    assert "delivery date" in body["notes"][0]
 
 
 def test_the_market_sets_the_makers_published_retail_beside_the_dealerships_deliveries():
@@ -437,6 +463,56 @@ def test_insurance_sets_inhouse_against_outside_and_prices_what_went_outside():
     assert [(c["label"], c["deals"]) for c in body["channels"]] == [("In-house", 7), ("Outside", 5)]
 
 
+def test_insurance_lists_who_took_the_outside_policies():
+    outside = {"channel": insights.OUTSIDE_UNCONFIRMED}
+
+    def policy(name, code, insurer="The Oriental Insurance Co"):
+        return {**_policy(25000, insurer=insurer), "agentName": name, "agentCode": code}
+
+    deliveries = (
+        [_fact(**outside, policy=policy("Ramesh Agencies", "AG-101")) for _ in range(3)]
+        + [_fact(**outside, policy=policy("RAMESH  AGENCIES", "AG-1O1"), dealer="Dealer B", dealerId="d2")]   # the code misread
+        + [_fact(**outside, policy=policy("City Broker", None, insurer="United India Insurance"))]
+        + [_fact(channel=insights.INHOUSE_STATEMENT, charged={"insurance_amount": 40000.0}, policy=_policy(40000))]
+    )
+    agents = principal.insurance_report(deliveries)["outsideAgents"]
+    first = agents[0]
+    # One agent read under two codes is one row; the in-house policy is not in the list.
+    assert (first["agent"], first["policies"], first["premium"]) == ("Ramesh Agencies", 4, 100000)
+    assert first["byDealer"] == {"Dealer A": 3, "Dealer B": 1} and len(first["codes"]) == 2
+    assert first["insurers"][0]["policies"] == 4 and "journeys" not in first
+    assert [(a["agent"], a["policies"]) for a in agents[1:]] == [("City Broker", 1)]
+
+
+def test_rsa_fastag_and_warranty_are_each_measured_against_the_models_and_the_best_dealership():
+    def taken(**charged):
+        return {"charged": {k: float(v) for k, v in charged.items()}}
+
+    b = {"dealer": "Dealer B", "dealerId": "d2", "outletId": "o2", "outlet": "Outlet 2"}
+    deliveries = (
+        [_fact(**taken(rsa_amount=900, fastag_amount=500)) for _ in range(6)]
+        + [_fact(**taken(rsa_amount=700)) for _ in range(2)]
+        + [_fact() for _ in range(2)]                                              # Dealer A: 10 deliveries
+        + [_fact(**b, **taken(fastag_amount=400, extended_warranty_amount=12000)) for _ in range(2)]
+        + [_fact(**b) for _ in range(8)]                                           # Dealer B: 10 deliveries
+        + [_fact(statement=False, **taken(rsa_amount=900))]                        # no NDC yet: not counted
+    )
+    body = principal.addons_report(deliveries)
+    assert [p["key"] for p in body["products"]] == ["rsa", "fastag", "extendedWarranty"]
+    net = body["network"]
+    assert net["deals"] == 20 and net["rsa"]["taken"] == 8 and net["rsa"]["percent"] == 40.0
+    assert net["rsa"]["notTaken"] == 12 and net["rsa"]["amount"] == 6 * 900 + 2 * 700 and net["rsa"]["typical"] == 900
+    assert net["extendedWarranty"]["taken"] == 2 and net["extendedWarranty"]["typical"] == 12000
+    a, dealer_b = _row(body["dealers"], "Dealer A"), _row(body["dealers"], "Dealer B")
+    # One model across both: each is expected at the network's 40% for RSA.
+    assert (a["rsa"]["percent"], a["rsa"]["expectedPercent"], a["rsa"]["gap"]) == (80.0, 40.0, 4)
+    assert (dealer_b["rsa"]["percent"], dealer_b["rsa"]["gap"]) == (0.0, -4)
+    rsa = next(r for r in body["reach"] if r["key"] == "rsa")
+    # At Dealer A's 80%, Dealer B would sell RSA on 8 more deliveries, at the typical 900.
+    assert (rsa["bestDealer"], rsa["bestPercent"], rsa["units"], rsa["amount"]) == ("Dealer A", 80.0, 8, 7200)
+    assert {r["dealer"]: r["units"] for r in rsa["dealers"]} == {"Dealer A": 0, "Dealer B": 8}
+
+
 def test_accessories_are_measured_against_what_the_same_models_bring():
     deliveries = (
         [_fact(charged={"accessories_cost": 30000.0}, discounts=_given(40000)) for _ in range(2)]
@@ -462,6 +538,24 @@ def test_accessories_are_measured_against_what_the_same_models_bring():
     assert (inv["takers"], inv["withInvoice"], inv["chargedNoInvoice"], inv["invoiceNoCharge"]) == (6, 1, 5, 1)
     assert (inv["compared"], inv["agree"]) == (1, 1) and body["items"]["journeysWithInvoice"] == 2
     assert body["discount"]["withAccessories"] == {"deals": 6, "perCar": 13333}
+
+
+def test_the_accessories_drill_down_lists_what_one_model_or_one_dealership_was_fitted_with():
+    b = {"dealer": "Dealer B", "dealerId": "d2", "outletId": "o2", "outlet": "Outlet 2"}
+    cars = [_fact(charged={"accessories_cost": 9000.0}) for _ in range(10)] + [_fact(**b) for _ in range(10)]
+    lines = ([{"journeyId": f["journeyId"], "label": "Seat  cover set", "units": 1.0, "net": 6000.0} for f in cars[:8]]
+             + [{"journeyId": f["journeyId"], "label": "SEAT COVER SET", "units": 1.0, "net": 6000.0} for f in cars[10:12]]
+             + [{"journeyId": f["journeyId"], "label": "Mud flap", "units": 4.0, "net": 800.0} for f in cars[:20]])
+    drill = principal.accessories_report(cars, lines)["drill"]
+    assert drill["deliveriesWithInvoice"] == 20
+    suv = drill["models"][0]
+    assert (suv["label"], suv["deliveries"], suv["itemsSeen"], suv["value"]) == ("SUV", 20, 2, 10 * 6000 + 20 * 800)
+    flap, cover = suv["items"]
+    assert (flap["label"], flap["deliveries"], flap["fitPercent"], flap["units"], flap["perUnit"]) == ("MUD FLAP", 20, 100.0, 80, 200)
+    # The seat cover goes on 8 of Dealer A's 10 and 2 of Dealer B's 10.
+    assert (cover["deliveries"], cover["fitPercent"]) == (10, 50.0) and cover["split"] == {"Dealer A": 80.0, "Dealer B": 20.0}
+    dealer_b = next(d for d in drill["dealers"] if d["label"] == "Dealer B")
+    assert [(i["label"], i["fitPercent"]) for i in dealer_b["items"]] == [("MUD FLAP", 100.0), ("SEAT COVER SET", 20.0)]
 
 
 def test_buyers_are_individuals_by_age_group_and_model():

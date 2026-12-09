@@ -20,7 +20,20 @@ def j(label, value):
     print(f"## {label}: " + json.dumps(value, default=str, sort_keys=True), flush=True)
 
 
+def flat(row):
+    """A row's own figures: scalars, and one level of figures under a key (no lists, no names of people)."""
+    return {k: (v if not isinstance(v, dict) else {a: c for a, c in v.items() if not isinstance(c, (list, dict))})
+            for k, v in row.items() if not isinstance(v, list) and k not in ("consultant", "agent", "names")}
+
+
 def head(report, b):
+    if report == "addons":
+        return {"basis": b["basis"], "network": b["network"], "dealers": [flat(r) for r in b["dealers"]],
+                "models": [(r["label"], r["deals"], r["rsa"]["percent"], r["fastag"]["percent"], r["extendedWarranty"]["percent"])
+                           for r in b["models"][:12]],
+                "outlets": [(r["label"], r["deals"], r["rsa"]["percent"], r["fastag"]["percent"], r["extendedWarranty"]["percent"])
+                            for r in b["outlets"]],
+                "reach": b["reach"], "consultants": len(b["consultants"])}
     if report == "deliveries":
         return {"basis": b["basis"], "network": b["network"], "months": b["months"],
                 "dealers": [(r["label"], r["deliveries"], r["inscope"], r["outscope"], r["openBookings"]) for r in b["dealers"]],
@@ -130,17 +143,77 @@ for tenant_id, name in tenants:
         if n < 200:
             continue
         print(f"\n==================== {name} ({n} journeys)", flush=True)
+        dealers_in_scope = []
         for report in principal.REPORTS:
             t0 = time.time()
             body = principal.build_report(c, tenant_id=tenant_id, report=report, actor_id="verify", admin=True, now=now)
             size = len(json.dumps(body, default=str))
             j(f"{report} [{round(time.time() - t0, 1)}s, {size // 1024} KB]", head(report, body))
+            dealers_in_scope = body["scope"]["dealers"]
+            if report == "insurance":
+                agents = body["outsideAgents"]
+                # How concentrated the outside policies are: counts only, the agents are not named here.
+                j("insurance outside agents", {
+                    "agents": len(agents), "policies": sum(a["policies"] for a in agents),
+                    "top10": [(a["policies"], a["premium"], a["byDealer"], [i["insurer"] for i in a["insurers"][:2]],
+                               bool(a["code"])) for a in agents[:10]],
+                    "noAgentOnPolicy": next((a["policies"] for a in agents if a["key"] == "none"), 0)})
+            if report == "accessories":
+                drill = body["drill"]
+                j("accessories drill", {
+                    "deliveriesWithInvoice": drill["deliveriesWithInvoice"],
+                    "models": [(g["label"], g["deliveries"], g["itemsSeen"], g["value"],
+                                [(i["label"], i["fitPercent"], i["perUnit"], i["split"]) for i in g["items"][:6]])
+                               for g in drill["models"][:6]],
+                    "dealers": [(g["label"], g["deliveries"], g["itemsSeen"],
+                                 [(i["label"], i["fitPercent"]) for i in g["items"][:6]]) for g in drill["dealers"]]})
+            if report == "outreach":
+                d = body["deliveries"]
+                j("outreach of deliveries", {
+                    "basis": d["basis"], "kyc": {k: d["kycMap"][k] for k in ("placed", "noFile", "noPin", "offMap")},
+                    "districtsByKyc": [(r["label"], r["bookings"], r["byDealer"]) for r in d["kycMap"]["districts"][:10]],
+                    "sources": [(r["label"], r["bookings"], r["byDealer"]) for r in d["sources"][:14]],
+                    "purchaseTypes": [(r["label"], r["bookings"]) for r in d["purchaseTypes"]],
+                    "enquiryTypes": [(r["label"], r["bookings"]) for r in d["enquiryTypes"]]})
+        # One dealership at a time: the figures a recommendation to that dealership would rest on.
+        for dealer in dealers_in_scope:
+            def one(report, dealer=dealer, tenant=tenant_id, connection=c):
+                return principal.build_report(connection, tenant_id=tenant, report=report, actor_id="verify",
+                                              admin=True, now=now, dealer_id=dealer["dealerId"])
+            out = {"deliveries": flat(one("deliveries")["network"])}
+            for report in ("products", "addons", "insurance", "accessories", "discount", "stock"):
+                body = one(report)
+                out[report] = flat(body["network"]) if isinstance(body.get("network"), dict) else None
+                if report in ("insurance", "accessories", "addons"):
+                    out[f"{report}Outlets"] = [flat(r) for r in body["outlets"]]
+                    spread = sorted(r["inhousePercent"] if report == "insurance" else
+                                    r["perDelivery"] if report == "accessories" else r["rsa"]["percent"]
+                                    for r in body["consultants"])
+                    out[f"{report}ConsultantSpread"] = None if not spread else [
+                        len(spread), spread[0], spread[len(spread) // 2], spread[-1]]
+                if report == "insurance":
+                    out["outsideInsurers"] = [(i["insurer"], i["outside"]) for i in
+                                              sorted(body["insurers"], key=lambda i: -i["outside"])[:4]]
+                    out["statementCheck"] = body["statementCheck"]
+                    out["outsideAgentsTop5Share"] = [sum(a["policies"] for a in body["outsideAgents"][:5]),
+                                                     sum(a["policies"] for a in body["outsideAgents"])]
+                if report == "accessories":
+                    out["accessoryDiscount"] = body["discount"]
+                    out["accessoryInvoices"] = body["invoices"]
+            reach = one("outreach")
+            out["bookings"] = {
+                "basis": {k: reach["basis"][k] for k in ("bookings", "invoiced", "cancelled", "inVerigence")},
+                "sources": [(r["label"], r["bookings"], r["invoicedPercent"]) for r in reach["sources"][:10]],
+                "enquiryTypes": [(r["label"], r["bookings"], r["invoicedPercent"]) for r in reach["enquiryTypes"]],
+                "purchaseTypes": [(r["label"], r["bookings"], r["invoicedPercent"]) for r in reach["purchaseTypes"]],
+                "financeBy": [(r["label"], r["bookings"]) for r in reach["financeBy"]]}
+            j(f"dealership digest {dealer['dealer']}", out)
         # A month's filter, and one dealership's: the totals must add up.
         first, last = now.date().replace(day=1), now.date()
         # The older Sales analytics reports count a delivery the same way (uc03_p2_delivery_facts).
         from audit_core import uc03_p2_insights as insights
         old = insights.sales_report(insights.load_facts(c, tenant_id=tenant_id))
-        j("sales analytics network", {k: old["network"].get(k) for k in ("journeys", "delivered", "deliveryStarted")})
+        j("sales analytics network", {k: old["network"].get(k) for k in ("journeys", "delivered")})
         month = principal.build_report(c, tenant_id=tenant_id, report="deliveries", actor_id="verify", admin=True, first=first, last=last, now=now)
         j("deliveries this month", {"network": month["network"]["deliveries"], "open": month["network"]["openBookings"],
                                     "dealers": [(r["label"], r["deliveries"], r["openBookings"]) for r in month["dealers"]],
