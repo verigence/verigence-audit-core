@@ -51,10 +51,11 @@ jobs:
           t=$(date -u -d '2026-12-08T02:20:00Z' +%s); end=$(date -u -d '2026-12-08T18:20:00Z' +%s)
           while [ "$t" -lt "$end" ]; do
             a=$(date -u -d "@$t" +%Y-%m-%dT%H:%M:00Z); b=$(date -u -d "@$((t + 1200))" +%Y-%m-%dT%H:%M:00Z)
-            for pair in "worker_deploy:$WORKER" "api_deploy:$API"; do
-              out=${pair%%:*}; service=${pair#*:}
+            # Tuesday ran on deployments since replaced: their logs are asked for by deployment id
+            for pair in "worker_deploy:5133e65b-b9f7-4120-8e5c-ec448985f9b1" "api_deploy:dd37ac21-dee9-4107-a81b-34ab92cf8f33"; do
+              out=${pair%%:*}; deployment=${pair#*:}
               before=$(wc -l < /tmp/$out.jsonl 2>/dev/null || echo 0)
-              get "$out" --service "$service" --since "$a" --until "$b"
+              get "$out" "$deployment" --since "$a" --until "$b"
               after=$(wc -l < /tmp/$out.jsonl 2>/dev/null || echo 0)
               [ $((after - before)) -ge 5000 ] && echo "$out slice $a hit the limit"
             done
@@ -66,4 +67,4 @@ jobs:
         run: |
           python tools/one_shot/railway_log_profile.py memory "worker, Tuesday 8 Dec" /tmp/worker_deploy.jsonl
           python tools/one_shot/railway_log_profile.py memory "API, Tuesday 8 Dec" /tmp/api_deploy.jsonl
-# run 5: Tuesday 8 Dec, 07:50 to 23:50 IST
+# run 6: Tuesday 8 Dec, by deployment id
