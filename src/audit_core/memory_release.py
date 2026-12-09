@@ -26,6 +26,7 @@ import re
 import sys
 import threading
 import time
+from typing import Any
 
 import structlog
 
@@ -220,6 +221,66 @@ def limit_arenas(libc: ctypes.CDLL | None = None) -> bool:
     return done
 
 
+# ---- caches kept for one job, emptied when the job is long over (9 Dec 2026) ----
+#
+# Product owner, 9 Dec 2026 ("apply 5"). The API's memory steps up once in the day and stays
+# up: on 8 Dec it held 1.40 million Python objects at 11:00 and 2.06 million at noon, and still
+# did at midnight. The step is one upload: a DMS report at 11:41 compared its rows' customer
+# names with the Journeys', and uc03_p2_names keeps every comparison (up to 262,144 pairs) so
+# that the same pair is not worked out twice within the upload. Nothing let go of them after.
+#
+# A cache registered here is emptied when it holds more than MEMORY_IDLE_CACHE_ENTRIES answers
+# and nobody has asked it anything for MEMORY_IDLE_CACHE_SECONDS. It fills again, exactly as it
+# does after a restart, the next time it is needed; while it is in use it is never touched.
+_idle_caches: list[Any] = []
+_idle_seen: dict[int, tuple[int, float]] = {}
+
+
+def _idle_cache_seconds() -> float:
+    try:
+        return float(os.environ.get("MEMORY_IDLE_CACHE_SECONDS", "600"))
+    except ValueError:
+        return 600.0
+
+
+def _idle_cache_entries() -> int:
+    try:
+        return int(os.environ.get("MEMORY_IDLE_CACHE_ENTRIES", "20000"))
+    except ValueError:
+        return 20000
+
+
+def empty_when_idle(*caches: Any) -> None:
+    """Register functions wrapped by ``functools.lru_cache`` to be emptied once idle."""
+    for cache in caches:
+        if cache not in _idle_caches:
+            _idle_caches.append(cache)
+
+
+def empty_idle_caches(now: float | None = None) -> int:
+    """Empty each registered cache that is large and has not been asked anything for the idle
+    time; returns how many answers were let go. Called once a minute by ``release_every``."""
+    now = time.monotonic() if now is None else now
+    idle, large = _idle_cache_seconds(), _idle_cache_entries()
+    if idle <= 0:
+        return 0
+    dropped = 0
+    for cache in _idle_caches:
+        info = cache.cache_info()
+        uses = int(info.hits) + int(info.misses)
+        seen = _idle_seen.get(id(cache))
+        if seen is None or seen[0] != uses:
+            _idle_seen[id(cache)] = (uses, now)  # asked since the last look: in use
+            continue
+        if int(info.currsize) > large and now - seen[1] >= idle:
+            cache.cache_clear()
+            _idle_seen[id(cache)] = (0, now)  # cache_clear zeroes its counters too
+            dropped += int(info.currsize)
+            logger.info("memory_idle_cache_emptied", cache=getattr(cache, "__name__", "cache"),
+                        entries=int(info.currsize), idle_seconds=round(now - seen[1]))
+    return dropped
+
+
 def release_every(stop: threading.Event, collect: bool = True) -> None:
     """Look once a minute; release when ``due``, and at least every MEMORY_LOOK_SECONDS so the
     figures are logged through a slow day too. Ends when ``stop`` is set."""
@@ -232,10 +293,11 @@ def release_every(stop: threading.Event, collect: bool = True) -> None:
     last = time.monotonic()
     while not stop.wait(60):
         try:
+            emptied = empty_idle_caches() > 0
             since = time.monotonic() - last
             grown = due(held_mb(), floor, since, every=every, growth=growth)
-            if grown or (look > 0 and since >= look):
-                result = release("grown" if grown else "look", libc=libc, collect=collect)
+            if emptied or grown or (look > 0 and since >= look):
+                result = release("cache" if emptied else "grown" if grown else "look", libc=libc, collect=collect)
                 floor = result["held_after_mb"] if result else held_mb()
                 last = time.monotonic()
         except Exception:
