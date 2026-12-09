@@ -488,6 +488,12 @@ def _identity_signals(
 # GSTIN carrying a dealer's own PAN (printed as seller / dealer GSTIN anywhere in
 # the Project) is the dealership's -- Utkal Automobiles' 21AAACU2665C1ZV paired
 # AMIT PALEI with Subrat Kumar Mallick.
+#
+# "Carrying a dealer's own PAN" is asked of auditcore.dealership_gstin (migration 0275, 9 Dec
+# 2026): characters 3 to 12 of the GSTIN, looked up among the seller / dealer GSTIN values and
+# the invoices' seller GSTINs through their indexes. Asked here as a statement it read every
+# such value of the Project for each booking checked (117 MB of the database's pages a call,
+# 644 calls on 9 Dec), because row security keeps the application's role off those indexes.
 _BUYER_GSTIN_SQL = """
     SELECT v.journey_id, v.buyer_gstin, v.created_at_utc
     FROM auditcore.invoice_review_values v
@@ -496,16 +502,7 @@ _BUYER_GSTIN_SQL = """
      AND e.di_document_id = v.source_di_document_id AND e.association_status = 'ACTIVE'
     WHERE v.tenant_id = :tenant_id AND v.buyer_gstin IS NOT NULL
       AND COALESCE(v.document_type_key, '') <> 'wholesale_invoice'
-      AND substr(upper(regexp_replace(v.buyer_gstin, '\\s', '', 'g')), 3, 10) NOT IN (
-          SELECT substr(upper(regexp_replace(f.effective_value #>> '{}', '\\s', '', 'g')), 3, 10)
-          FROM auditcore.journey_document_extracted_fields f
-          WHERE f.tenant_id = :tenant_id AND f.field_key IN ('seller_gstin', 'dealer_gstin')
-            AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
-          UNION
-          SELECT substr(upper(regexp_replace(s.seller_gstin, '\\s', '', 'g')), 3, 10)
-          FROM auditcore.invoice_review_values s
-          WHERE s.tenant_id = :tenant_id AND s.seller_gstin IS NOT NULL
-      )
+      AND NOT auditcore.dealership_gstin(CAST(:tenant_id AS text), v.buyer_gstin)
 """
 
 def _buyer_gstin(connection: Connection, *, tenant_id: str, journey_id: UUID) -> str | None:

@@ -408,46 +408,31 @@ _IDENTITY_SQL = f"""
 # Journeys of the Project whose extracted PAN or Aadhaar, on any document, is
 # this one's (any outlet, any dealership: 2026-11-03, a duplicate booking across
 # outlets): a narrowing only -- each is then compared on its own
-# highest-confidence values.
-_SAME_CUSTOMER_SQL = f"""
-    SELECT DISTINCT f.journey_id
-    FROM auditcore.journey_document_extracted_fields f
-    WHERE f.tenant_id = :tenant_id AND f.journey_id <> :journey_id
-      -- A value is needed to match a PAN or Aadhaar (both are never empty here: _valid_pan /
-      -- _valid_aadhaar); saying so lets the lookup use the cleaned-up value indexes (0220).
-      AND f.effective_value IS NOT NULL
-      AND ((f.field_key = 'pan_number' AND CAST(:pan AS text) IS NOT NULL
-            AND upper(regexp_replace(COALESCE(f.effective_value #>> '{{}}', ''), '[^A-Za-z0-9]', '', 'g'))
-                = ANY(CAST(string_to_array(:pan, ',') AS text[])))
-        OR (f.field_key = 'aadhaar_number' AND CAST(:aadhaar AS text) IS NOT NULL
-            AND regexp_replace(COALESCE(f.effective_value #>> '{{}}', ''), '[^0-9]', '', 'g')
-                = ANY(CAST(string_to_array(:aadhaar, ',') AS text[])))
-        -- 2026-11-14: the same mobile or GSTIN is enough too (one dealership's journeys).
-        OR (f.field_key = 'customer_phone' AND CAST(:mobile AS text) IS NOT NULL
-            AND right(regexp_replace(COALESCE(f.effective_value #>> '{{}}', ''), '[^0-9]', '', 'g'), 10) = :mobile
-            AND EXISTS (SELECT 1 FROM auditcore.journeys oj WHERE oj.tenant_id = f.tenant_id
-                        AND oj.journey_id = f.journey_id AND oj.dealer_id = CAST(:dealer_id AS uuid)))
-        OR (f.field_key IN ('gstin', 'buyer_gstin', 'customer_gstin') AND CAST(:gstin AS text) IS NOT NULL
-            AND upper(regexp_replace(COALESCE(f.effective_value #>> '{{}}', ''), '[^A-Za-z0-9]', '', 'g')) = :gstin))
-      AND {_ON_ACTIVE_DOCUMENT}
+# highest-confidence values. 2026-11-14: the same mobile (one dealership's journeys) or
+# GSTIN is enough too. Only values on a document still on file count (_ON_ACTIVE_DOCUMENT).
+#
+# Both lookups are database functions (migration 0275, 9 Dec 2026), for the reason
+# uc03_duplicate_booking_detection's are: under row security Postgres will not use a
+# comparison made with regexp_replace or upper as an index condition, so asked as statements
+# by the application's role they read every PAN, Aadhaar, mobile, receipt number and chassis
+# of the Project (140 and 180 MB of the database's pages a call on live) to return a handful
+# of journeys. The functions keep the Project themselves and answer from the indexes. What
+# they compare is unchanged; to change it, replace the function in a new migration
+# (tests/test_same_file_lookup_functions.py holds them to what the statements returned).
+_SAME_CUSTOMER_SQL = """
+    SELECT journey_id
+    FROM auditcore.same_file_customer_journeys(
+        CAST(:tenant_id AS text), CAST(:journey_id AS uuid), CAST(:pan AS text), CAST(:aadhaar AS text),
+        CAST(:mobile AS text), CAST(:gstin AS text), CAST(:dealer_id AS uuid)) AS same(journey_id)
 """
 
-# 2026-11-20: the dealership's other journeys carrying one of these receipt numbers or chassis.
-_SAME_SALE_NUMBERS_SQL = f"""
-    SELECT DISTINCT f.journey_id
-    FROM auditcore.journey_document_extracted_fields f
-    JOIN auditcore.journeys oj ON oj.tenant_id = f.tenant_id AND oj.journey_id = f.journey_id
-    WHERE f.tenant_id = :tenant_id AND f.journey_id <> :journey_id AND oj.dealer_id = CAST(:dealer_id AS uuid)
-      AND f.effective_value IS NOT NULL AND f.effective_value <> 'null'::jsonb
-      AND ((f.field_key = 'receipt_number' AND f.source_document_type_key IN ('dealer_receipt', 'payment_receipt')
-            AND upper(regexp_replace(f.effective_value #>> '{{}}', '[^A-Za-z0-9]', '', 'g'))
-                = ANY(CAST(:receipts AS text[])))
-        OR (f.field_key IN ('chassis_number', 'vin_number')
-            AND f.source_document_type_key IN ('customer_invoice_dms', 'tax_invoice_tally', 'insurance_cover',
-                                               'vehicle_rc', 'rto_challan')
-            AND right(upper(regexp_replace(f.effective_value #>> '{{}}', '[^A-Za-z0-9]', '', 'g')), :tail)
-                = ANY(CAST(:chassis AS text[]))))
-      AND {_ON_ACTIVE_DOCUMENT}
+# 2026-11-20: the dealership's other journeys carrying one of these receipt numbers or chassis
+# (its last _CHASSIS_TAIL characters).
+_SAME_SALE_NUMBERS_SQL = """
+    SELECT journey_id
+    FROM auditcore.same_file_sale_journeys(
+        CAST(:tenant_id AS text), CAST(:journey_id AS uuid), CAST(:dealer_id AS uuid),
+        CAST(:receipts AS text[]), CAST(:chassis AS text[])) AS same(journey_id)
 """
 
 # Every PAN and GSTIN on the journeys' documents still on file.
@@ -1996,8 +1981,7 @@ def _detect(connection: Connection, *, tenant_id: str, journey_id: UUID, correla
         UUID(str(v)) for v in connection.execute(
             text(_SAME_SALE_NUMBERS_SQL),
             {"tenant_id": tenant_id, "journey_id": journey_id, "dealer_id": str(me.dealer_id) if me.dealer_id else None,
-             "receipts": sorted({key.split("|")[0] for key in me.receipt_keys}), "chassis": sorted(me.chassis),
-             "tail": _CHASSIS_TAIL},
+             "receipts": sorted({key.split("|")[0] for key in me.receipt_keys}), "chassis": sorted(me.chassis)},
         ).scalars().all()
         if UUID(str(v)) not in candidate_ids
     ] if me.dealer_id and (me.receipt_keys or me.chassis) else []
