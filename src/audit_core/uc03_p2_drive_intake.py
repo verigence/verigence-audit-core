@@ -85,6 +85,7 @@ import hashlib
 import json
 import re
 from datetime import UTC, date, datetime, time, timedelta
+from time import monotonic
 from typing import Annotated, Any
 from urllib.parse import urlencode
 from uuid import UUID
@@ -2027,7 +2028,8 @@ def _account(link: dict[str, Any] | None) -> str:
 
 def check_files(engine: Engine, tenant_id: str, client: DriveClient | None = None, *,
                 limit: int = _CHECK_IN_A_RUN, now: datetime | None = None,
-                google_email: str | None = None, actor_id: str | None = None) -> int:
+                google_email: str | None = None, actor_id: str | None = None,
+                unknown_only: bool = False, deadline: float | None = None) -> int:
     """Ask Drive whose each file is and whether it is still there: a file whose owner is not
     known yet (seen before the owner was kept), and the files a PC owns not asked about in
     the last hour. Only the files' details are asked for, never their content. It runs in a
@@ -2050,13 +2052,15 @@ def check_files(engine: Engine, tenant_id: str, client: DriveClient | None = Non
                            AND (drive_checked_at_utc IS NULL OR drive_checked_at_utc < :again)))
                   AND (CAST(:email AS text) IS NULL OR lower(owner_email) = :email
                        OR (owner_email IS NULL AND pc_actor_id = :actor))
+                  AND (NOT :unknown_only OR owner_email IS NULL)
                 ORDER BY drive_checked_at_utc NULLS FIRST, seen_at_utc
                 LIMIT :n
                 """
             ),
             {"t": tenant_id, "account": _account(link), "n": limit,
              "again": now - (timedelta(0) if google_email else _CHECK_AGAIN_AFTER),
-             "email": (google_email or "").strip().lower() or None, "actor": actor_id},
+             "email": (google_email or "").strip().lower() or None, "actor": actor_id,
+             "unknown_only": unknown_only},
         ).mappings().all()]
     if not due:
         return 0
@@ -2067,6 +2071,8 @@ def check_files(engine: Engine, tenant_id: str, client: DriveClient | None = Non
         client = linked[0]
     checked = 0
     for row in due:
+        if deadline is not None and monotonic() >= deadline:
+            break       # a person is waiting on this call: the rest are asked about next time
         gone, owner = False, None
         try:
             meta = client.get(str(row["drive_file_id"]))
@@ -2182,6 +2188,11 @@ def free_up_overview(connection: Connection, tenant_id: str, link: dict[str, Any
 
 _HAND_OVER_IN_A_RUN = 2000
 _HAND_OVER_ON_ASKING = 150
+# A person is waiting on "Free up my storage": the call answers within this many seconds,
+# however many files there are and however slow Google is, and says how many are left; the
+# page calls again. Live 10 Dec 2026: 150 files a call was 450 calls to Google, 3+ minutes in
+# one web request -- past the proxy's limit (HTTP 524), which then sent the request again.
+_HAND_OVER_SECONDS_ON_ASKING = 20.0
 
 
 def _linked_people(connection: Connection, tenant_id: str, actor_id: str | None = None) -> list[dict[str, Any]]:
@@ -2202,11 +2213,15 @@ def _lose_link(engine: Engine, tenant_id: str, actor_id: str, error: str) -> Non
 
 
 def hand_over(engine: Engine, tenant_id: str, project_client: DriveClient | None = None, *,
-              actor_id: str | None = None, limit: int = _HAND_OVER_IN_A_RUN) -> dict[str, int]:
+              actor_id: str | None = None, limit: int = _HAND_OVER_IN_A_RUN,
+              seconds: float | None = None) -> dict[str, int]:
     """Move to the Project's account the ownership of every file a linked PC owns that
     Verigence has taken (safe: its copy is in storage). ``actor_id``: one PC only (they pressed
-    "Free up my storage"). Returns what it did, and how many are left for the next call."""
+    "Free up my storage"). ``seconds``: stop starting new files after this long (a person is
+    waiting on the call). Returns what it did, and how many are left for the next call."""
     done = {"handedOver": 0, "bytes": 0, "failed": 0, "left": 0, "lost": 0}
+    started = monotonic()
+    deadline = started + seconds if seconds else None
     settings = google_drive.drive_settings()
     if settings is None:
         return done
@@ -2226,8 +2241,12 @@ def hand_over(engine: Engine, tenant_id: str, project_client: DriveClient | None
         email = str(person["linked_google_email"] or "").strip().lower()
         if not email or email == account:
             continue
-        # whose each file is, first (files seen before the owner was kept)
-        check_files(engine, tenant_id, project_client, limit=limit, google_email=email, actor_id=person["actor_id"])
+        # whose each file is, first (files seen before the owner was kept). With a person
+        # waiting, only the files whose owner is not known yet, for at most half the time:
+        # the offer itself finds a file that is gone or no longer theirs.
+        check_files(engine, tenant_id, project_client, limit=limit, google_email=email, actor_id=person["actor_id"],
+                    unknown_only=deadline is not None,
+                    deadline=started + (seconds or 0) / 2 if deadline is not None else None)
         with engine.begin() as connection:
             set_tenant_context(connection, tenant_id)
             files = [dict(r) for r in connection.execute(
@@ -2238,14 +2257,17 @@ def hand_over(engine: Engine, tenant_id: str, project_client: DriveClient | None
                 """),
                 {"t": tenant_id, "e": email, "account": account},
             ).mappings().all()]
-        done["left"] += max(0, len(files) - limit)
         try:
             pc_client = open_client(settings, google_drive.unseal(settings, str(person["refresh_token_sealed"])))
         except Exception as exc:  # noqa: BLE001 -- a token that no longer opens is a lost link, whatever the cause
             _lose_link(engine, tenant_id, person["actor_id"], str(exc))
             done["lost"] += 1
             continue
+        tried = 0
         for file in files[:limit]:
+            if deadline is not None and monotonic() >= deadline:
+                break       # the rest in the next call
+            tried += 1
             file_id = str(file["drive_file_id"])
             error: str | None = None
             try:
@@ -2289,6 +2311,7 @@ def hand_over(engine: Engine, tenant_id: str, project_client: DriveClient | None
                         {"t": tenant_id, "r": file["file_row_id"], "e": error[:500]},
                     )
                     done["failed"] += 1
+        done["left"] += len(files) - tried
         pc_client.close()
     return done
 
@@ -2873,18 +2896,25 @@ def free_up_my_storage(
     principal: Annotated[HumanPrincipal, Depends(get_human_principal)],
     client: Annotated[SecurityAuthorizationClient, Depends(get_security_authorization_client)],
     engine: Annotated[Engine, Depends(get_engine)],
-    connection: Annotated[Connection, Depends(get_connection)],
 ) -> dict[str, Any]:
     """"Free up my storage": move to the Project's account, now, the next files of the caller's
-    that Verigence has taken (a batch a call; ``left`` says whether to call again)."""
-    _caller(connection, tenant_id, principal, client, _READ)
-    if my_link(connection, tenant_id, principal.subject)["status"] != "LINKED":
-        raise HTTPException(status_code=409, detail="Connect your Google account first.")
+    that Verigence has taken (a short batch a call; ``left`` says whether to call again).
+
+    No database connection is held while Google is being talked to: the request's own
+    connection, left open in a transaction for the whole of it, was closed by the database
+    (live 10 Dec 2026: the work was done and the call still answered HTTP 500)."""
+    with engine.begin() as connection:
+        _caller(connection, tenant_id, principal, client, _READ)
+        if my_link(connection, tenant_id, principal.subject)["status"] != "LINKED":
+            raise HTTPException(status_code=409, detail="Connect your Google account first.")
     try:
-        done = hand_over(engine, tenant_id, actor_id=principal.subject, limit=_HAND_OVER_ON_ASKING)
+        done = hand_over(engine, tenant_id, actor_id=principal.subject, limit=_HAND_OVER_ON_ASKING,
+                         seconds=_HAND_OVER_SECONDS_ON_ASKING)
     except DriveAuthorizationLost as exc:
         raise HTTPException(status_code=503, detail="The Project's Google Drive needs to be connected again.") from exc
-    return {**done, "myLink": my_link(connection, tenant_id, principal.subject)}
+    with engine.begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        return {**done, "myLink": my_link(connection, tenant_id, principal.subject)}
 
 
 @router.delete("/tenants/{tenant_id}/drive/my-google")

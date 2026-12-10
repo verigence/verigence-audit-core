@@ -1103,6 +1103,31 @@ def test_free_up_my_storage_moves_now_what_was_taken_and_waits_for_what_was_not(
     assert done["myLink"]["handedOver"]["bytes"] == len(b"%PDF bimal docket")
 
 
+def test_free_up_my_storage_answers_within_its_time_and_says_what_is_left(s, monkeypatch):
+    """Live 10 Dec 2026: 150 files in one call took over three minutes -- past the proxy's limit,
+    HTTP 524. The call now stops starting new files after its time and the page calls again."""
+    outlet = _tree(s)
+    customer = s.fake.folder("Bimal-778899", outlet)
+    for name in ("docket.pdf", "pan.pdf", "receipt.pdf"):
+        s.fake.put(name, customer, f"%PDF bimal {name}".encode(), owner="ravi@gmail.com")
+    _exec(s, "INSERT INTO auditcore.p2_drive_people (tenant_id, actor_id, google_email) VALUES (:t, :a, 'ravi@gmail.com')",
+          a=s.journey.actor_id)
+    _run(s)                                              # taken while not linked: all three still the PC's
+    _link(s, s.journey.actor_id)
+    clock = {"now": 0.0}
+
+    def eight_seconds_a_look() -> float:
+        clock["now"] += 8.0
+        return clock["now"]
+
+    monkeypatch.setattr(drive, "monotonic", eight_seconds_a_look)
+    first = s.client.post(f"{s.base}/drive/my-google/free-up").json()
+    assert (first["handedOver"], first["left"]) == (2, 1)       # the 20 seconds were up before the third
+    second = s.client.post(f"{s.base}/drive/my-google/free-up").json()
+    assert (second["handedOver"], second["left"]) == (1, 0)
+    assert second["myLink"]["handedOver"]["files"] == 3
+
+
 def test_a_pc_connects_their_google_account_from_verigence(s, monkeypatch):
     connect = s.client.post(f"{s.base}/drive/my-google/connect").json()
     state = dict(part.split("=", 1) for part in connect["authUrl"].split("?", 1)[1].split("&"))["state"]
