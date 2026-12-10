@@ -123,9 +123,25 @@ def _engine() -> Engine:
                 "keepalives_idle": 30,
                 "keepalives_interval": 10,
                 "keepalives_count": 3,
+                # plan_cache_mode, 10 Dec 2026. The driver prepares a statement once it
+                # has run five times on a connection, and Postgres may then keep ONE
+                # plan for every set of values (a "generic" plan) when it estimates
+                # that plan to be no dearer. For the Journey counts that estimate is
+                # wrong by a factor of several hundred: measured on live, the same
+                # statement with the same filters takes 70 to 210 ms planned for its
+                # values and 49 to 61 SECONDS on the generic plan (298 GB of pages
+                # touched against under 1 GB). Every such run was cut at the 10 s
+                # statement timeout: GET journeys:counts answered HTTP 500 97 times
+                # on 8 Dec and 66 times in the first office hour of 10 Dec, each one
+                # ten seconds of the database reading at full tilt. With
+                # force_custom_plan every statement is planned for the values it is
+                # run with, as it is the first five times anyway; the price is the
+                # planning itself (8 to 15 ms for that statement, well under a
+                # millisecond for an ordinary one).
                 "options": (
                     "-c statement_timeout=10000 "
                     "-c idle_in_transaction_session_timeout=60000 "
+                    "-c plan_cache_mode=force_custom_plan "
                     "-c role=audit_core_runtime"
                 ),
             },

@@ -92,6 +92,7 @@ def test_postgresql_engine_uses_resilient_pool_configuration(monkeypatch) -> Non
         "options": (
             "-c statement_timeout=10000 "
             "-c idle_in_transaction_session_timeout=60000 "
+            "-c plan_cache_mode=force_custom_plan "
             "-c role=audit_core_runtime"
         ),
     }
@@ -117,3 +118,25 @@ def test_token_validator_is_reused_server_side(monkeypatch) -> None:  # type: ig
 
     assert first is second
     assert len(created) == 1
+
+
+def test_every_statement_is_planned_for_the_values_it_runs_with() -> None:
+    """10 Dec 2026: a connection of the application's own pool must not let Postgres keep one
+    plan for every set of values (see dependencies._engine: the Journey counts took 49 to 61
+    seconds on such a plan against 0.2 s, and failed on the statement timeout)."""
+    import os
+
+    import pytest
+    from sqlalchemy import text
+
+    if not os.environ.get("DATABASE_URL"):
+        pytest.skip("DATABASE_URL is required")
+    dependencies._engine.cache_clear()
+    try:
+        with dependencies.get_engine().connect() as connection:
+            assert connection.execute(text("SHOW plan_cache_mode")).scalar_one() == "force_custom_plan"
+            assert connection.execute(text("SHOW statement_timeout")).scalar_one() == "10s"
+            assert connection.execute(text("SELECT current_user")).scalar_one() == "audit_core_runtime"
+    finally:
+        dependencies.get_engine().dispose()
+        dependencies._engine.cache_clear()
