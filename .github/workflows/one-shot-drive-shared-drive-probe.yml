@@ -1,0 +1,74 @@
+name: One-shot Shared Drive probe (live)
+
+# 10 Dec 2026: the product owner chose a JBR Shared Drive for the Drive intake (files belong
+# to JBR, not to the PCs' own storage). tools/drive_shared_drive_probe.py asks Google, with
+# its own test items only, whether the Workspace account can create it, whether a PC's
+# personal account can be given one folder of it, and whether the PC's files and folders can
+# be moved into it. Prints statuses, flags and reasons only.
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/one-shot-drive-shared-drive-probe.yml'
+      - 'tools/drive_shared_drive_probe.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-drive-shared-drive-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      APP_ENV: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install --quiet .
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Reach the live service's settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${RAILWAY_API_TOKEN:-}"
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          python - <<'PY'
+          import json, os
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          out = {}
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '')
+              for prefix in ('postgresql+asyncpg://', 'postgresql://', 'postgres://'):
+                  if value.startswith(prefix):
+                      value = 'postgresql+psycopg://' + value[len(prefix):]
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  out['DATABASE_URL'] = value
+                  break
+          for key in ('AUDIT_CORE_GOOGLE_DRIVE_CLIENT_ID', 'AUDIT_CORE_GOOGLE_DRIVE_CLIENT_SECRET'):
+              out[key] = (v.get(key) or '').strip()
+          missing = [k for k, value in out.items() if not value] + ([] if 'DATABASE_URL' in out else ['DATABASE_URL'])
+          if missing:
+              raise SystemExit(f"missing on the service: {missing}")
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              for key, value in out.items():
+                  print(f"::add-mask::{value}")
+                  env.write(f"{key}={value}\n")
+          PY
+          rm -f /tmp/vars.json
+      - name: Probe
+        run: python tools/drive_shared_drive_probe.py
