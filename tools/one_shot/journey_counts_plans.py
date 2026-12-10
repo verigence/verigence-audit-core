@@ -78,7 +78,7 @@ def main() -> None:
     month = today.strftime("%Y-%m")
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
-        c.execute(text("SET LOCAL statement_timeout = '120s'"))
+        c.execute(text("SET LOCAL statement_timeout = '90s'"))
         c.execute(text("SET LOCAL ROLE audit_core_runtime"))
         set_tenant_context(c, tenant)
         timezone = c.execute(text("SELECT COALESCE(timezone_name, 'Asia/Kolkata') FROM auditcore.projects WHERE tenant_id = :t"),
@@ -108,20 +108,21 @@ def main() -> None:
             ("this month, business dates", {}, {"month": month, "month_basis": "business"}),
             ("deliveries only", {"kind": "delivery"}, {}),
         ]
+        # 10 Dec 2026: the application's driver prepares a statement once it has run five times on
+        # a connection, and Postgres may then keep ONE plan for every set of filters (a "generic"
+        # plan) instead of planning for the filters at hand. Each combination is run both ways.
         for who, actor in (("whole-Project person", wide), ("outlet person", narrow)):
             print(f"\n==================== {who}")
             for label, scope, extra in combos:
                 params = {**base, "actor_id": actor, **views.scope_params(
                     search=scope.get("search"), kind=scope.get("kind"), severity=scope.get("severity"),
                     date_from=scope.get("date_from"), date_to=scope.get("date_to")), **extra}
-                explain(c, f"counts | {label}", views.COUNTS_SQL, params)
-                if label in ("no filter", "this month, business dates"):
-                    explain(c, f"counts with breakdown | {label}", views.COUNTS_WITH_BREAKDOWN_SQL, params)
-                    where, order = views.view_sql("needs_action")
-                    explain(c, f"list page ids, needs action | {label}",
-                            "WITH " + views.SCOPED_SQL + f" SELECT s.journey_id FROM scoped s WHERE {where} "
-                            f"ORDER BY {order} LIMIT 50 OFFSET 0", params)
-
+                for mode in ("force_custom_plan", "force_generic_plan"):
+                    c.execute(text(f"SET LOCAL plan_cache_mode = {mode}"))
+                    explain(c, f"counts | {label} | {mode}", views.COUNTS_SQL, params)
+                    if label == "no filter":
+                        explain(c, f"counts with breakdown | {label} | {mode}", views.COUNTS_WITH_BREAKDOWN_SQL, params)
+        print("\nplan_cache_mode of the database:", c.execute(text("SELECT reset_val FROM pg_settings WHERE name = 'plan_cache_mode'")).scalar_one())
 
 if __name__ == "__main__":
     main()
