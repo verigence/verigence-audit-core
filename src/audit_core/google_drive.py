@@ -64,6 +64,12 @@ class DriveAuthorizationLost(DriveError):
     """Google no longer accepts the stored approval: the account must connect again."""
 
 
+class DriveOwnershipRefused(DriveError):
+    """Google will not make the account a pending owner of the file. Live 10 Dec 2026: the
+    Project's account (hr@jbrindia.com) is a Google Workspace account and the PCs' are personal
+    ones; Google does not move files from a personal account to a work account, for any file."""
+
+
 @dataclass(frozen=True)
 class DriveSettings:
     client_id: str
@@ -312,13 +318,20 @@ class DriveClient:
         body = {"type": "user", "role": "writer", "emailAddress": email, "pendingOwner": True}
         try:
             response = self._request("POST", f"/files/{file_id}/permissions",
-                                     params={"sendNotificationEmail": "false", "fields": "id"}, body=body)
+                                     params={"sendNotificationEmail": "false", "fields": "id,pendingOwner"}, body=body)
         except DriveError as exc:
+            if "pendingowner" in str(exc).lower().replace(" ", "").replace("_", ""):
+                raise DriveOwnershipRefused(exc.status, str(exc)) from exc
             if exc.status != 400 or "notification" not in str(exc).lower():
                 raise
             # Google may insist on telling the new owner: then it is told.
-            response = self._request("POST", f"/files/{file_id}/permissions", params={"fields": "id"}, body=body)
-        return str(response.json()["id"])
+            response = self._request("POST", f"/files/{file_id}/permissions", params={"fields": "id,pendingOwner"}, body=body)
+        data = response.json()
+        if not data.get("pendingOwner"):
+            # Google answers 200 and keeps the permission a plain writer: the offer was not made.
+            raise DriveOwnershipRefused(403, "Google does not allow this file to be moved to that account "
+                                             "(a personal account's file cannot go to a work account).")
+        return str(data["id"])
 
     def accept_ownership(self, file_id: str, permission_id: str) -> None:
         """As the account the ownership was offered to: take it. The file stays where it is;
