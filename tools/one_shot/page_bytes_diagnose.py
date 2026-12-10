@@ -356,7 +356,7 @@ def flex_timing(conn) -> None:
         GROUP BY 1, 2 ORDER BY 1, 2""")
 
 
-def since_tonight(conn) -> None:
+def since_tonight(conn) -> None:  # run again 10 Dec 12:20 IST
     """After the deploys of 9 Dec 2026 (DI 15:57 UTC): which tier each reading attempt asked,
     and how it ended."""
     show(conn, "reading attempts since 9 Dec 15:57 UTC: kind, attempt, tier of the call, how it ended", """
@@ -520,7 +520,7 @@ def reading_bill(conn) -> None:
 def main() -> None:
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://")
     with psycopg.connect(url, row_factory=dict_row, autocommit=True) as conn:
-        since_tonight(conn)  # 9 Dec: earlier parts are in earlier runs' logs
+        since_tonight(conn)  # 10 Dec noon: after the first office hour
 
 
 if __name__ == "__main__":
