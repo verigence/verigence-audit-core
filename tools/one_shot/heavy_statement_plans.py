@@ -36,13 +36,20 @@ def main() -> None:
         print(conn.execute("SHOW server_version").fetchone())
         rows = conn.execute("""
             SELECT r.rolname AS role, s.calls, round(s.mean_exec_time::numeric, 1) AS mean_ms, round(s.total_exec_time / 1000) AS total_s,
+                   round(s.max_exec_time::numeric) AS max_ms, round(s.stddev_exec_time::numeric) AS stddev_ms,
+                   round(s.rows::numeric / GREATEST(s.calls, 1), 1) AS rows_per_call,
                    round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1024 / GREATEST(s.calls, 1), 1) AS mb_per_call,
                    round((s.shared_blks_read + s.shared_blks_hit) * 8.0 / 1048576, 1) AS gb_touched,
                    s.query
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
             WHERE s.query !~* '^(explain|show|set|begin|commit|vacuum|analyze|create|alter)'
               AND s.query !~* 'pg_stat_statements' AND r.rolname = 'audit_core_runtime'
-            ORDER BY s.shared_blks_read + s.shared_blks_hit DESC LIMIT 30""").fetchall()
+            ORDER BY s.total_exec_time DESC LIMIT 16""").fetchall()
+        print("now running:", [tuple(r) for r in conn.execute("""
+            SELECT usename, state, coalesce(wait_event_type, '-') AS wait, count(*) AS n,
+                   round(max(extract(epoch FROM now() - query_start))) AS longest_s
+            FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
+            GROUP BY 1, 2, 3 ORDER BY 4 DESC""").fetchall()])
         print("since:", conn.execute("SELECT pg_postmaster_start_time() AS started, now() AS now").fetchone())
         print("all statements of that role:", conn.execute("""
             SELECT count(*) AS statements, sum(s.calls) AS calls, round(sum(s.total_exec_time) / 1000) AS total_s,
@@ -53,8 +60,10 @@ def main() -> None:
             print(f"\n===== {n}. role={row['role']} calls={row['calls']} mean_ms={row['mean_ms']} "
                   f"mb_per_call={row['mb_per_call']} gb_touched={row['gb_touched']} chars={len(statement)}")
             print(f"total_s={row['total_s']}")
-            if n > 22 or SEEN_BEFORE.search(statement[:60]):
-                print(QUOTED.sub("'<v>'", " ".join(statement.split()))[:400])
+            if True:
+                print(QUOTED.sub("'<v>'", " ".join(statement.split()))[:260])
+                print(f"max_ms={row['max_ms']} stddev_ms={row['stddev_ms']} rows_per_call={row['rows_per_call']}")
+                continue
             else:
                 print(QUOTED.sub("'<v>'", " ".join(plannable(statement).split()))[:9000])
             try:

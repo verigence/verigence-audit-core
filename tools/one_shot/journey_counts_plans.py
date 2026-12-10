@@ -76,7 +76,6 @@ def main() -> None:
         c.commit()
     today = datetime.now(UTC).date()
     month = today.strftime("%Y-%m")
-    last_month = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
     with engine.connect() as c:
         c.execute(text("SET TRANSACTION READ ONLY"))
         c.execute(text("SET LOCAL statement_timeout = '120s'"))
@@ -103,7 +102,7 @@ def main() -> None:
             base["date_floor"] = programme_date_floor() or date(1900, 1, 1)
         except Exception:  # noqa: BLE001
             base["date_floor"] = date(1900, 1, 1)
-        # 9 Dec 18:15 UTC: run again with migration 0276 live.
+        # 10 Dec 06:15 UTC: under office load, while journeys:counts is timing out.
         combos = [
             ("no filter", {}, {}),
             ("this month, business dates", {}, {"month": month, "month_basis": "business"}),
