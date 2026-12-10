@@ -44,8 +44,8 @@ def main() -> None:
             FROM public.pg_stat_statements s JOIN pg_roles r ON r.oid = s.userid
             WHERE s.query !~* '^(explain|show|set|begin|commit|vacuum|analyze|create|alter)'
               AND s.query !~* 'pg_stat_statements' AND r.rolname = 'audit_core_runtime'
-            ORDER BY s.total_exec_time DESC LIMIT 16""").fetchall()
-        print("now running:", [tuple(r) for r in conn.execute("""
+            ORDER BY s.total_exec_time DESC LIMIT 14  -- 10 Dec 15:55 IST""").fetchall()
+        print("now running:", [tuple(r.values()) for r in conn.execute("""
             SELECT usename, state, coalesce(wait_event_type, '-') AS wait, count(*) AS n,
                    round(max(extract(epoch FROM now() - query_start))) AS longest_s
             FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
