@@ -1,0 +1,53 @@
+name: One-shot connection options check (read-only)
+
+# Read-only: opens one session the way the application will and prints its settings.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/diagnose-db-cost-0212]
+    paths:
+      - '.github/workflows/one-shot-connection-options-check.yml'
+      - 'tools/one_shot/connection_options_check.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-connection-options-check
+  cancel-in-progress: true
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install 'psycopg[binary]>=3.2,<4'
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Check, printing yes / no only
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service verigence-p2-worker --json >/dev/null
+          railway variable list --service verigence-audit-core --json >/tmp/ac-vars.json
+          railway variable list --service verigence-p2-worker --json >/tmp/di-vars.json
+          python - <<'PY'
+          import json
+          for path in ('/tmp/ac-vars.json', '/tmp/di-vars.json'):
+              for name, value in json.load(open(path)).items():
+                  if value and any(word in name for word in ('STORAGE', 'SECRET', 'KEY', 'URL', 'TOKEN', 'PASSWORD')):
+                      for line in str(value).splitlines():
+                          if line.strip():
+                              print(f'::add-mask::{line}')
+          PY
+          API_VARS="$(cat /tmp/ac-vars.json)" WORKER_VARS="$(cat /tmp/di-vars.json)" python tools/one_shot/connection_options_check.py
+          rm -f /tmp/ac-vars.json /tmp/di-vars.json
