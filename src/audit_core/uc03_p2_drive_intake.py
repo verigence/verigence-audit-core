@@ -105,6 +105,7 @@ from audit_core.google_drive import (
     DriveClient,
     DriveError,
     DriveNotFound,
+    DriveOwnershipRefused,
     DriveSettings,
 )
 from audit_core.security import HumanPrincipal
@@ -2277,6 +2278,23 @@ def hand_over(engine: Engine, tenant_id: str, project_client: DriveClient | None
                     # the PC took the approval back (or it lapsed): they connect again
                     _lose_link(engine, tenant_id, person["actor_id"], str(exc))
                     done["lost"] += 1
+                    break
+                except DriveOwnershipRefused as exc:
+                    # Google refuses the move itself, and it refuses it for every file of this
+                    # account alike: no point asking about the rest (live 10 Dec 2026, 930
+                    # refused calls a run). Recorded on this file; the rest count as refused.
+                    logger.warning("p2_drive_handover_refused", tenant_id=tenant_id, file=file_id, error=str(exc))
+                    with engine.begin() as connection:
+                        set_tenant_context(connection, tenant_id)
+                        connection.execute(
+                            text("UPDATE auditcore.p2_drive_files SET handover_error=:e, updated_at_utc=now() "
+                                 "WHERE tenant_id=:t AND file_row_id=:r"),
+                            {"t": tenant_id, "r": file["file_row_id"], "e": str(exc)[:500]},
+                        )
+                    remaining = len(files[:limit]) - tried + 1
+                    done["failed"] += remaining
+                    done["refused"] = done.get("refused", 0) + remaining
+                    tried = len(files)          # nothing is "left" for another call to try
                     break
                 project_client.accept_ownership(file_id, permission_id)   # the Project's own: lost is raised
             except DriveAuthorizationLost:

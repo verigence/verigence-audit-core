@@ -127,9 +127,14 @@ class FakeDrive:
         self.bin(folder_id)
         return True
 
+    refuse_ownership = False
+
     def offer_ownership(self, file_id: str, email: str) -> str:
         if file_id not in self.items or self.items[file_id]["trashed"]:
             raise DriveNotFound(404, "not found")
+        self.offers = getattr(self, "offers", 0) + 1
+        if self.refuse_ownership:
+            raise google_drive.DriveOwnershipRefused(403, "Google does not allow this file to be moved to that account")
         self.items[file_id]["pendingOwner"] = email
         return f"perm-{email}"
 
@@ -1126,6 +1131,25 @@ def test_free_up_my_storage_answers_within_its_time_and_says_what_is_left(s, mon
     second = s.client.post(f"{s.base}/drive/my-google/free-up").json()
     assert (second["handedOver"], second["left"]) == (1, 0)
     assert second["myLink"]["handedOver"]["files"] == 3
+
+
+def test_when_google_refuses_the_move_it_is_asked_once_and_the_pc_is_told(s):
+    """Live 10 Dec 2026: the Project's account is a work (Workspace) account and the PC's a
+    personal one; Google refuses every file alike. One refusal stops the round: before, each
+    run asked about every file again (about 930 refused calls)."""
+    outlet = _tree(s)
+    customer = s.fake.folder("Bimal-778899", outlet)
+    for name in ("docket.pdf", "pan.pdf", "receipt.pdf"):
+        s.fake.put(name, customer, f"%PDF bimal {name}".encode(), owner="ravi@gmail.com")
+    _exec(s, "INSERT INTO auditcore.p2_drive_people (tenant_id, actor_id, google_email) VALUES (:t, :a, 'ravi@gmail.com')",
+          a=s.journey.actor_id)
+    _run(s)
+    _link(s, s.journey.actor_id)
+    s.fake.refuse_ownership = True
+    done = s.client.post(f"{s.base}/drive/my-google/free-up").json()
+    assert (done["handedOver"], done["failed"], done["left"], done["refused"]) == (0, 3, 0, 3)
+    assert s.fake.offers == 1                                   # asked once, not three times
+    assert all(f["owner_email"] == "ravi@gmail.com" for f in _files(s).values())   # nothing changed
 
 
 def test_a_pc_connects_their_google_account_from_verigence(s, monkeypatch):
