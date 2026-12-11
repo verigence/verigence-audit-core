@@ -355,6 +355,39 @@ def test_a_delivery_file_joins_the_customers_booking_and_its_new_pages_are_carri
     assert carried == 1  # only the invoice page; the KYC page was already there
 
 
+def test_a_page_refused_as_blurred_and_swept_is_carried_to_the_booking_not_deleted(s):
+    """11 Dec 2026, live: ADI-BM-261201-018 joined RAKESH KUMAR DASH's booking with its 10 read
+    pages; the 13 pages refused as blurred (the gate pass among them) were swept at day end and
+    deleted with the read journey, so the delivery date was never read."""
+    from audit_core.uc03_p2_runtime import PAGE_SWEPT_EVENT, record_activity
+
+    booking = s.journey
+    _identity(booking, otf="B-13461311")
+    bulk_id = _drop(s, {"Rakesh Kumar Dash,Doc.pdf": b"%PDF delivery file"})
+    _run_upload(s, bulk_id)
+    [file] = _files(s, bulk_id)
+    read_on = _read(s, file["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(read_on, otf="B-13461311")
+    _batch, refused, _doc = add_page(read_on, status="READY")
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text("UPDATE auditcore.p2_document_queue SET page_sha256=:s, unit_kind='PAGE', di_document_id=NULL, "
+                       "queue_status='CANCELLED', last_error='DI_QUALITY_IMAGE_BLUR_SCORE' "
+                       "WHERE tenant_id=:t AND queue_id=:q"), {"s": uuid4().hex, "t": s.journey.tenant_id, "q": refused})
+        c.execute(text("UPDATE auditcore.p2_upload_batches SET identity_status='BELONGS', batch_status='COMPLETED' "
+                       "WHERE tenant_id=:t AND journey_id=:j"), {"t": s.journey.tenant_id, "j": file["journey_id"]})
+        record_activity(c, tenant_id=s.journey.tenant_id, journey_id=file["journey_id"], event_type=PAGE_SWEPT_EVENT,
+                        subject_type="QUEUE_ITEM", subject_id=str(refused))
+    assert _settle(s, bulk_id)["settled"] == {"ADDED_TO_BOOKING": 1}
+    assert not _exists(s, file["journey_id"])
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        carried = c.execute(text("SELECT count(*) FROM auditcore.p2_upload_batches WHERE tenant_id=:t AND journey_id=:j "
+                                 "AND client_upload_id LIKE 'dup-merge-%'"),
+                            {"t": s.journey.tenant_id, "j": booking.journey_id}).scalar_one()
+    assert carried == 2  # the invoice, and the refused page to be read on the booking
+
+
 def test_a_file_is_not_settled_before_its_pages_are_put_together_into_documents(s):
     """3 Dec 2026: the settle ran after the last page was classified and before the pages were
     grouped -- the booking form, read once as a whole document, was not read yet -- found no

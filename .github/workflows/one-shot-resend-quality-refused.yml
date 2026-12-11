@@ -14,11 +14,16 @@ on:
         description: "How many FAILED_RESEND runs to ask (1-10, 40 files each)"
         required: true
         default: "3"
+      joined:
+        description: "Deleted read journeys whose original goes back to the booking they joined (comma separated)"
+        required: false
+        default: "ADI-BM-261201-018"
   push:
     branches: [dev]
     paths:
       - '.github/workflows/one-shot-resend-quality-refused.yml'
       - 'tools/resend_quality_refused.py'
+      - 'tools/resend_joined_originals.py'
 
 permissions:
   contents: read
@@ -81,3 +86,8 @@ jobs:
           APPLY: ${{ github.event_name == 'workflow_dispatch' && inputs.apply || 'false' }}
           RUNS: ${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1' }}
         run: python tools/resend_quality_refused.py
+      - name: The originals of joined journeys, back to their bookings
+        env:
+          APPLY: ${{ github.event_name == 'workflow_dispatch' && inputs.apply || 'false' }}
+          JOINED_REFERENCES: ${{ github.event_name == 'workflow_dispatch' && inputs.joined || 'ADI-BM-261201-018' }}
+        run: python tools/resend_joined_originals.py
