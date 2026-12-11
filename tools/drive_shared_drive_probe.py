@@ -63,15 +63,23 @@ def main() -> int:
         set_tenant_context(connection, TENANT)
         link = _connection_row(connection, TENANT)
         people = _linked_people(connection, TENANT)
+        # Whom to give the test folder to when no PC is connected: a PC's Gmail on record.
+        some_pc_email = connection.execute(text(
+            "SELECT lower(google_email) FROM auditcore.p2_drive_people WHERE tenant_id=:t "
+            "ORDER BY (linked_at_utc IS NULL), asked_at_utc LIMIT 1"), {"t": TENANT}).scalar_one_or_none()
         project_name = connection.execute(text("SELECT project_name FROM auditcore.projects WHERE tenant_id=:t"),
                                           {"t": TENANT}).scalar_one_or_none() or "Verigence"
-    if settings is None or link is None or not people:
-        print(f"PROBE nothing to probe settings={settings is not None} link={link is not None} people={len(people)}")
+    if settings is None or link is None:
+        print(f"PROBE nothing to probe settings={settings is not None} link={link is not None}")
         return 0
+    # 11 Dec 2026: no PC was connected, and the first probe stopped without testing anything.
+    # Every step that needs only the JBR account runs whatever; the PC's own steps run only
+    # when a PC is connected (and say so when not).
     account = _account(link)
-    pc_email = str(people[0]["linked_google_email"]).strip().lower()
+    pc_email = str(people[0]["linked_google_email"]).strip().lower() if people else str(some_pc_email or "")
+    print(f"PROBE connected PCs={len(people)} pc_email_on_record={bool(pc_email)}")
     jbr = connected_client(engine, TENANT)[0]
-    pc = open_client(settings, google_drive.unseal(settings, str(people[0]["refresh_token_sealed"])))
+    pc = open_client(settings, google_drive.unseal(settings, str(people[0]["refresh_token_sealed"]))) if people else None
     made: list[str] = []
 
     def who(address: Any) -> str:
@@ -127,9 +135,10 @@ def main() -> int:
     status, data = raw(jbr, "GET", "/about", {"fields": "canCreateDrives,user(emailAddress)"})
     print(f"PROBE JBR account: is the Project's={who((data.get('user') or {}).get('emailAddress')) == 'JBR'} "
           f"canCreateDrives={data.get('canCreateDrives')}")
-    status, data = raw(pc, "GET", "/about", {"fields": "storageQuota"})
-    quota = data.get("storageQuota") or {}
-    print(f"PROBE PC storage before: usageInDrive={quota.get('usageInDrive')} limit={quota.get('limit')}")
+    if pc is not None:
+        status, data = raw(pc, "GET", "/about", {"fields": "storageQuota"})
+        quota = data.get("storageQuota") or {}
+        print(f"PROBE PC storage before: usageInDrive={quota.get('usageInDrive')} limit={quota.get('limit')}")
 
     # 1. the Shared Drive (found by name, else made)
     name = f"{project_name} - Verigence uploads"
@@ -156,7 +165,13 @@ def main() -> int:
         sd_outlet = folder(jbr, "Verigence probe - safe to bin", drive_id)
         if not sd_outlet:
             return 0
-        share(sd_outlet, pc_email)
+        if pc_email:
+            share(sd_outlet, pc_email)
+        else:
+            print("PROBE no PC Gmail on record: folder sharing not tried")
+        if pc is None:
+            print("PROBE no PC connected: the PC's own steps (upload, moves) are not tried this run")
+            return 0
         look("PC sees the Shared Drive folder", pc, sd_outlet)
 
         # 5. a new upload by the PC straight into it
@@ -189,13 +204,14 @@ def main() -> int:
     finally:
         binned = 0
         for item in reversed(made):   # whoever may bin it: JBR in the Shared Drive, else its owner
-            for client in (jbr, pc):
+            for client in (c for c in (jbr, pc) if c is not None):
                 status, _ = raw(client, "PATCH", f"/files/{item}", {**ALL, "fields": "id"}, {"trashed": True})
                 if status < 300:
                     binned += 1
                     break
         print(f"PROBE binned {binned} of {len(made)} test items")
-        pc.close()
+        if pc is not None:
+            pc.close()
     return 0
 
 
