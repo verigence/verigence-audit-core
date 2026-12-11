@@ -185,7 +185,7 @@ def test_what_the_pc_settled_a_reviewed_booking_and_a_bad_scan_are_left_alone(jo
     assert item["outcome"] == "SKIPPED" and item["why"] == "the booking's documents are marked reviewed"
     sw._sql(journey, "DELETE FROM auditcore.p2_stage_document_reviews WHERE tenant_id=:t")
     # A page refused for scan quality (faded) is the page's own problem: not listed.
-    sw._sql(journey, "UPDATE auditcore.p2_document_queue SET last_error='DI_QUALITY_IMAGE_CONTRAST' WHERE queue_id=:q",
+    sw._sql(journey, "UPDATE auditcore.p2_document_queue SET last_error='DI_QUALITY_IMAGE_MIN_DIMENSIONS' WHERE queue_id=:q",
             q=ids[1]["queue_id"])
     assert _run(journey, "ours")["files"] == 0
     # Another customer's file taken out of the booking: not listed either.
@@ -290,7 +290,7 @@ def test_a_page_a_system_error_stopped_is_our_side_too(journey, code):
 
 
 @pytest.mark.parametrize("code", [
-    "DI_QUALITY_IMAGE_CONTRAST", "DOCUMENT_AI_CONTENT_BLOCKED", "DUPLICATE_PAGE",
+    "DI_QUALITY_IMAGE_MIN_DIMENSIONS", "DOCUMENT_AI_CONTENT_BLOCKED", "DUPLICATE_PAGE",
     "FACTS_COPY_FAILED: InternalError",
 ])
 def test_a_page_refused_for_what_it_is_stays_with_the_pc(journey, code):
@@ -305,6 +305,14 @@ def test_a_page_refused_as_blurred_is_sent_again_from_the_stored_file(journey):
     _swept_file(journey, "Delivery file.pdf", "DI_QUALITY_IMAGE_BLUR_SCORE", "the page is blurred")
     [item] = _run(journey, "ours-2026-12-11")["items"]
     assert (item["outcome"], item["file"], item["pagesFailed"]) == ("WOULD_SEND", "Delivery file.pdf", 1)
+
+
+def test_a_page_refused_for_contrast_is_sent_again_from_the_stored_file(journey):
+    """11 Dec 2026: pages refused for contrast and read anyway were read as well as clean
+    pages; Document Intelligence no longer refuses on it, so the refused ones are sent again."""
+    _swept_file(journey, "Invoice file.pdf", "DI_QUALITY_IMAGE_CONTRAST", "the writing is too light")
+    [item] = _run(journey, "ours-2026-12-11")["items"]
+    assert (item["outcome"], item["file"], item["pagesFailed"]) == ("WOULD_SEND", "Invoice file.pdf", 1)
 
 
 def test_the_pages_of_a_file_are_found_by_index(journey):
