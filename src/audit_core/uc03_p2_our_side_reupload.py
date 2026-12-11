@@ -62,9 +62,17 @@ _PER_RUN = int(os.environ.get("AUDIT_CORE_OUR_SIDE_REUPLOAD_PER_RUN", "8"))
 # limited, a provider error (25 Nov 2026, live: an AI outage of 24 Nov, 14:00-15:00 UTC,
 # failed 204 pages of the Drive run and 40 joined documents, all left for the PCs to upload
 # again; product owner 22 Nov: the 8:15 am job "handles all the failed transactions").
+# So did a page refused as blurred (11 Dec 2026, product owner: "how can you classify a good
+# document as bad"): the blur score measured how much sharp edge a page has, not whether its
+# writing is sharp -- a clean gate pass with a few lines scored 12 to 75 against 80 -- and
+# Document Intelligence no longer refuses a page on it (verigence-di #151). 585 pages of 337
+# files had been refused for it since 19 Oct and swept off their bookings. So did a page refused
+# for contrast (verigence-di #152): 756 such pages read anyway came back as well as clean pages,
+# and about 540 refused ones had never been read.
 OUR_SIDE_CODES = ("NOT_READ_IN_30_MIN", "GROUPING_FAILED", "DOCUMENT_AI_RESPONSE_INVALID",
                   "DOCUMENT_AI_UNAVAILABLE", "DOCUMENT_AI_RATE_LIMITED",
-                  "CLASSIFICATION_PROVIDER_ERROR", "EXTRACTION_PROVIDER_ERROR")
+                  "CLASSIFICATION_PROVIDER_ERROR", "EXTRACTION_PROVIDER_ERROR",
+                  "DI_QUALITY_IMAGE_BLUR_SCORE", "DI_QUALITY_IMAGE_CONTRAST")
 # So did a page a system error stopped after its retries (22 Nov 2026: 15 pages of
 # 3 files from 17 Nov waited for the PC with "A system problem stopped this page").
 # Such a page's code is the error's own name -- "DiClientError (at ...)",

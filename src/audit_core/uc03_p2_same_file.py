@@ -1619,22 +1619,35 @@ def carry_plan(connection: Connection, *, tenant_id: str, new: FileIdentity, exi
              "AND unit_kind='PAGE' AND page_sha256 IS NOT NULL AND queue_status <> 'CANCELLED'"),
         {"t": tenant_id, "j": existing.journey_id},
     ).scalars().all()}
+    # A page that failed on our side and was swept at day end (a page Document Intelligence
+    # refused as blurred, or one an AI outage stopped) is carried too, to be read on the booking
+    # (2026-12-11, live: ADI-BM-261201-018 joined RAKESH KUMAR DASH's booking with its 10 read
+    # pages, and the 13 refused ones -- the gate pass among them -- were deleted with it).
+    from audit_core.uc03_p2_our_side_reupload import (
+        _OUR_SIDE_SQL,
+        OUR_SIDE_CODES,
+        OUR_SIDE_ERROR,
+    )
+    from audit_core.uc03_p2_runtime import swept_pending_sql
+
+    swept_ours = f"(({swept_pending_sql('q')}) AND {_OUR_SIDE_SQL})"
     rows = [dict(r) for r in connection.execute(
         text(
-            """
+            f"""
             SELECT q.queue_id, q.batch_id, q.unit_kind, q.page_number, q.page_numbers, q.page_sha256, q.di_document_id,
                    q.page_object_key, q.queue_status, q.classified_document_type, q.merged_into_queue_id,
+                   {swept_ours} AS swept_ours,
                    b.original_filename, b.content_type, b.identity_status, b.batch_status, b.uploaded_by_actor_id,
                    (SELECT e.document_type_key FROM auditcore.evidence e
                      WHERE e.tenant_id=q.tenant_id AND e.journey_id=q.journey_id AND e.di_document_id=q.di_document_id
                      ORDER BY (e.association_status='ACTIVE') DESC LIMIT 1) AS document_type_key
             FROM auditcore.p2_document_queue q
             JOIN auditcore.p2_upload_batches b ON b.tenant_id=q.tenant_id AND b.batch_id=q.batch_id
-            WHERE q.tenant_id=:t AND q.journey_id=:j AND q.queue_status <> 'CANCELLED'
+            WHERE q.tenant_id=:t AND q.journey_id=:j AND (q.queue_status <> 'CANCELLED' OR {swept_ours})
               AND b.batch_status <> 'CANCELLED'
             """
         ),
-        {"t": tenant_id, "j": new.journey_id},
+        {"t": tenant_id, "j": new.journey_id, "codes": list(OUR_SIDE_CODES), "system_error": OUR_SIDE_ERROR},
     ).mappings().all()]
     del ref  # 2026-11-14: nothing keeps the copy any more; the reasons below are gone
     pages = [r for r in rows if r["unit_kind"] == "PAGE"]
@@ -1652,7 +1665,8 @@ def carry_plan(connection: Connection, *, tenant_id: str, new: FileIdentity, exi
         if page["identity_status"] == "FOREIGN":
             continue
         unit = by_id.get(str(page["merged_into_queue_id"])) if page["merged_into_queue_id"] else page
-        if unit is None or unit["queue_status"] in _GONE_UNITS or not unit["page_object_key"]:
+        if unit is None or not unit["page_object_key"] or (
+                unit["queue_status"] in _GONE_UNITS and not unit["swept_ours"]):
             continue
         units[str(unit["queue_id"])] = {**unit, "document_type_key": unit["document_type_key"]
                                         or unit["classified_document_type"] or "document"}
