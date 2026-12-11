@@ -8,8 +8,10 @@ RUNS FAILED_RESEND runs (each sends at most 40 files and 60 documents, once each
 Prints counts and journey references only (no customer data)."""
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 from collections import Counter
 
 from sqlalchemy import create_engine, text
@@ -40,17 +42,48 @@ def main() -> int:
     if not apply:
         print("RESEND dry run: nothing asked.")
         return 0
-    with engine.begin() as connection:
-        for n in range(1, runs + 1):
-            tag = f"{TENANT}:{LABEL}-{os.environ.get('GITHUB_RUN_ID', 'x')}-{n}-commit"
-            job_id = connection.execute(text(
-                "INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, requested_by) "
-                "SELECT 'FAILED_RESEND', CAST(:tag AS varchar), 'quality-reread' "
-                "WHERE NOT EXISTS (SELECT 1 FROM auditcore.p2_worker_jobs WHERE job_kind = 'FAILED_RESEND' "
-                "                  AND tag = CAST(:tag AS varchar)) RETURNING job_id"), {"tag": tag}).scalar_one_or_none()
-            print(f"RESEND asked FAILED_RESEND run {n}: job {job_id}")
+    # The worker sends a '-commit' run only after a dry run of FAILED_RESEND has finished
+    # (uc03_p2_worker.dry_run_missing); and runs asked together are taken by several workers at
+    # once and pick the same oldest files. So: the dry run first, then one run after another.
+    run_id = os.environ.get("GITHUB_RUN_ID", "x")
+    for n in range(runs + 1):
+        label = f"{LABEL}-{run_id}-{n}" + ("" if n == 0 else "-commit")
+        job_id = _ask(engine, f"{TENANT}:{label}")
+        status, detail = _wait(engine, job_id)
+        try:
+            parsed = json.loads(detail or "{}")
+            files, documents = parsed.get("files") or {}, parsed.get("documents") or {}
+            summary = {k: files.get(k) for k in ("files", "would_send", "sent", "skipped", "not_in_storage",
+                                                 "left_for_next_run", "failed")}
+            summary["documents_sent"] = documents.get("sent")
+        except ValueError:
+            files, summary = {}, {"detail": detail[:300]}
+        print(f"RESEND {'dry run' if n == 0 else f'run {n}'}: job {job_id} {status} {summary}")
+        if status != "DONE":
+            return 1
+        if n and not files.get("left_for_next_run"):
+            break  # nothing left over: every file that can be sent was sent
     return 0
 
+
+def _ask(engine, tag: str) -> str:
+    with engine.begin() as connection:
+        return str(connection.execute(text(
+            "INSERT INTO auditcore.p2_worker_jobs (job_kind, tag, requested_by) "
+            "VALUES ('FAILED_RESEND', CAST(:tag AS varchar), 'quality-reread') RETURNING job_id"),
+            {"tag": tag}).scalar_one())
+
+
+def _wait(engine, job_id: str, minutes: int = 25) -> tuple[str, str]:
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        with engine.begin() as connection:
+            status, detail = connection.execute(text(
+                "SELECT status, COALESCE(detail::text, '') FROM auditcore.p2_worker_jobs "
+                "WHERE job_id = CAST(:j AS uuid)"), {"j": job_id}).one()
+        if status in ("DONE", "FAILED") or time.monotonic() > deadline:
+            return status, detail
+        time.sleep(10)
 
 if __name__ == "__main__":
     sys.exit(main())
