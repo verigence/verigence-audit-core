@@ -216,7 +216,7 @@ def test_a_page_never_read_has_its_file_uploaded_again(journey, code, reason):
     assert _run(journey, "next-morning-commit")["files"]["files"] == 0      # once
 
 
-@pytest.mark.parametrize("code", ["DI_QUALITY_IMAGE_BLUR_SCORE", "DOCUMENT_AI_CONTENT_BLOCKED", "DUPLICATE_PAGE",
+@pytest.mark.parametrize("code", ["DI_QUALITY_IMAGE_CONTRAST", "DOCUMENT_AI_CONTENT_BLOCKED", "DUPLICATE_PAGE",
                                   # more than one document on the page (22 Nov 2026)
                                   "PAGE_HAS_SEVERAL_DOCUMENTS"])
 def test_a_page_refused_for_what_it_is_stays_with_the_pc(journey, code):
