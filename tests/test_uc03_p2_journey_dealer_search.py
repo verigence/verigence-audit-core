@@ -310,6 +310,57 @@ def test_bookings_only_and_deliveries_only_agree_with_the_month_figures(uc03_cre
     assert listed(kind="something") == set(ids)
 
 
+def test_a_delivery_is_dated_by_the_dms_then_the_ndc_not_by_the_day_it_was_uploaded(uc03_create_booking_setup):  # noqa: F811
+    """11 Dec 2026, live: RAKESH KUMAR DASH, gate pass and NDC of 9 Nov, his gate pass page not
+    read, was listed as a December delivery -- the day his delivery file was uploaded. The list
+    takes the delivery date by the DMS comparison's rule: the DMS dump, the gate pass, the NDC,
+    the recorded delivery, the latest receipt, and only then the day the delivery started."""
+    setup = uc03_create_booking_setup
+    client, base, ids = _seed(setup)
+    _booking, booking_complete, _delivery = _booking_and_delivery_dates(setup, ids)
+    tenant_id = setup["tenant_id"]
+
+    def listed(**params):
+        response = client.get(f"{base}/journeys", params={"view": "all", "kind": "delivery",
+                                                           "month_basis": "business", **params})
+        assert response.status_code == 200, response.text
+        return {item["journey_id"] for item in response.json()["items"]}
+
+    assert booking_complete in listed(month="2026-10")  # its delivery started on 3 Oct
+    with setup["engine"].begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        customer, dealer = connection.execute(
+            text("SELECT customer_id, dealer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+            {"t": tenant_id, "j": booking_complete}).one()
+        document = uuid4()
+        connection.execute(text("""INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id,
+                di_document_id, document_type_key, evidence_purpose, process_area, association_status)
+                VALUES (:t, :j, :c, :s, :d, 'customer_ledger', 'JOURNEY_DOCUMENT', 'DELIVERY', 'ACTIVE')"""),
+                           {"t": tenant_id, "j": booking_complete, "c": customer, "s": uuid4(), "d": document})
+        connection.execute(text("""INSERT INTO auditcore.journey_document_extracted_fields (tenant_id, journey_id,
+                di_document_id, source_fact_version, field_key, stage_code, source_document_type_key,
+                extracted_value, effective_value)
+                VALUES (:t, :j, :d, 1, 'delivery_date', 'DELIVERY', 'customer_ledger', '"2026-09-29"', '"2026-09-29"')"""),
+                           {"t": tenant_id, "j": booking_complete, "d": document})
+    # The NDC's delivery date: a September delivery.
+    assert booking_complete in listed(month="2026-09")
+    assert booking_complete not in listed(month="2026-10")
+    with setup["engine"].begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        dump = uuid4()
+        connection.execute(text("""INSERT INTO auditcore.p2_dms_dumps (tenant_id, dump_id, dump_kind, dealer_id,
+                business_date, period_month, file_name, file_format, uploaded_by, status)
+                VALUES (:t, :u, 'DELIVERY', :d, '2026-10-31', '2026-10-01', 'delivery.xlsx', 'XLSX', 'test', 'ACTIVE')"""),
+                           {"t": tenant_id, "u": dump, "d": dealer})
+        connection.execute(text("""INSERT INTO auditcore.p2_dms_dump_rows (tenant_id, dump_id, row_no, dump_kind,
+                dealer_id, journey_id, event_date, outcome)
+                VALUES (:t, :u, 1, 'DELIVERY', :d, :j, '2026-10-02', 'MATCHED')"""),
+                           {"t": tenant_id, "u": dump, "d": dealer, "j": booking_complete})
+    # The DMS is the source of truth (product owner 2026-11-19): an October delivery.
+    assert booking_complete in listed(month="2026-10")
+    assert booking_complete not in listed(month="2026-09")
+
+
 def test_search_suggestions_use_the_list_scope_and_matching(uc03_create_booking_setup):  # noqa: F811
     setup = uc03_create_booking_setup
     client, base, ids = _seed(setup)
