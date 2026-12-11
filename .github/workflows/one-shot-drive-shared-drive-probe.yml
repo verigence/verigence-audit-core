@@ -6,6 +6,7 @@ name: One-shot Shared Drive probe (live)
 # personal account can be given one folder of it, and whether the PC's files and folders can
 # be moved into it. Prints statuses, flags and reasons only.
 on:
+  workflow_dispatch: {}   # run again once a PC has connected, without a code change
   push:
     branches: [dev]
     paths:

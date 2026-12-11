@@ -238,9 +238,10 @@ def _owner(meta: dict[str, Any]) -> str | None:
     return str(((meta.get("owners") or [{}])[0] or {}).get("emailAddress") or "").strip().lower() or None
 
 
-def open_client(settings: DriveSettings, refresh_token: str) -> DriveClient:
-    """The Drive of the connected account (a seam: the tests put a double here)."""
-    return DriveClient(settings, refresh_token)
+def open_client(settings: DriveSettings, refresh_token: str, drive_id: str | None = None) -> DriveClient:
+    """The Drive of the connected account (a seam: the tests put a double here). ``drive_id``:
+    the Project's Shared Drive, when its tree lives there (product owner 10 Dec 2026)."""
+    return DriveClient(settings, refresh_token, drive_id=drive_id)
 
 
 def _connection_row(connection: Connection, tenant_id: str) -> dict[str, Any] | None:
@@ -261,7 +262,10 @@ def connected_client(engine: Engine, tenant_id: str) -> tuple[DriveClient, dict[
         row = _connection_row(connection, tenant_id)
     if row is None or row["connection_status"] != "CONNECTED":
         return None
-    return open_client(settings, google_drive.unseal(settings, row["refresh_token_sealed"])), row
+    token = google_drive.unseal(settings, row["refresh_token_sealed"])
+    if row.get("shared_drive_id"):
+        return open_client(settings, token, str(row["shared_drive_id"])), row
+    return open_client(settings, token), row
 
 
 def _note_connection(engine: Engine, tenant_id: str, *, error: str | None, lost: bool = False) -> None:
@@ -432,6 +436,17 @@ def ensure_tree(engine: Engine, tenant_id: str, client: DriveClient) -> dict[str
 def _root(connection: Connection, tenant_id: str, client: DriveClient, link: dict[str, Any]) -> tuple[str, bool]:
     if link["root_folder_id"]:
         return str(link["root_folder_id"]), False
+    if link.get("shared_drive_id"):
+        # The Shared Drive is the Project's folder (its dealerships sit at its top).
+        drive_id = str(link["shared_drive_id"])
+        if _folder(connection, tenant_id, drive_id) is None:
+            _save_folder(connection, tenant_id, drive_folder_id=drive_id, folder_kind="PROJECT",
+                         folder_name="Shared Drive", made_by_system=True)
+        connection.execute(
+            text("UPDATE auditcore.p2_drive_connections SET root_folder_id=:r, updated_at_utc=now() WHERE tenant_id=:t"),
+            {"r": drive_id, "t": tenant_id},
+        )
+        return drive_id, False
     project = connection.execute(
         text("SELECT project_name FROM auditcore.projects WHERE tenant_id=:t"), {"t": tenant_id},
     ).scalar_one_or_none() or "Verigence"
@@ -773,11 +788,14 @@ def register_file(engine: Engine, tenant_id: str, places: _Places, meta: dict[st
     }
     owner = _owner(meta)
     values["owner"] = owner
+    # A file in the Shared Drive belongs to JBR: it takes no one's own storage (10 Dec 2026).
+    values["in_shared_drive"] = bool(meta.get("driveId"))
     with engine.begin() as connection:
         set_tenant_context(connection, tenant_id)
         # Whose storage it takes, and that it is in Drive (again), whatever became of it.
         connection.execute(
-            text("UPDATE auditcore.p2_drive_files SET owner_email=COALESCE(:owner, owner_email), "
+            text("UPDATE auditcore.p2_drive_files SET owner_email=CASE WHEN :in_shared_drive THEN NULL "
+                 "ELSE COALESCE(:owner, owner_email) END, "
                  "gone_from_drive_at_utc=NULL, drive_checked_at_utc=now() "
                  "WHERE tenant_id=:t AND drive_file_id=:id"), values,
         )

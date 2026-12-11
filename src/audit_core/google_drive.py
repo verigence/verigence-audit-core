@@ -31,6 +31,7 @@ import hmac
 import json
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -43,7 +44,7 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3"
 FOLDER_TYPE = "application/vnd.google-apps.folder"
-FILE_FIELDS = "id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,parents,trashed,owners(emailAddress)"
+FILE_FIELDS = "id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,parents,trashed,owners(emailAddress),driveId"
 DEFAULT_REDIRECT_URI = "https://verigence.jbrconsulting.in/audit-core/p2/v1/integrations/google-drive/callback"
 DEFAULT_RETURN_URL = "https://verigence.jbrconsulting.in/p2/drive-uploads"
 _STATE_SECONDS = 900
@@ -187,7 +188,11 @@ class DriveClient:
     """The Drive of one connected account. Every call is the account's own: what it lists
     is the account's Drive, what it makes the account owns."""
 
-    def __init__(self, settings: DriveSettings, refresh_token: str, *, http: httpx.Client | None = None) -> None:
+    def __init__(self, settings: DriveSettings, refresh_token: str, *, http: httpx.Client | None = None,
+                 drive_id: str | None = None) -> None:
+        # ``drive_id``: the JBR Shared Drive the Project's files live in (product owner
+        # 10 Dec 2026): what is listed and watched is that drive, not the account's My Drive.
+        self.drive_id = drive_id
         self._settings = settings
         self._refresh_token = refresh_token
         self._http = http or httpx.Client(timeout=_TIMEOUT)
@@ -215,6 +220,10 @@ class DriveClient:
 
     def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None,
                  body: dict[str, Any] | None = None) -> httpx.Response:
+        if path.startswith(("/files", "/changes")):
+            # Shared Drive items answer only to callers that say they handle them; for My Drive
+            # items the flag changes nothing.
+            params = {"supportsAllDrives": "true", **(params or {})}
         response = self._http.request(method, f"{API}{path}", params=params, json=body,
                                       headers={"Authorization": f"Bearer {self._token()}"})
         if response.status_code == 404:
@@ -230,7 +239,8 @@ class DriveClient:
         return user.get("emailAddress")
 
     def start_page_token(self) -> str:
-        return str(self._request("GET", "/changes/startPageToken").json()["startPageToken"])
+        params = {"driveId": self.drive_id} if self.drive_id else None
+        return str(self._request("GET", "/changes/startPageToken", params=params).json()["startPageToken"])
 
     def changes(self, page_token: str) -> tuple[list[dict[str, Any]], str]:
         """Everything added, changed or removed in the account's Drive since ``page_token``,
@@ -240,8 +250,10 @@ class DriveClient:
         out: list[dict[str, Any]] = []
         token = page_token
         while True:
+            where = ({"driveId": self.drive_id, "includeItemsFromAllDrives": "true"} if self.drive_id
+                     else {"restrictToMyDrive": "true"})
             data = self._request("GET", "/changes", params={
-                "pageToken": token, "pageSize": 1000, "spaces": "drive", "restrictToMyDrive": "true",
+                "pageToken": token, "pageSize": 1000, "spaces": "drive", **where,
                 "fields": f"nextPageToken,newStartPageToken,changes(fileId,removed,file({FILE_FIELDS}))",
             }).json()
             out.extend(data.get("changes") or [])
@@ -260,7 +272,10 @@ class DriveClient:
             params: dict[str, Any] = {
                 "q": f"'{folder_id}' in parents and trashed = false", "pageSize": 1000,
                 "fields": f"nextPageToken,files({FILE_FIELDS})", "spaces": "drive",
+                "includeItemsFromAllDrives": "true",
             }
+            if self.drive_id:
+                params.update(corpora="drive", driveId=self.drive_id)
             if token:
                 params["pageToken"] = token
             data = self._request("GET", "/files", params=params).json()
@@ -271,8 +286,8 @@ class DriveClient:
 
     def create_folder(self, name: str, parent_id: str | None) -> dict[str, Any]:
         body: dict[str, Any] = {"name": name, "mimeType": FOLDER_TYPE}
-        if parent_id:
-            body["parents"] = [parent_id]
+        if parent_id or self.drive_id:
+            body["parents"] = [parent_id or self.drive_id]
         return self._request("POST", "/files", params={"fields": FILE_FIELDS}, body=body).json()
 
     def move(self, file_id: str, new_parent_id: str, old_parent_id: str | None) -> None:
@@ -299,7 +314,11 @@ class DriveClient:
             return
 
     def lock_sharing(self, folder_id: str) -> None:
-        """Only the account itself shares the folder on: an editor cannot add other people."""
+        """Only the account itself shares the folder on: an editor cannot add other people.
+        In the Shared Drive that is the drive's own rule (only managers share folders, set when
+        it is made), and Google does not take the flag on its items."""
+        if self.drive_id:
+            return
         self._request("PATCH", f"/files/{folder_id}", params={"fields": "id"}, body={"writersCanShare": False})
 
     def bin_folder(self, folder_id: str) -> bool:
@@ -338,6 +357,23 @@ class DriveClient:
         the former owner keeps editing it as a writer."""
         self._request("PATCH", f"/files/{file_id}/permissions/{permission_id}",
                       params={"transferOwnership": "true", "fields": "id,role"}, body={"role": "owner"})
+
+    def shared_drive(self, name: str) -> str:
+        """The Project's Shared Drive (found by its name, else made), set so that people
+        outside JBR and outside the drive's members can be given a folder of it, and only
+        its managers can share folders on. Returns its id."""
+        found = self._request("GET", "/drives", params={
+            "q": f"name = '{name.replace(chr(39), chr(92) + chr(39))}'", "fields": "drives(id)",
+        }).json().get("drives") or []
+        if found:
+            drive_id = str(found[0]["id"])
+        else:
+            drive_id = str(self._request("POST", "/drives", params={"requestId": str(uuid.uuid4()), "fields": "id"},
+                                         body={"name": name}).json()["id"])
+        self._request("PATCH", f"/drives/{drive_id}", params={"fields": "id"}, body={"restrictions": {
+            "domainUsersOnly": False, "driveMembersOnly": False, "sharingFoldersRequiresOrganizerPermission": True,
+        }})
+        return drive_id
 
     def download(self, file_id: str) -> bytes:
         return self._request("GET", f"/files/{file_id}", params={"alt": "media"}).content
