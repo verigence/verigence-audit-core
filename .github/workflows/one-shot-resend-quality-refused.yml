@@ -36,7 +36,7 @@ jobs:
   probe:
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 300
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
@@ -72,6 +72,10 @@ jobs:
               if value and host and not host.endswith('.railway.internal'):
                   out['DATABASE_URL'] = value
                   break
+          # The stored files (the joined journeys' originals are read from storage and copied).
+          for key, value in v.items():
+              if key.startswith(('AUDIT_CORE_P2_STORAGE_', 'AUDIT_CORE_PHOTO_STORAGE_')) and value:
+                  out[key] = value
           missing = [k for k, value in out.items() if not value] + ([] if 'DATABASE_URL' in out else ['DATABASE_URL'])
           if missing:
               raise SystemExit(f"missing on the service: {missing}")
