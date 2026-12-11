@@ -968,6 +968,7 @@ def find_booking_by_number(connection: Connection, *, tenant_id: str, journey_id
     from audit_core.uc03_p2_same_file import (
         _identities,
         normalize_booking_reference,
+        numbers_meet,
         same_outlet,
     )
 
@@ -1007,7 +1008,7 @@ def find_booking_by_number(connection: Connection, *, tenant_id: str, journey_id
     candidates = [
         o for o in others.values()
         if not o.closed and same_outlet(me, o) and not another_customer(o)
-        and (code in o.booking_refs or (mobile is not None and o.mobile == mobile))
+        and (numbers_meet({code}, o.booking_refs) or (mobile is not None and o.mobile == mobile))
         and (o.journey_id not in busy or o.order_key < me.order_key)
     ]
     return candidates[0] if len(candidates) == 1 else None
@@ -1070,6 +1071,77 @@ def _earlier_join(connection: Connection, tenant_id: str, journey_id: UUID) -> d
             "failed": sum(1 for r in rows if r["deletion_status"] == "FAILED")}
 
 
+def reopen_kept_for_review(engine: Engine, tenant_id: str, *, apply: bool = False) -> dict[str, Any]:
+    """Once (2026-12-11): the files a settle kept for review next to the customer's booking
+    before the booking number was taken from the DMS booking dump and from the folder's digits
+    (``numbers_meet``) -- 74 open journeys on Mahindra Orissa, ADI-BM-261201-018 among them, a
+    delivery file shown as a December journey of its own while its booking ADI-BO-261113-039
+    showed the 9 Nov delivery as "not in tool".
+
+    For each such journey still open it says what a settle would now do: join (the same
+    booking found, nothing unsure, nothing still being read, the journey may be removed) or
+    keep, and why. ``apply``: the files of the journeys that would join are handed back to
+    BULK_SETTLE (outcome READING, a settle job for their drop), which decides again and joins
+    them the tested way -- pages carried, the read journey removed. Nothing else is changed."""
+    from audit_core.uc03_p2_journey_delete import removal_refusal
+    from audit_core.uc03_p2_same_file import (
+        _identities,
+        booking_identified,
+        carry_plan,
+        numbers_meet,
+    )
+
+    with engine.begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        parked = connection.execute(
+            text(
+                """
+                SELECT b.journey_id, array_agg(DISTINCT b.bulk_id) AS bulk_ids, max(b.detail) AS detail
+                FROM auditcore.p2_bulk_files b
+                JOIN auditcore.journeys j ON j.tenant_id = b.tenant_id AND j.journey_id = b.journey_id
+                WHERE b.tenant_id = :t AND b.outcome = 'KEPT_FOR_REVIEW'
+                GROUP BY b.journey_id ORDER BY b.journey_id
+                """
+            ),
+            {"t": tenant_id},
+        ).mappings().all()
+    out: list[dict[str, Any]] = []
+    for row in parked:
+        journey_id = UUID(str(row["journey_id"]))
+        with engine.begin() as connection:
+            set_tenant_context(connection, tenant_id)
+            me = _identities(connection, tenant_id=tenant_id, journey_ids=[journey_id]).get(journey_id)
+            target = find_booking(connection, tenant_id=tenant_id, journey_id=journey_id)
+            reason = None
+            if me is None or me.closed:
+                reason = "closed"
+            elif target is None:
+                reason = "no open booking of the customer found"
+            elif not (booking_identified(me, target)
+                      or numbers_meet(_folder_numbers(connection, tenant_id, journey_id), target.booking_refs)):
+                reason = "still no booking number in common"
+            elif unsure := carry_plan(connection, tenant_id=tenant_id, new=me, existing=target).unsure:
+                reason = str(unsure)
+            elif refused := removal_refusal(connection, tenant_id=tenant_id, journey_id=journey_id):
+                reason = str(refused)
+            elif _still_reading(connection, tenant_id, journey_id):
+                reason = "pages still being read"
+            joins = reason is None
+            if joins and apply:
+                connection.execute(
+                    text("UPDATE auditcore.p2_bulk_files SET outcome='READING', updated_at_utc=now() "
+                         "WHERE tenant_id=:t AND journey_id=:j AND outcome='KEPT_FOR_REVIEW'"),
+                    {"t": tenant_id, "j": journey_id},
+                )
+                for bulk_id in row["bulk_ids"]:
+                    request_job(connection, kind=JOB_SETTLE, tenant_id=tenant_id, bulk_id=bulk_id,
+                                by="system - joining files kept for review (2026-12-11)")
+        out.append({"journey": me.reference if me else str(journey_id),
+                    "booking": target.reference if target is not None else None,
+                    "joins": joins, "reason": reason, "was": row["detail"]})
+    return {"examined": len(out), "join": sum(1 for o in out if o["joins"]), "applied": apply, "journeys": out}
+
+
 def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = None) -> dict[str, Any]:
     """BULK_SETTLE: each journey of the drop that has finished reading joins the customer's
     booking (its new pages carried, the journey deleted) or stays as the new booking."""
@@ -1080,6 +1152,7 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
         booking_identified,
         carry_documents,
         carry_plan,
+        numbers_meet,
     )
     from audit_core.uc03_p2_storage import get_p2_document_storage
     from audit_core.uc03_p2_worker import (
@@ -1161,7 +1234,7 @@ def run_bulk_settle(engine: Engine, tag: str, tenant_ids: list[str] | None = Non
             # booking of its own, which the duplicate-booking check flags for the Team Lead.
             if target is not None and me is not None and not unsure and not (
                     booking_identified(me, target)
-                    or _folder_numbers(connection, tenant_id, journey_id) & target.booking_refs):
+                    or numbers_meet(_folder_numbers(connection, tenant_id, journey_id), target.booking_refs)):
                 # 2026-12-03: not judged against a booking whose booking number is not read yet
                 # while its own pages are still being read: decided at the next settle.
                 if (not overdue and not target.booking_refs

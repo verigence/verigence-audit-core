@@ -321,6 +321,16 @@ _IDENTITY_SQL = f"""
                            WHERE e.tenant_id = f.tenant_id AND e.journey_id = f.journey_id
                              AND e.di_document_id = f.di_document_id AND e.association_status = 'ACTIVE'
                              AND e.document_type_key IN ('booking_form', 'booking_docket'))) AS booking_refs,
+           -- 2026-12-11: the booking number the dealership's DMS booking dump gives the journey,
+           -- matched on a number or the customer's mobile and name (the DMS is the source of
+           -- truth, product owner 2026-11-19). ADI-BO-261113-039: its docket's number was never
+           -- read, the DMS dump matched it to B-13461311 by its enquiry number, and its delivery
+           -- file (folder "RAKESH KUMAR DASH-B-13461311") was kept apart for want of an OTF.
+           ARRAY(SELECT DISTINCT r.booking_number FROM auditcore.p2_dms_dump_rows r
+                  WHERE r.tenant_id = j.tenant_id AND r.journey_id = j.journey_id
+                    AND r.dump_kind = 'BOOKING' AND r.outcome = 'MATCHED' AND r.booking_number IS NOT NULL
+                    AND r.match_basis IN ('BOOKING_NUMBER', 'ENQUIRY_NUMBER', 'NEAR_BOOKING_NUMBER',
+                                          'MOBILE_NAME')) AS dms_booking_refs,
            (SELECT array_agg(DISTINCT f.effective_value #>> '{{}}')
               FROM auditcore.journey_document_extracted_fields f
              WHERE f.tenant_id = j.tenant_id AND f.journey_id = j.journey_id
@@ -599,7 +609,7 @@ def _identities(connection: Connection, *, tenant_id: str, journey_ids: Iterable
         name = " ".join(str(row["customer_name"] or "").split()) or None
         if name and not person_tokens(name):
             name = None
-        refs = [(raw, code) for raw in row["booking_refs"] or []
+        refs = [(raw, code) for raw in [*(row["booking_refs"] or []), *(row.get("dms_booking_refs") or [])]
                 if (code := normalize_booking_reference(raw))]
         out[UUID(str(row["journey_id"]))] = FileIdentity(
             journey_id=UUID(str(row["journey_id"])),
@@ -788,6 +798,25 @@ _OTF_LABEL_WORDS = frozenset({"OTF", "NO", "SR", "NUMBER", "NUM", "REF", "BOOKIN
 def _otf_core(code: str) -> str:
     """A normalised booking reference number without its label words: "OTF-NO-19669" is "19669"."""
     return "-".join(t for t in code.split("-") if t not in _OTF_LABEL_WORDS)
+
+
+def _number_core(code: str) -> str | None:
+    """A booking number's longest run of digits, when it has six at least: "B-13461311",
+    "13461311" and "B13461311" are one booking number."""
+    run = max(re.findall(r"\d+", str(code or "")), key=len, default="").lstrip("0")
+    return run if len(run) >= 6 else None
+
+
+def numbers_meet(left: Iterable[str], right: Iterable[str]) -> bool:
+    """One booking number on both sides, written either way (2026-12-11): the same normalised
+    number, or the same long run of digits. 517 of 588 Drive folders of Mahindra Orissa are
+    named "Name-B-13461311"; the folder's number was kept as "13461311" and never equalled the
+    booking's "B-13461311", so the delivery file of such a folder was never joined on it."""
+    left, right = set(left), set(right)
+    if left & right:
+        return True
+    cores = {c for code in left if (c := _number_core(code))}
+    return bool(cores & {c for code in right if (c := _number_core(code))})
 
 
 def booking_reference_shared(left: FileIdentity, right: FileIdentity) -> bool:

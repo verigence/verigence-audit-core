@@ -421,6 +421,69 @@ def test_a_file_whose_otf_is_one_digit_from_the_bookings_is_kept_for_review(s):
     assert _exists(s, file["journey_id"]) and _exists(s, booking.journey_id)
 
 
+def test_a_folder_named_with_b_and_the_booking_number_joins_the_booking_on_that_number(s):
+    """2026-12-11, folder "RAKESH KUMAR DASH-B-13461311": the folder's number was kept as
+    "13461311" and never equalled the booking's "B-13461311"; with no OTF read on the delivery
+    file it was kept for review as a journey of its own (ADI-BM-261201-018)."""
+    booking = s.journey
+    _identity(booking, otf="B-13324474")
+    bulk_id = _drop(s, {"ASHA DAS-B-13324474.pdf": b"%PDF delivery file"})
+    _run_upload(s, bulk_id)
+    [file] = _files(s, bulk_id)
+    # A Drive drop files it under its folder's number, kept without the "B-" (parse_customer_folder).
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text("UPDATE auditcore.p2_bulk_files SET booking_number='13324474' WHERE tenant_id=:t AND bulk_id=:b"),
+                  {"t": s.journey.tenant_id, "b": bulk_id})
+    read_on = _read(s, file["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(read_on)                       # the same customer, no OTF read on the delivery file
+    assert _settle(s, bulk_id)["settled"] == {"ADDED_TO_BOOKING": 1}
+    [file] = _files(s, bulk_id)
+    assert file["placed_journey_id"] == booking.journey_id and not _exists(s, read_on.journey_id)
+
+
+def _dms_booking_row(s, journey, booking_number: str, basis: str) -> None:
+    dump_id = uuid4()
+    with s.journey.engine.begin() as c:
+        set_tenant_context(c, s.journey.tenant_id)
+        c.execute(text(
+            "INSERT INTO auditcore.p2_dms_dumps (tenant_id, dump_id, dump_kind, dealer_id, business_date, period_month, "
+            "file_name, file_format, row_count, uploaded_by) VALUES (:t, :id, 'BOOKING', :d, CURRENT_DATE, "
+            "date_trunc('month', CURRENT_DATE)::date, 'f.xlsx', 'X', 1, 'rv')"),
+            {"t": s.journey.tenant_id, "id": dump_id, "d": str(s.journey.dealer_id)})
+        c.execute(text(
+            "INSERT INTO auditcore.p2_dms_dump_rows (tenant_id, dump_id, row_no, dump_kind, dealer_id, booking_number, "
+            "customer_name, event_date, raw, journey_id, outcome, match_basis) VALUES (:t, :id, 1, 'BOOKING', :d, :b, "
+            "'ASHA DAS', CURRENT_DATE, '{}'::jsonb, :j, 'MATCHED', :m)"),
+            {"t": s.journey.tenant_id, "id": dump_id, "d": str(s.journey.dealer_id), "b": booking_number,
+             "j": journey.journey_id, "m": basis})
+
+
+def test_the_dms_booking_dump_gives_a_booking_its_number_when_its_docket_was_not_read(s):
+    """2026-12-11, ADI-BO-261113-039: its docket's booking number was never read; the DMS
+    booking dump matched it to B-13461311 by its enquiry number. The delivery file, which
+    read B-13461311, now joins it; a dump match on a name and date alone does not count."""
+    booking = s.journey
+    _identity(booking)                       # no OTF read on the booking
+    bulk_id = _drop(s, {"Asha Das delivery.pdf": b"%PDF delivery file"})
+    _run_upload(s, bulk_id)
+    [file] = _files(s, bulk_id)
+    read_on = _read(s, file["journey_id"], shas=[uuid4().hex], kinds=["tax_invoice_tally"])
+    _identity(read_on, otf="B-13461311")
+    _dms_booking_row(s, booking, "B-13461311", "NAME_DATE")      # too weak to name the booking
+    assert _settle(s, bulk_id)["settled"] == {"KEPT_FOR_REVIEW": 1}
+    # Kept for review before the rule: the one-off reopening finds it now joins, and joins it.
+    _dms_booking_row(s, booking, "B-13461311", "ENQUIRY_NUMBER")
+    seen = bulk_upload.reopen_kept_for_review(s.journey.engine, s.journey.tenant_id)
+    assert seen["examined"] == 1 and seen["join"] == 1 and seen["journeys"][0]["booking"]
+    assert _files(s, bulk_id)[0]["outcome"] == "KEPT_FOR_REVIEW"      # a dry run changes nothing
+    applied = bulk_upload.reopen_kept_for_review(s.journey.engine, s.journey.tenant_id, apply=True)
+    assert applied["join"] == 1
+    assert _settle(s, bulk_id)["settled"] == {"ADDED_TO_BOOKING": 1}
+    [file] = _files(s, bulk_id)
+    assert file["placed_journey_id"] == booking.journey_id and not _exists(s, read_on.journey_id)
+
+
 def _same_file_alerts(s) -> list[dict]:
     with s.journey.engine.begin() as c:
         set_tenant_context(c, s.journey.tenant_id)

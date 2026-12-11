@@ -1004,7 +1004,7 @@ def journey_for_folder(connection: Connection, tenant_id: str, folder: dict[str,
     # Another customer's folder carries the same number: it names no one booking (2026-12-05).
     if number_in_doubt(connection, tenant_id, folder):
         return None
-    from audit_core.uc03_p2_same_file import _identities
+    from audit_core.uc03_p2_same_file import _identities, numbers_meet
 
     ids = {UUID(str(j)) for j in connection.execute(
         text("SELECT DISTINCT journey_id FROM auditcore.p2_drive_folders WHERE tenant_id=:t AND outlet_id=:o "
@@ -1030,7 +1030,7 @@ def journey_for_folder(connection: Connection, tenant_id: str, folder: dict[str,
     found = [
         o for o in _identities(connection, tenant_id=tenant_id, journey_ids=list(ids)).values()
         if str(o.outlet_id) == str(outlet_id)
-        and (o.journey_id in siblings or key in o.booking_refs or (mobile is not None and o.mobile == mobile))
+        and (o.journey_id in siblings or numbers_meet({key}, o.booking_refs) or (mobile is not None and o.mobile == mobile))
         and not names_differ(folder["customer_name"], o.name)
     ]
     # One open journey is the customer's; with none open, one closed journey is (its files are held).
