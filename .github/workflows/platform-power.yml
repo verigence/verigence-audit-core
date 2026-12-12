@@ -1,0 +1,191 @@
+name: Platform power (stop / start the Railway services)
+
+# Stops or starts the running containers of the Verigence services on Railway.
+#
+# stop   removes each service's running deployment (railway down). The service, its
+#        settings, variables, domains and replica count stay as they are; only the
+#        containers go, so Railway stops charging for their memory and CPU.
+# start  redeploys that same deployment (railway redeploy): the image that was running,
+#        no new code. A service that is already running is left alone, so start can be
+#        run twice.
+# status only reports.
+#
+# Neon needs no command. Nothing but these services connects to the database, so it
+# suspends by itself five minutes after the last one stops and wakes on the first
+# connection when they start.
+#
+# Not touched: the old Railway Postgres (it holds a volume) and platform-smoke (it has no
+# deployment).
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "status, stop or start"
+        type: choice
+        options: [status, stop, start]
+        default: status
+      services:
+        description: "all, or names separated by spaces"
+        type: string
+        default: all
+  # Trial runs from the working branch: the commit message is "power: <action> <services>".
+  push:
+    branches: [claude/platform-power]
+    paths: ['.github/workflows/platform-power.trial']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-power
+  cancel-in-progress: false
+
+jobs:
+  power:
+    name: ${{ github.event_name }} power
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      PLATFORM_ENVIRONMENT: dev
+      # The order they are started in; they are stopped in the opposite order, so the
+      # workers go first and Security, which every other service asks, goes last.
+      ALL_SERVICES: security di-api verigence-audit-core HRMgmt analytics audit-api di-worker di-worker-v2 verigence-p2-worker
+      INPUT_ACTION: ${{ inputs.action }}
+      INPUT_SERVICES: ${{ inputs.services }}
+      EVENT_NAME: ${{ github.event_name }}
+      EVENT_SCHEDULE: ${{ github.event.schedule }}
+      COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+    steps:
+      - name: Install the Railway CLI
+        run: |
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+
+      - name: Stop, start or report
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+
+          PROJECT = os.environ["PLATFORM_PROJECT_ID"]
+          ENVIRONMENT = os.environ["PLATFORM_ENVIRONMENT"]
+          ALL = os.environ["ALL_SERVICES"].split()
+          RUNNING = {"SUCCESS"}
+          STOPPED = {"REMOVED", "NONE"}
+          COMING_UP = {"QUEUED", "WAITING", "INITIALIZING", "BUILDING", "DEPLOYING"}
+          # stop at 00:47 IST; start at 07:33 IST and again at 07:57 IST (the second does
+          # nothing when the first worked)
+          BY_SCHEDULE = {"17 19 * * *": "stop", "3 2 * * *": "start", "27 2 * * *": "start"}
+
+
+          def request() -> tuple[str, list[str]]:
+              event = os.environ.get("EVENT_NAME", "")
+              if event == "schedule":
+                  return BY_SCHEDULE[os.environ["EVENT_SCHEDULE"]], ALL
+              if event == "push":
+                  words = (os.environ.get("COMMIT_MESSAGE", "").splitlines() or [""])[0].split()
+                  if len(words) < 2 or words[0] != "power:":
+                      sys.exit("The commit message has to start with: power: <status|stop|start> [services]")
+                  action, names = words[1], words[2:]
+              else:
+                  action, names = os.environ.get("INPUT_ACTION") or "status", (os.environ.get("INPUT_SERVICES") or "all").split()
+              if action not in ("status", "stop", "start"):
+                  sys.exit(f"Not an action: {action}")
+              services = ALL if not names or names == ["all"] else names
+              unknown = [name for name in services if name not in ALL]
+              if unknown:
+                  sys.exit(f"Not a service this workflow may touch: {unknown}")
+              return action, [name for name in ALL if name in services]
+
+
+          def railway(*args: str, want_json: bool = False, attempts: int = 4):
+              for attempt in range(1, attempts + 1):
+                  done = subprocess.run(["railway", *args], capture_output=True, text=True)
+                  if done.returncode == 0:
+                      if not want_json:
+                          return True
+                      try:
+                          return json.loads(done.stdout)
+                      except ValueError:
+                          pass
+                  print(f"  railway {args[0]} {args[1] if len(args) > 1 else ''}: no answer "
+                        f"(attempt {attempt}): {(done.stderr or done.stdout).strip().splitlines()[-1:]}")
+                  time.sleep(10 * attempt)
+              return None
+
+
+          def latest(service: str) -> tuple[str, str]:
+              rows = railway("deployment", "list", "--project", PROJECT, "--environment", ENVIRONMENT,
+                             "--service", service, "--limit", "1", "--json", want_json=True)
+              if rows is None:
+                  return "UNKNOWN", ""
+              if isinstance(rows, dict):
+                  rows = rows.get("deployments") or rows.get("edges") or []
+              if not rows:
+                  return "NONE", ""
+              row = rows[0].get("node", rows[0])
+              return str(row.get("status", "UNKNOWN")).upper(), str(row.get("id", ""))[:8]
+
+
+          def wait_for(service: str, wanted: set[str], failed: set[str], seconds: int) -> str:
+              deadline = time.time() + seconds
+              status = "UNKNOWN"
+              while time.time() < deadline:
+                  status, _ = latest(service)
+                  if status in wanted or status in failed:
+                      return status
+                  time.sleep(10)
+              return status
+
+
+          def stop(service: str) -> bool:
+              status, deployment = latest(service)
+              if status in STOPPED or status == "SLEEPING":
+                  print(f"{service}: already not running ({status})")
+                  return True
+              started = time.time()
+              if not railway("down", "--project", PROJECT, "--environment", ENVIRONMENT, "--service", service, "--yes"):
+                  print(f"::error::{service}: railway down did not go through")
+                  return False
+              status = wait_for(service, STOPPED, set(), 240)
+              print(f"{service}: {deployment} -> {status} in {round(time.time() - started)} s")
+              return status in STOPPED
+
+
+          def start(service: str) -> bool:
+              status, deployment = latest(service)
+              if status in RUNNING or status == "SLEEPING":
+                  print(f"{service}: already running ({status})")
+                  return True
+              started = time.time()
+              if status not in COMING_UP:
+                  if not railway("redeploy", "--project", PROJECT, "--environment", ENVIRONMENT, "--service", service, "--yes"):
+                      print(f"::error::{service}: railway redeploy did not go through")
+                      return False
+              status = wait_for(service, RUNNING, {"FAILED", "CRASHED"}, 900)
+              _, now = latest(service)
+              print(f"{service}: {deployment} ({'same' if now == deployment else 'new ' + now}) -> {status} in {round(time.time() - started)} s")
+              return status in RUNNING
+
+
+          action, services = request()
+          print(f"action: {action}; services: {' '.join(services)}")
+          if not railway("link", "--project", PROJECT, "--environment", ENVIRONMENT, "--service", services[0], "--json", want_json=True):
+              print("::warning::railway link did not answer; going on with explicit project and environment")
+          ok = True
+          if action == "stop":
+              for service in reversed(services):
+                  ok = stop(service) and ok
+          elif action == "start":
+              for service in services:
+                  ok = start(service) and ok
+          print("\nstatus now")
+          for service in ALL:
+              status, deployment = latest(service)
+              print(f"  {service:<22} {status:<10} {deployment}")
+          if not ok:
+              sys.exit(1)
+          PY
