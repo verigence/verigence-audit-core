@@ -185,6 +185,22 @@ def main() -> int:
     for dealer, c in by_dealer.items():
         show(f"dealer {dealer}", c)
 
+    # The journeys behind each gap, by reference (no customer data), for the product owner's list.
+    gaps = {
+        "NO_GATE_PASS": [r for r in rows if not r["gate_pass"]],
+        "GATE_PASS_NO_DATE": [r for r in rows if r["gate_pass"] and not r["gate_pass_date"]],
+        "NO_LINE_ITEMS": [r for r in rows if r.get("line_items_from") in ("-", None)],
+        "INSURANCE_NOT_CALLED_OUT": [r for r in rows if r.get("insurance") in ("NO_POLICY_READ", "NOT_CONFIRMED")],
+        "ACCESSORIES_NOT_CALLED_OUT": [r for r in rows if r.get("accessories") == "NOT_CALLED_OUT"],
+        "UNREAD_PAGES": [r for r in rows if r["unread_pages"]],
+    }
+    for gap, members in gaps.items():
+        for r in members:
+            detail = {"INSURANCE_NOT_CALLED_OUT": f"{r.get('insurance')} insurance_doc={'insurance_cover' in r['documents']}",
+                      "ACCESSORIES_NOT_CALLED_OUT": f"accessory_invoice={'accessory_invoice' in r['documents']}",
+                      "NO_LINE_ITEMS": f"ndc={r['ndc']}",
+                      "UNREAD_PAGES": f"{r['unread_pages']} {r['unread_reasons']}"}.get(gap, "")
+            print(f"GAP {gap} {r['journey']} {r['dealer']} | {detail}")
     for name, data in (("deliveries.csv", rows), ("unread_pages.csv", pages)):
         if data:
             with open(OUT / name, "w", newline="") as fh:
