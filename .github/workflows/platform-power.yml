@@ -5,8 +5,10 @@ name: Platform power (stop / start the Railway services)
 # stop   removes each service's running deployment (railway down). The service, its
 #        settings, variables, domains and replica count stay as they are; only the
 #        containers go, so Railway stops charging for their memory and CPU.
-# start  redeploys that same deployment (railway redeploy): the image that was running,
-#        no new code. A service that is already running is left alone, so start can be
+# start  rolls the service back to the deployment that stop removed: the same image and
+#        the same variables, nothing rebuilt, no new code. (railway redeploy is not used:
+#        it builds again from the stored source, and on the trial of 12 Dec 2026 that
+#        build failed.) A service that is already running is left alone, so start can be
 #        run twice.
 # status only reports.
 #
@@ -69,6 +71,7 @@ jobs:
           [ -n "${RAILWAY_API_TOKEN:-}" ] || { echo '::error::RAILWAY_API_TOKEN is not configured.'; exit 1; }
           python3 - <<'PY'
           import json, os, subprocess, sys, time
+          import urllib.error, urllib.request
 
           PROJECT = os.environ["PLATFORM_PROJECT_ID"]
           ENVIRONMENT = os.environ["PLATFORM_ENVIRONMENT"]
@@ -117,17 +120,43 @@ jobs:
               return None
 
 
-          def latest(service: str) -> tuple[str, str]:
+          def deployments(service: str, limit: int = 15) -> list[dict] | None:
               rows = railway("deployment", "list", "--project", PROJECT, "--environment", ENVIRONMENT,
-                             "--service", service, "--limit", "1", "--json", want_json=True)
+                             "--service", service, "--limit", str(limit), "--json", want_json=True)
               if rows is None:
-                  return "UNKNOWN", ""
+                  return None
               if isinstance(rows, dict):
                   rows = rows.get("deployments") or rows.get("edges") or []
+              return [row.get("node", row) for row in rows]
+
+
+          def latest(service: str) -> tuple[str, str]:
+              rows = deployments(service, 1)
+              if rows is None:
+                  return "UNKNOWN", ""
               if not rows:
                   return "NONE", ""
-              row = rows[0].get("node", rows[0])
-              return str(row.get("status", "UNKNOWN")).upper(), str(row.get("id", ""))[:8]
+              return str(rows[0].get("status", "UNKNOWN")).upper(), str(rows[0].get("id", ""))[:8]
+
+
+          def graphql(query: str, variables: dict) -> dict | None:
+              body = json.dumps({"query": query, "variables": variables}).encode()
+              for attempt in range(1, 4):
+                  try:
+                      call = urllib.request.Request(
+                          "https://backboard.railway.com/graphql/v2", data=body, method="POST",
+                          headers={"Authorization": f"Bearer {os.environ['RAILWAY_API_TOKEN']}",
+                                   "Content-Type": "application/json", "User-Agent": "verigence-platform-power"})
+                      with urllib.request.urlopen(call, timeout=60) as answer:
+                          return json.loads(answer.read())
+                  except urllib.error.HTTPError as exc:
+                      # An answer was received: the call is not repeated (it may have run).
+                      print(f"  Railway API answered {exc.code}: {exc.read()[:300].decode(errors='replace')}")
+                      return None
+                  except (urllib.error.URLError, TimeoutError) as exc:
+                      print(f"  Railway API not reached (attempt {attempt}): {type(exc).__name__}")
+                      time.sleep(10 * attempt)
+              return None
 
 
           def wait_for(service: str, wanted: set[str], failed: set[str], seconds: int) -> str:
@@ -156,18 +185,29 @@ jobs:
 
 
           def start(service: str) -> bool:
-              status, deployment = latest(service)
+              rows = deployments(service)
+              if rows is None:
+                  print(f"::error::{service}: its deployments could not be read")
+                  return False
+              status = str(rows[0].get("status", "")).upper() if rows else "NONE"
               if status in RUNNING or status == "SLEEPING":
                   print(f"{service}: already running ({status})")
                   return True
               started = time.time()
               if status not in COMING_UP:
-                  if not railway("redeploy", "--project", PROJECT, "--environment", ENVIRONMENT, "--service", service, "--yes"):
-                      print(f"::error::{service}: railway redeploy did not go through")
+                  # The newest deployment that ran and was then removed: the one stop took down.
+                  target = next((row for row in rows if str(row.get("status", "")).upper() == "REMOVED"), None)
+                  if target is None:
+                      print(f"::error::{service}: no removed deployment to bring back")
                       return False
-              status = wait_for(service, RUNNING, {"FAILED", "CRASHED"}, 900)
-              _, now = latest(service)
-              print(f"{service}: {deployment} ({'same' if now == deployment else 'new ' + now}) -> {status} in {round(time.time() - started)} s")
+                  answer = graphql("mutation($id: String!) { deploymentRollback(id: $id) }", {"id": target["id"]})
+                  if not answer or answer.get("errors") or not (answer.get("data") or {}).get("deploymentRollback"):
+                      print(f"::error::{service}: the rollback was refused: {json.dumps((answer or {}).get('errors'))[:300]}")
+                      return False
+                  print(f"{service}: bringing back {str(target['id'])[:8]}")
+                  time.sleep(5)
+              status = wait_for(service, RUNNING, {"FAILED", "CRASHED"}, 600)
+              print(f"{service}: {latest(service)[1]} -> {status} in {round(time.time() - started)} s")
               return status in RUNNING
 
 
