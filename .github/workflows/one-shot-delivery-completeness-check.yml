@@ -1,0 +1,87 @@
+name: One-shot delivery completeness check (live, read-only)
+
+# 12 Dec 2026, product owner: every delivery dated by its gate pass; which document gives the line
+# items; insurance in-house or external and the accessories amount called out on every delivery;
+# no page left unread for blur or size. Read-only: counts in the log, per-journey CSVs and the
+# unread pages (undersized, not understood) as images in the run's artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      month:
+        description: "Delivery month (YYYY-MM)"
+        required: true
+        default: "2026-11"
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/one-shot-delivery-completeness-check.yml'
+      - 'tools/delivery_completeness_check.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-delivery-completeness-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install --quiet . pypdfium2
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Reach the live service's settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${RAILWAY_API_TOKEN:-}"
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          python - <<'PY'
+          import json, os
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          out = {}
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '')
+              for prefix in ('postgresql+asyncpg://', 'postgresql://', 'postgres://'):
+                  if value.startswith(prefix):
+                      value = 'postgresql+psycopg://' + value[len(prefix):]
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  out['DATABASE_URL'] = value
+                  break
+          for key, value in v.items():
+              if key.startswith(('AUDIT_CORE_P2_STORAGE_', 'AUDIT_CORE_PHOTO_STORAGE_')) and value:
+                  out[key] = value
+          if 'DATABASE_URL' not in out:
+              raise SystemExit("missing on the service: DATABASE_URL")
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              for key, value in out.items():
+                  print(f"::add-mask::{value}")
+                  env.write(f"{key}={value}\n")
+          PY
+      - name: Check every delivery of the month
+        env:
+          CHECK_MONTH: ${{ github.event_name == 'workflow_dispatch' && inputs.month || '2026-11' }}
+          CHECK_OUT: ${{ runner.temp }}/delivery-check
+        run: python tools/delivery_completeness_check.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivery-check
+          path: ${{ runner.temp }}/delivery-check
+          retention-days: 7
