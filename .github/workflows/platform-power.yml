@@ -30,6 +30,14 @@ on:
         description: "all, or names separated by spaces"
         type: string
         default: all
+  # GitHub runs a schedule only from the copy of this file on the default branch (main).
+  # Times are UTC. 19:17 = 00:47 IST (stop); 02:03 = 07:33 IST and 02:27 = 07:57 IST (start;
+  # the second start does nothing when the first worked). Off the hour on purpose: GitHub
+  # delays schedules that sit on :00.
+  schedule:
+    - cron: "17 19 * * *"
+    - cron: "3 2 * * *"
+    - cron: "27 2 * * *"
   # Trial runs from the working branch: the commit message is "power: <action> <services>".
   push:
     branches: [claude/platform-power]
