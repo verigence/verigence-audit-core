@@ -362,6 +362,12 @@ SCOPED_SQL = f"""
                -- Shown beside the bookings so they can be set against the DMS, whose booking
                -- dump lists every booking made in the month, delivered or not (2026-11-26).
                ({_in_period("bm.booking_date")} AND {_in_period("bm.delivery_date")}) AS converted_in_period,
+               -- The Deal Type (uc03_p2_journey_classification: the Team Lead's call, else the
+               -- rule): Inscope / Outscope counted among the period's deliveries (product
+               -- owner 2026-12-12: "in the Verigence tool we need to show count of inscope and
+               -- outscope").
+               (SELECT jc.deal_type FROM auditcore.journey_classifications jc
+                WHERE jc.tenant_id = j.tenant_id AND jc.journey_id = j.journey_id) AS deal_type,
                (fin.journey_id IS NOT NULL) AS is_closed,
                COALESCE(ot.pc_task, false) AS pc_task,
                COALESCE(ot.tl_task, false) AS tl_task,
@@ -451,7 +457,11 @@ COUNTS_SQL = "WITH " + SCOPED_SQL + """
       COUNT(*) FILTER (WHERE NOT s.is_closed AND s.stuck) AS stuck,
       COUNT(*) FILTER (WHERE s.booking_in_period) AS bookings_in_month,
       COUNT(*) FILTER (WHERE s.delivery_in_period) AS deliveries_in_month,
-      COUNT(*) FILTER (WHERE s.converted_in_period) AS converted_in_month
+      COUNT(*) FILTER (WHERE s.converted_in_period) AS converted_in_month,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type = 'INSCOPE') AS deliveries_inscope,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type = 'OUTSCOPE') AS deliveries_outscope,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type IN ('MR', 'LEASE', 'BULK')) AS deliveries_other_deal_type,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type IS NULL) AS deliveries_deal_type_not_set
     FROM scoped s
 """
 
@@ -467,7 +477,11 @@ BREAKDOWN_SQL = "WITH " + SCOPED_SQL + """
       COUNT(*) FILTER (WHERE NOT s.is_closed AND s.stuck) AS stuck,
       COUNT(*) FILTER (WHERE s.is_closed) AS closed,
       COUNT(*) FILTER (WHERE s.booking_in_period) AS bookings_in_month,
-      COUNT(*) FILTER (WHERE s.delivery_in_period) AS deliveries_in_month
+      COUNT(*) FILTER (WHERE s.delivery_in_period) AS deliveries_in_month,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type = 'INSCOPE') AS deliveries_inscope,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type = 'OUTSCOPE') AS deliveries_outscope,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type IN ('MR', 'LEASE', 'BULK')) AS deliveries_other_deal_type,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type IS NULL) AS deliveries_deal_type_not_set
     FROM scoped s
     GROUP BY {group_by}
     ORDER BY COUNT(*) FILTER (WHERE NOT s.is_closed AND (s.overdue OR s.high_risk)) DESC,
@@ -477,7 +491,9 @@ BREAKDOWN_SQL = "WITH " + SCOPED_SQL + """
 
 # The figures one breakdown row carries, in BREAKDOWN_SQL's order.
 BREAKDOWN_FIGURES = ("total", "open", "booking_open", "delivery_open", "needs_tl", "overdue",
-                     "high_risk", "stuck", "closed", "bookings_in_month", "deliveries_in_month")
+                     "high_risk", "stuck", "closed", "bookings_in_month", "deliveries_in_month",
+                     "deliveries_inscope", "deliveries_outscope", "deliveries_other_deal_type",
+                     "deliveries_deal_type_not_set")
 
 # The tab counts and the three breakdowns (per Dealership, Outlet and PC) from one read of
 # the scoped journeys (Neon cost review 2026-11-13): COUNTS_SQL and BREAKDOWN_SQL three times
@@ -509,6 +525,10 @@ COUNTS_WITH_BREAKDOWN_SQL = "WITH " + SCOPED_SQL + """
       COUNT(*) FILTER (WHERE s.booking_in_period) AS bookings_in_month,
       COUNT(*) FILTER (WHERE s.delivery_in_period) AS deliveries_in_month,
       COUNT(*) FILTER (WHERE s.converted_in_period) AS converted_in_month,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type = 'INSCOPE') AS deliveries_inscope,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type = 'OUTSCOPE') AS deliveries_outscope,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type IN ('MR', 'LEASE', 'BULK')) AS deliveries_other_deal_type,
+      COUNT(*) FILTER (WHERE s.delivery_in_period AND s.deal_type IS NULL) AS deliveries_deal_type_not_set,
       COUNT(*) FILTER (WHERE NOT s.is_closed AND (s.overdue OR s.high_risk)) AS attention
     FROM scoped s
     GROUP BY GROUPING SETS ((), (s.dealer_id), (s.outlet_id), (s.created_by_actor_id))
@@ -529,7 +549,9 @@ def split_counts_with_breakdown(rows: list[Any]) -> dict[str, Any]:
                 **{key: data[key] for key in (
                     "closed", "open", "booking_open", "delivery_open", "needs_action", "processing",
                     "with_tl", "needs_tl", "high_risk", "overdue", "stuck",
-                    "bookings_in_month", "deliveries_in_month", "converted_in_month")},
+                    "bookings_in_month", "deliveries_in_month", "converted_in_month",
+                    "deliveries_inscope", "deliveries_outscope", "deliveries_other_deal_type",
+                    "deliveries_deal_type_not_set")},
             })
             continue
         figures = {key: int(data[key] or 0) for key in BREAKDOWN_FIGURES}

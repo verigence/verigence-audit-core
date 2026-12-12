@@ -142,6 +142,17 @@ def test_calendar_month_by_booking_date_and_delivery_date(uc03_create_booking_se
     counts = client.get(f"{base}/journeys:counts", params={**september, "breakdown": "true"}).json()
     assert counts["counts"]["all"] == 3
     assert (counts["counts"]["bookings_in_month"], counts["counts"]["deliveries_in_month"]) == (2, 1)
+    # Inscope / Outscope among the month's deliveries (product owner 2026-12-12): no Deal Type yet.
+    assert (counts["counts"]["deliveries_inscope"], counts["counts"]["deliveries_outscope"],
+            counts["counts"]["deliveries_deal_type_not_set"]) == (0, 0, 1)
+    with setup["engine"].begin() as connection:
+        set_tenant_context(connection, setup["tenant_id"])
+        connection.execute(text("INSERT INTO auditcore.journey_classifications (tenant_id, journey_id, deal_type, customer_type) "
+                                "VALUES (:t, :j, 'OUTSCOPE', 'INDIVIDUAL')"), {"t": setup["tenant_id"], "j": delivery})
+    counts = client.get(f"{base}/journeys:counts", params={**september, "breakdown": "true"}).json()
+    assert (counts["counts"]["deliveries_inscope"], counts["counts"]["deliveries_outscope"],
+            counts["counts"]["deliveries_deal_type_not_set"]) == (0, 1, 0)
+    assert counts["byOutlet"][0]["deliveries_outscope"] == 1
     assert counts["byOutlet"][0]["bookings_in_month"] == 2
     # Without the basis the month is still the month the journey was started.
     assert ids_of(month="2026-09") == set()
