@@ -88,6 +88,46 @@ def test_the_vin_is_the_one_the_sale_documents_agree_on() -> None:
     assert rule.agreed_vin([], today=TODAY) is None
 
 
+def test_an_i_o_or_q_read_in_a_vin_is_the_1_or_0_it_stands_for() -> None:
+    """A VIN never holds I, O or Q (live 2026-12-12: UTK-SW-261111-005's papers read
+    MAIXL2TVXT5J30542 beside MA1XL2TVXT5J30542, so they did not agree)."""
+    assert rule.clean_vin("MAIXL2TVXT5J30542") == "MA1XL2TVXT5J30542"
+    assert rule.clean_vin("MA1NA2XZXT6JO5846") == "MA1NA2XZXT6J05846"
+    assert rule.agreed_vin([
+        ("customer_invoice_dms", "d1", "MAINA2XZXT6J65846"), ("insurance_cover", "d2", "MA1NA2XZXT6J65846"),
+    ], today=TODAY) == "MA1NA2XZXT6J65846"
+
+
+def test_the_month_of_manufacture_the_papers_agree_on_without_one_vin() -> None:
+    """Live 2026-12-12: 19 November deliveries had no Deal Type."""
+    # Only the short chassis number was read (ADI-BM-261120-012): its 1st and 3rd letters.
+    assert rule.agreed_manufacture_month([("customer_invoice_dms", "d1", "T6J66891")], today=TODAY) == date(2026, 9, 1)
+    # Two VINs a character apart, both of October 2026, and the short number (UTK-PP-261106-002).
+    assert rule.agreed_manufacture_month([
+        ("customer_invoice_dms", "d1", "MA1RE2TTKT5X43171"), ("insurance_cover", "d2", "MA1RE2TTKT5K43171"),
+        ("gate_pass", "d3", "T5K43171 (MA1RE2TTKT5K43171)"),
+    ], today=TODAY) == date(2026, 10, 1)
+    # A paper of another make is not read for the month; its own short number is.
+    assert rule.agreed_manufacture_month([
+        ("customer_invoice_dms", "d1", "MA3NADC20T6K69712"), ("gate_pass", "d2", "T6K69712"),
+    ], today=TODAY) == date(2026, 10, 1)
+    # Two papers, two months, one each: they do not agree.
+    assert rule.agreed_manufacture_month([
+        ("customer_invoice_dms", "d1", "MA1TJ2YGTT6K58960"), ("rto_challan", "d2", "MA1NA2XZXT6J62880"),
+    ], today=TODAY) is None
+    # Two papers on one month against one on another: the two.
+    assert rule.agreed_manufacture_month([
+        ("customer_invoice_dms", "d1", "MA1TJ2YDT6K62891"), ("insurance_cover", "d2", "T6K62891"),
+        ("rto_challan", "d3", "MA1TJ2YDT6NK82891"),
+    ], today=TODAY) == date(2026, 10, 1)
+    # The plant digit misread (UTK-SW-261111-005: "TSJ30542" for T5J30542) leaves the month.
+    assert rule.agreed_manufacture_month([("gate_pass", "d1", "TSJ30542")], today=TODAY) == date(2026, 9, 1)
+    # A month after today, a number that is not a chassis number, nothing: no month.
+    assert rule.agreed_manufacture_month([("gate_pass", "d1", "T6M66891")], today=TODAY) is None
+    assert rule.agreed_manufacture_month([("gate_pass", "d1", "12345678")], today=TODAY) is None
+    assert rule.agreed_manufacture_month([], today=TODAY) is None
+
+
 # ── Deal Type ────────────────────────────────────────────────────────────────
 
 def _deal(**overrides):
@@ -214,6 +254,22 @@ def test_stored_copy_follows_the_vin_and_the_documents(engine) -> None:
     assert row["vin_pending"] is False
     # Booked today (the upload day stands in for a missing booking date): after 1 Sep 2026.
     assert row["deal_type"] == "INSCOPE"
+
+
+def test_a_short_chassis_number_alone_dates_the_vehicle(engine) -> None:
+    """Live 2026-12-12 (ADI-BM-261120-012): the invoice printed only "T6J66891"; the Deal
+    Type waited for a VIN though the number names its year and month."""
+    journey = create_p2_journey(engine, prefix="cls")
+    today = _run(journey, lambda c, **_: c.execute(
+        text("SELECT CAST(now() AT TIME ZONE 'Asia/Kolkata' AS date)")).scalar_one())
+    year_code = {v: k for k, v in rule._YEAR_CODES.items()}[today.year]
+    month_code = {v: k for k, v in rule._MONTH_CODES.items()}[today.month]
+    add_ready_document(journey, "customer_invoice_dms", chassis_number=f"{year_code}6{month_code}66891")
+    _run(journey, rule.refresh)
+    row = _stored(journey)
+    assert (row["deal_type"], row["vin_pending"]) == ("INSCOPE", False)
+    assert row["vin_manufacture_month"] == date(today.year, today.month, 1)
+    assert row["vin_used"] == f"{year_code}6{month_code}66891"
 
 
 def test_team_lead_is_asked_in_delivery_and_their_answer_wins(engine) -> None:
