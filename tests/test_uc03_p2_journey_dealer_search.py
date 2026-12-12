@@ -251,21 +251,24 @@ def _booking_and_delivery_dates(setup, ids):
                  "'2026-10-03T10:00:00+05:30', now(), 1) ON CONFLICT DO NOTHING"),
             {"t": tenant_id, "j": booking_complete})
         # A delivery in Verigence carries its vehicle's VIN (product owner 2026-11-21): the gate
-        # pass of booking_complete's delivery and of _seed's closed (delivered) journey.
-        for journey_id, vin in ((booking_complete, "MA1TEST0000000001"), (ids[3], "MA1TEST0000000002")):
+        # pass of booking_complete's delivery and of _seed's closed (delivered) journey, and the
+        # invoice of delivery's (it has no gate pass: dated by its delivery record).
+        for journey_id, vin, paper in ((booking_complete, "MA1TEST0000000001", "gate_pass"),
+                                       (ids[3], "MA1TEST0000000002", "gate_pass"),
+                                       (delivery, "MA1TEST0000000003", "customer_invoice_dms")):
             customer = connection.execute(
                 text("SELECT customer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
                 {"t": tenant_id, "j": journey_id}).scalar_one()
             document = uuid4()
             connection.execute(text("""INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id,
                     di_document_id, document_type_key, evidence_purpose, process_area, association_status)
-                    VALUES (:t, :j, :c, :s, :d, 'gate_pass', 'JOURNEY_DOCUMENT', 'DELIVERY', 'ACTIVE')"""),
-                               {"t": tenant_id, "j": journey_id, "c": customer, "s": uuid4(), "d": document})
+                    VALUES (:t, :j, :c, :s, :d, :p, 'JOURNEY_DOCUMENT', 'DELIVERY', 'ACTIVE')"""),
+                               {"t": tenant_id, "j": journey_id, "c": customer, "s": uuid4(), "d": document, "p": paper})
             connection.execute(text("""INSERT INTO auditcore.journey_document_extracted_fields (tenant_id, journey_id,
                     di_document_id, source_fact_version, field_key, stage_code, source_document_type_key,
                     extracted_value, effective_value)
-                    VALUES (:t, :j, :d, 1, 'chassis_number', 'DELIVERY', 'gate_pass', CAST(:v AS jsonb), CAST(:v AS jsonb))"""),
-                               {"t": tenant_id, "j": journey_id, "d": document, "v": json.dumps(vin)})
+                    VALUES (:t, :j, :d, 1, 'chassis_number', 'DELIVERY', :p, CAST(:v AS jsonb), CAST(:v AS jsonb))"""),
+                               {"t": tenant_id, "j": journey_id, "d": document, "v": json.dumps(vin), "p": paper})
     return booking, booking_complete, delivery
 
 
@@ -310,11 +313,12 @@ def test_bookings_only_and_deliveries_only_agree_with_the_month_figures(uc03_cre
     assert listed(kind="something") == set(ids)
 
 
-def test_a_delivery_is_dated_by_the_dms_then_the_ndc_not_by_the_day_it_was_uploaded(uc03_create_booking_setup):  # noqa: F811
+def test_a_delivery_is_dated_by_its_gate_pass_then_the_dms_then_the_ndc(uc03_create_booking_setup):  # noqa: F811
     """11 Dec 2026, live: RAKESH KUMAR DASH, gate pass and NDC of 9 Nov, his gate pass page not
-    read, was listed as a December delivery -- the day his delivery file was uploaded. The list
-    takes the delivery date by the DMS comparison's rule: the DMS dump, the gate pass, the NDC,
-    the recorded delivery, the latest receipt, and only then the day the delivery started."""
+    read, was listed as a December delivery -- the day his delivery file was uploaded. 12 Dec,
+    product owner: "All the deliveries in the system should have date mapped with Gate pass".
+    The date: the gate pass, the DMS dump, the NDC, the recorded delivery, the latest receipt,
+    and only then the day the delivery started."""
     setup = uc03_create_booking_setup
     client, base, ids = _seed(setup)
     _booking, booking_complete, _delivery = _booking_and_delivery_dates(setup, ids)
@@ -356,9 +360,22 @@ def test_a_delivery_is_dated_by_the_dms_then_the_ndc_not_by_the_day_it_was_uploa
                 dealer_id, journey_id, event_date, outcome)
                 VALUES (:t, :u, 1, 'DELIVERY', :d, :j, '2026-10-02', 'MATCHED')"""),
                            {"t": tenant_id, "u": dump, "d": dealer, "j": booking_complete})
-    # The DMS is the source of truth (product owner 2026-11-19): an October delivery.
+    # The DMS dump before the NDC: an October delivery.
     assert booking_complete in listed(month="2026-10")
     assert booking_complete not in listed(month="2026-09")
+    with setup["engine"].begin() as connection:
+        set_tenant_context(connection, tenant_id)
+        gate_pass = connection.execute(text(
+            "SELECT di_document_id FROM auditcore.evidence WHERE tenant_id=:t AND journey_id=:j "
+            "AND document_type_key='gate_pass'"), {"t": tenant_id, "j": booking_complete}).scalar_one()
+        connection.execute(text("""INSERT INTO auditcore.journey_document_extracted_fields (tenant_id, journey_id,
+                di_document_id, source_fact_version, field_key, stage_code, source_document_type_key,
+                extracted_value, effective_value)
+                VALUES (:t, :j, :d, 1, 'delivery_date', 'DELIVERY', 'gate_pass', '"2026-09-30"', '"2026-09-30"')"""),
+                           {"t": tenant_id, "j": booking_complete, "d": gate_pass})
+    # The gate pass's own date before everything: a September delivery.
+    assert booking_complete in listed(month="2026-09")
+    assert booking_complete not in listed(month="2026-10")
 
 
 def test_search_suggestions_use_the_list_scope_and_matching(uc03_create_booking_setup):  # noqa: F811

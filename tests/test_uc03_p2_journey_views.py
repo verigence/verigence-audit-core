@@ -114,6 +114,21 @@ def test_calendar_month_by_booking_date_and_delivery_date(uc03_create_booking_se
             text("INSERT INTO auditcore.deliveries (tenant_id, journey_id, booking_id, actual_delivered_at, "
                  "status_source) VALUES (:t, :j, :b, '2026-09-25T10:00:00+05:30', 'EVIDENCE')"),
             {"t": setup["tenant_id"], "j": delivery, "b": booking_id})
+        # A delivery carries its vehicle's VIN (product owner 2026-11-21): on its invoice.
+        customer = connection.execute(
+            text("SELECT customer_id FROM auditcore.journeys WHERE tenant_id=:t AND journey_id=:j"),
+            {"t": setup["tenant_id"], "j": delivery}).scalar_one()
+        invoice = uuid4()
+        connection.execute(text("""INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id,
+                di_document_id, document_type_key, evidence_purpose, process_area, association_status)
+                VALUES (:t, :j, :c, :s, :d, 'customer_invoice_dms', 'JOURNEY_DOCUMENT', 'DELIVERY', 'ACTIVE')"""),
+                           {"t": setup["tenant_id"], "j": delivery, "c": customer, "s": uuid4(), "d": invoice})
+        connection.execute(text("""INSERT INTO auditcore.journey_document_extracted_fields (tenant_id, journey_id,
+                di_document_id, source_fact_version, field_key, stage_code, source_document_type_key,
+                extracted_value, effective_value)
+                VALUES (:t, :j, :d, 1, 'chassis_number', 'DELIVERY', 'customer_invoice_dms',
+                        '"MA1TEST0000000009"', '"MA1TEST0000000009"')"""),
+                           {"t": setup["tenant_id"], "j": delivery, "d": invoice})
 
     def ids_of(**params):
         response = client.get(f"{base}/journeys", params={"view": "all", **params})

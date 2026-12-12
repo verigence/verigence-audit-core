@@ -31,16 +31,13 @@ its delivery date falls in it (India time):
   booking date   auditcore.bookings.booking_date; a date before the programme's
                  date floor is a misread and, like a missing one, gives way to
                  the day the journey was started
-  delivery date  the one delivery rule of the DMS comparison (uc03_p2_delivery_dates,
-                 2026-12-11): the date the dealership's DMS delivery dump gives the
-                 journey (product owner 2026-11-19: the DMS is the source of truth),
-                 else the gate pass's delivery date, else the delivery date the NDC
-                 prints, else the recorded delivery date, else the latest payment
-                 receipt; the day the delivery was started only when none of these is
-                 on file; none while the journey is at booking. (Until 11 Dec the NDC,
-                 the DMS and the receipt were not looked at: RAKESH KUMAR DASH, gate
-                 pass and NDC of 9 Nov, the gate pass page not read, was shown on
-                 1 Dec, the day his delivery file was uploaded.)
+  delivery date  only for a delivery (its vehicle's VIN / chassis on file, product owner
+                 2026-11-21): the gate pass's delivery date (2026-12-12: "All the
+                 deliveries in the system should have date mapped with Gate pass"),
+                 else the DMS delivery dump's, else the NDC's, else the recorded
+                 delivery date, else the latest payment receipt, else the day the
+                 delivery was started. One rule for the list, its counts and
+                 Analytics (DELIVERY_DATE_SQL, uc03_p2_delivery_facts).
 
 A journey is a booking until it is a delivery, and from then it is a delivery
 only (product owner 2026-11-26: "if booking has been converted to delivery then
@@ -154,65 +151,72 @@ _JOURNEY_FROM_SQL = """auditcore.journeys j
         LEFT JOIN auditcore.journey_products jp ON jp.tenant_id=j.tenant_id AND jp.journey_id=j.journey_id"""
 
 
-def _business_dates_lateral(condition: str) -> str:
-    """``bm.booking_date`` / ``bm.delivery_date`` of journey ``j`` (see the module
-    docstring), worked out only when ``condition`` holds; null otherwise."""
-    return f"""LEFT JOIN LATERAL (
-            SELECT COALESCE(
-                     CASE WHEN bk.booking_date >= CAST(:date_floor AS date) THEN bk.booking_date END,
-                     CAST(j.created_at_utc AT TIME ZONE :timezone AS date)) AS booking_date,
-                   COALESCE(
-                     (SELECT r.event_date
-                      FROM auditcore.p2_dms_dump_rows r
-                      JOIN auditcore.p2_dms_dumps u ON u.tenant_id = r.tenant_id AND u.dump_id = r.dump_id
-                      WHERE r.tenant_id = j.tenant_id AND r.journey_id = j.journey_id AND r.dump_kind = 'DELIVERY'
-                        AND u.status = 'ACTIVE' AND r.event_date IS NOT NULL
-                        AND r.outcome NOT IN ('OUT_OF_PERIOD', 'EXCLUDED', 'DUPLICATE')
-                        AND r.event_date >= CAST(:date_floor AS date)
-                      ORDER BY u.business_date DESC, u.uploaded_at_utc DESC, r.row_no DESC LIMIT 1),
-                     (SELECT CAST(btrim(f.effective_value::text, '"') AS date)
+def _delivery_candidate(source: str, day_sql: str) -> str:
+    """``SOURCE:yyyy-mm-dd`` when ``day_sql`` gives a usable day (on or after the programme's floor,
+    not after today), else null; COALESCE takes the first, and only works out the next when it must."""
+    return (f"(SELECT '{source}:' || CAST(dd AS text) FROM (SELECT ({day_sql}) AS dd) c "
+            "WHERE dd BETWEEN CAST(:date_floor AS date) AND CAST(now() AT TIME ZONE :timezone AS date))")
+
+
+def _statement_date(document_type: str, *, latest_linked: bool) -> str:
+    pick = ("ORDER BY e.linked_at_utc DESC LIMIT 1" if latest_linked else "")
+    value = "CAST(btrim(f.effective_value::text, '\"') AS date)"
+    return f"""SELECT {value if latest_linked else f"max({value})"}
                       FROM auditcore.evidence e
                       JOIN auditcore.journey_document_extracted_fields f
                         ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id
                        AND f.di_document_id = e.di_document_id
                       WHERE e.tenant_id = j.tenant_id AND e.journey_id = j.journey_id
-                        AND e.association_status = 'ACTIVE' AND e.document_type_key = 'gate_pass'
+                        AND e.association_status = 'ACTIVE' AND e.document_type_key = '{document_type}'
                         AND f.field_key = 'delivery_date'
                         AND btrim(f.effective_value::text, '"') ~ '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$'
-                        AND CAST(btrim(f.effective_value::text, '"') AS date) >= CAST(:date_floor AS date)
-                      ORDER BY e.linked_at_utc DESC LIMIT 1),
-                     CASE WHEN {_DELIVERED_J} THEN COALESCE(
-                       (SELECT max(CAST(btrim(f.effective_value::text, '"') AS date))
-                        FROM auditcore.evidence e
-                        JOIN auditcore.journey_document_extracted_fields f
-                          ON f.tenant_id = e.tenant_id AND f.journey_id = e.journey_id
-                         AND f.di_document_id = e.di_document_id
-                        WHERE e.tenant_id = j.tenant_id AND e.journey_id = j.journey_id
-                          AND e.association_status = 'ACTIVE' AND e.document_type_key = 'customer_ledger'
-                          AND f.field_key = 'delivery_date'
-                          AND btrim(f.effective_value::text, '"') ~ '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$'
-                          AND CAST(btrim(f.effective_value::text, '"') AS date)
-                              BETWEEN CAST(:date_floor AS date) AND CAST(now() AT TIME ZONE :timezone AS date)),
-                       CASE WHEN CAST(dl.actual_delivered_at AS date) >= CAST(:date_floor AS date)
-                            THEN CAST(dl.actual_delivered_at AS date) END,
-                       (SELECT max(COALESCE(p.receipt_date, p.payment_reference_date))
-                        FROM auditcore.payments p
-                        JOIN auditcore.evidence e
-                          ON e.tenant_id = p.tenant_id AND e.journey_id = p.journey_id
-                         AND e.di_document_id = p.source_di_document_id AND e.association_status = 'ACTIVE'
-                        WHERE p.tenant_id = j.tenant_id AND p.journey_id = j.journey_id
-                          AND p.status_source = 'EVIDENCE' AND p.amount > 0
-                          AND COALESCE(p.receipt_date, p.payment_reference_date)
-                              BETWEEN CAST(:date_floor AS date) AND CAST(now() AT TIME ZONE :timezone AS date)),
-                       CAST(COALESCE(dst.first_started_at_utc, j.created_at_utc) AT TIME ZONE :timezone AS date))
-                     ELSE CASE WHEN CAST(dl.actual_delivered_at AS date) >= CAST(:date_floor AS date)
-                               THEN CAST(dl.actual_delivered_at AS date) END
-                     END) AS delivery_date
+                        AND {value} BETWEEN CAST(:date_floor AS date) AND CAST(now() AT TIME ZONE :timezone AS date)
+                      {pick}"""
+
+
+# The one delivery date (product owner 2026-12-12: "All the deliveries in the system should have date
+# mapped with Gate pass"; 2026-11-21: a delivery only with its VIN / chassis on file; 2026-11-27: the
+# same rule on every screen and report -- the Journey list, its counts and Analytics,
+# uc03_p2_delivery_facts). ``SOURCE:yyyy-mm-dd`` of journey ``j``, null when it is not a delivery.
+DELIVERY_DATE_SQL = f"""CASE WHEN {_DELIVERED_J} THEN COALESCE(
+                   {_delivery_candidate("GATE_PASS", _statement_date("gate_pass", latest_linked=True))},
+                   {_delivery_candidate("DMS", """SELECT r.event_date
+                      FROM auditcore.p2_dms_dump_rows r
+                      JOIN auditcore.p2_dms_dumps u ON u.tenant_id = r.tenant_id AND u.dump_id = r.dump_id
+                      WHERE r.tenant_id = j.tenant_id AND r.journey_id = j.journey_id AND r.dump_kind = 'DELIVERY'
+                        AND u.status = 'ACTIVE' AND r.event_date IS NOT NULL
+                        AND r.outcome NOT IN ('OUT_OF_PERIOD', 'EXCLUDED', 'DUPLICATE')
+                      ORDER BY u.business_date DESC, u.uploaded_at_utc DESC, r.row_no DESC LIMIT 1""")},
+                   {_delivery_candidate("NDC", _statement_date("customer_ledger", latest_linked=False))},
+                   {_delivery_candidate("RECORDED", """SELECT max(CAST(x.actual_delivered_at AS date))
+                      FROM auditcore.deliveries x WHERE x.tenant_id = j.tenant_id AND x.journey_id = j.journey_id""")},
+                   {_delivery_candidate("RECEIPT", """SELECT max(COALESCE(p.receipt_date, p.payment_reference_date))
+                      FROM auditcore.payments p
+                      JOIN auditcore.evidence e
+                        ON e.tenant_id = p.tenant_id AND e.journey_id = p.journey_id
+                       AND e.di_document_id = p.source_di_document_id AND e.association_status = 'ACTIVE'
+                      WHERE p.tenant_id = j.tenant_id AND p.journey_id = j.journey_id
+                        AND p.status_source = 'EVIDENCE' AND p.amount > 0
+                        AND COALESCE(p.receipt_date, p.payment_reference_date)
+                            BETWEEN CAST(:date_floor AS date) AND CAST(now() AT TIME ZONE :timezone AS date)""")},
+                   'STARTED:' || CAST(CAST(COALESCE(
+                      (SELECT min(s.first_started_at_utc) FROM auditcore.journey_stage_states s
+                       WHERE s.tenant_id = j.tenant_id AND s.journey_id = j.journey_id AND s.stage_code = 'DELIVERY'),
+                      j.created_at_utc) AT TIME ZONE :timezone AS date) AS text)) END"""
+
+
+def _business_dates_lateral(condition: str) -> str:
+    """``bm.booking_date`` / ``bm.delivery_date`` / ``bm.delivery_source`` of journey ``j`` (see the
+    module docstring), worked out only when ``condition`` holds; null otherwise."""
+    return f"""LEFT JOIN LATERAL (
+            SELECT COALESCE(
+                     CASE WHEN bk.booking_date >= CAST(:date_floor AS date) THEN bk.booking_date END,
+                     CAST(j.created_at_utc AT TIME ZONE :timezone AS date)) AS booking_date,
+                   CAST(split_part(dv.picked, ':', 2) AS date) AS delivery_date,
+                   NULLIF(split_part(dv.picked, ':', 1), '') AS delivery_source
             FROM (SELECT 1) one
             LEFT JOIN auditcore.bookings bk ON bk.tenant_id = j.tenant_id AND bk.journey_id = j.journey_id
-            LEFT JOIN auditcore.deliveries dl ON dl.tenant_id = j.tenant_id AND dl.journey_id = j.journey_id
-            LEFT JOIN auditcore.journey_stage_states dst
-              ON dst.tenant_id = j.tenant_id AND dst.journey_id = j.journey_id AND dst.stage_code = 'DELIVERY'
+            LEFT JOIN LATERAL (SELECT {DELIVERY_DATE_SQL} AS picked) dv ON true
             WHERE {condition}
             LIMIT 1
         ) bm ON true"""
