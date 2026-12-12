@@ -82,10 +82,30 @@ _MONTH_CODES = {code: i + 1 for i, code in enumerate("ABCDEFGHJKLM")}
 _VIN = re.compile(r"^[A-Z0-9]{17}$")
 
 
+# A VIN never holds I, O or Q (ISO 3779): read in one, they are a 1 or a 0 misread
+# (live 2026-12-12: "MAIXL2TVXT5J30542" and "MAINA2XZXT6J65846" beside papers that print
+# MA1..., so the papers did not agree and the Deal Type waited).
+_NOT_IN_A_VIN = str.maketrans({"I": "1", "O": "0", "Q": "0"})
+
+
 def clean_vin(value: Any) -> str | None:
-    """A 17-character VIN as printed, without spaces or separators; else None."""
-    vin = re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+    """A 17-character VIN as printed, without spaces or separators, an I / O / Q read
+    in it taken as the 1 / 0 it is; else None."""
+    vin = re.sub(r"[^A-Z0-9]", "", str(value or "").upper()).translate(_NOT_IN_A_VIN)
     return vin if _VIN.match(vin) else None
+
+
+# A Mahindra short chassis number is the VIN's last eight characters: the model-year letter,
+# the plant, the month letter, then five digits ("T6J66891": 2026, September).
+_SHORT_CHASSIS = re.compile(r"^[A-Z][A-Z0-9][A-Z][0-9]{5}$")
+
+
+def _made_in(year_code: str, month_code: str, *, today: date | None) -> date | None:
+    year, month = _YEAR_CODES.get(year_code), _MONTH_CODES.get(month_code)
+    if year is None or month is None:
+        return None
+    made = date(year, month, 1)
+    return None if today is not None and made > today else made
 
 
 def vin_manufacture_month(value: Any, *, today: date | None = None) -> date | None:
@@ -95,11 +115,42 @@ def vin_manufacture_month(value: Any, *, today: date | None = None) -> date | No
     vin = clean_vin(value)
     if vin is None or not vin.startswith("MA1"):
         return None
-    year, month = _YEAR_CODES.get(vin[9]), _MONTH_CODES.get(vin[11])
-    if year is None or month is None:
+    return _made_in(vin[9], vin[11], today=today)
+
+
+def agreed_manufacture_month(readings: list[tuple[str, str, Any]], *, today: date | None = None) -> date | None:
+    """The month of manufacture the sale's papers agree on when they do not agree on one
+    full VIN: each paper's reading gives it, a Mahindra VIN by its 10th and 12th characters
+    and a short chassis number by its 1st and 3rd. The month most papers give, when at least
+    two give it and no other month has as many, or the only month given.
+
+    Live 2026-12-12, 19 November deliveries had no Deal Type: on 5 only the short chassis
+    number was read ("T6J66891"), on 8 the papers' VINs differed by a misread character, yet
+    named the same month (UTK-PP-261106-002: ...KT5X43171 and ...KT5K43171, both 2026 5 K).
+    ``readings`` are those of ``agreed_vin``: the old vehicle's papers are not among them."""
+    support: dict[date, set[str]] = {}
+    for _document_type, document_id, value in readings:
+        made: set[date] = set()
+        # Each run of letters and digits: "T5K43171 (MA1RE2TTKT5K43171)" is two readings.
+        for part in re.findall(r"[A-Z0-9]+", str(value or "").upper()):
+            part = part.translate(_NOT_IN_A_VIN)
+            if len(part) == 17:
+                month = vin_manufacture_month(part, today=today)
+            elif _SHORT_CHASSIS.match(part):
+                month = _made_in(part[0], part[2], today=today)
+            else:
+                month = None
+            if month is not None:
+                made.add(month)
+        for month in made:
+            support.setdefault(month, set()).add(str(document_id))
+    if not support:
         return None
-    made = date(year, month, 1)
-    return None if today is not None and made > today else made
+    ranked = sorted(support.items(), key=lambda item: len(item[1]), reverse=True)
+    if len(ranked) == 1:
+        return ranked[0][0]
+    best, runner_up = ranked[0], ranked[1]
+    return best[0] if len(best[1]) >= 2 and len(best[1]) > len(runner_up[1]) else None
 
 
 # ── Deal Type ────────────────────────────────────────────────────────────────
@@ -154,16 +205,21 @@ _OLD_VEHICLE_DOCUMENT_TYPES = ("vehicle_rc", "valuation_report", "transfer_lette
                                "scrappage_certificate_of_deposit")
 
 
+def _entered_vin(connection: Connection, params: dict[str, Any]) -> str | None:
+    return next((v for v in (clean_vin(x) for x in connection.execute(
+        text(_ENTERED_VIN_SQL), params).scalars().all()) if v is not None), None)
+
+
+def _sale_vin_readings(connection: Connection, params: dict[str, Any]) -> list[tuple[str, str, Any]]:
+    return [(r["document_type_key"], r["di_document_id"], r["value"]) for r in connection.execute(
+        text(_DOCUMENT_VIN_SQL), {**params, "types": list(_SALE_DOCUMENT_TYPES)}).mappings().all()]
+
+
 def journey_vin(connection: Connection, *, tenant_id: str, journey_id: UUID, today: date | None = None) -> str | None:
     """The Journey's VIN: the one a person entered, else the one most of the sale's own
     documents agree on (``agreed_vin``). None when neither gives a 17-character VIN."""
     params = {"t": tenant_id, "j": journey_id}
-    entered = next((v for v in (clean_vin(x) for x in connection.execute(
-        text(_ENTERED_VIN_SQL), params).scalars().all()) if v is not None), None)
-    return entered or agreed_vin(
-        [(r["document_type_key"], r["di_document_id"], r["value"]) for r in connection.execute(
-            text(_DOCUMENT_VIN_SQL), {**params, "types": list(_SALE_DOCUMENT_TYPES)}).mappings().all()],
-        today=today)
+    return _entered_vin(connection, params) or agreed_vin(_sale_vin_readings(connection, params), today=today)
 
 
 def correct_vehicle_record(connection: Connection, *, tenant_id: str, journey_id: UUID,
@@ -337,7 +393,16 @@ def _vehicle_age_inputs(connection: Connection, *, tenant_id: str, journey_id: U
     from audit_core.uc03_p2_dates import programme_date_floor
 
     params = {"t": tenant_id, "j": journey_id}
-    vin = journey_vin(connection, tenant_id=tenant_id, journey_id=journey_id, today=today)
+    entered = _entered_vin(connection, params)
+    readings = [] if entered else _sale_vin_readings(connection, params)
+    vin = entered or agreed_vin(readings, today=today)
+    made = vin_manufacture_month(vin, today=today)
+    if made is None and not entered:
+        # No one VIN the papers agree on, or a short chassis number only: the month they
+        # agree on still dates the vehicle (2026-12-12).
+        made = agreed_manufacture_month(readings, today=today)
+        if made is not None and vin is None:
+            vin = _reading_naming(readings, made, today=today)
     floor = programme_date_floor()
     reference: tuple[date | None, str | None] = (None, None)
     for kind, sql in (("invoice", _INVOICE_DATE_SQL), ("delivery", _DELIVERY_DATE_SQL)):
@@ -348,8 +413,22 @@ def _vehicle_age_inputs(connection: Connection, *, tenant_id: str, journey_id: U
             break
     if reference[0] is None and booking_date is not None:
         reference = (booking_date, "booking")
-    return {"vin": vin, "manufacture_month": vin_manufacture_month(vin, today=today),
+    return {"vin": vin, "manufacture_month": made,
             "reference_date": reference[0], "reference_kind": reference[1]}
+
+
+def _reading_naming(readings: list[tuple[str, str, Any]], made: date, *, today: date | None) -> str | None:
+    """The reading that dates the vehicle to ``made``, for the Deal Type's basis: a full VIN
+    first (the invoice's), else a short chassis number."""
+    found: list[tuple[int, str]] = []
+    for document_type, _document_id, value in readings:
+        for part in re.findall(r"[A-Z0-9]+", str(value or "").upper()):
+            part = part.translate(_NOT_IN_A_VIN)
+            if len(part) == 17 and vin_manufacture_month(part, today=today) == made:
+                found.append((0 if document_type in _INVOICE_TYPES else 1, part))
+            elif _SHORT_CHASSIS.match(part) and _made_in(part[0], part[2], today=today) == made:
+                found.append((2, part))
+    return min(found)[1] if found else None
 
 
 # ── Customer Type ────────────────────────────────────────────────────────────
