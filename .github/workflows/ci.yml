@@ -237,13 +237,54 @@ jobs:
             exit "$status"
           fi
 
-  deploy-dev:
-    name: Deploy tested Audit Core SHA to Railway DEV
+  # 12 Dec 2026: two merges a minute apart each ran CI, and the older one's deploy ran
+  # after the newer one's (the deploy queue keeps them one at a time, not in order).
+  # Live was left on the older code for both Audit Core and the P2 worker, and a one-shot
+  # run on it used rules that were already replaced. A commit now deploys only when no
+  # newer deployable commit is on dev: that newer commit's own CI run deploys it.
+  newest-on-dev:
+    name: Deploy only the newest commit on dev
     needs: quality
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/dev' &&
       needs.quality.result == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/dev; then
+            echo "::warning title=deploy order::$GITHUB_SHA is not on dev any more; deploying it as tested"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Commits GitHub runs no CI for (the bot's baseline records) deploy nothing.
+          newer="$(git log --format='%h %s' "$GITHUB_SHA"..origin/dev \
+            | grep -viE '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]' || true)"
+          if [[ -n "$newer" ]]; then
+            echo "::notice title=deploy skipped::a newer commit on dev deploys instead: ${newer%%$'\n'*}"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-dev:
+    name: Deploy tested Audit Core SHA to Railway DEV
+    needs: [quality, newest-on-dev]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/dev' &&
+      needs.quality.result == 'success' &&
+      needs.newest-on-dev.outputs.deploy == 'true'
     uses: ./.github/workflows/audit-core-dev-deploy.yml
     secrets: inherit
 
