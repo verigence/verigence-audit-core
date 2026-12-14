@@ -8,7 +8,7 @@ on:
     branches: [claude/shivnath-observation-check]
     paths:
       - '.github/workflows/one-shot-shivnath-observation-check.yml'
-      - 'tools/shivnath_observation_check.py'
+      - 'tools/shivnath_observation_check*.py'
 
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
           echo "::add-mask::$url"
           echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
       - name: Read
-        run: python tools/shivnath_observation_check.py
+        run: python tools/shivnath_observation_check2.py
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
