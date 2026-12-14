@@ -19,10 +19,15 @@ ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 GB = 1024 ** 3
 
 
+GENERIC = {"dealers", "hr", "attendance", "claims", "employee", "exports", "journeys", "database-backups",
+           "daily-gate-passes", "oem-masters", "uploads", "pages", "originals", "documents", "archive", "tmp"}
+
+
 def shape(key: str) -> str:
-    """The first two folders of a key with every id replaced, so no Project id is printed."""
+    """The first three folders of a key. Only generic folder words are printed; ids and every
+    other name (a dealership, an outlet, a person) are replaced, so the public log names nobody."""
     parts = key.split("/")[:-1][:3]
-    return "/".join("<id>" if ID.match(p) else (p if len(p) <= 24 and re.fullmatch(r"[A-Za-z_.\-]+", p) else "<name>") for p in parts) or "(top)"
+    return "/".join(p if p.lower() in GENERIC else ("<id>" if ID.match(p) else "<name>") for p in parts) or "(top)"
 
 
 def main() -> None:
