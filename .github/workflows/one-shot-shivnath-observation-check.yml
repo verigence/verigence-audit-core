@@ -1,0 +1,68 @@
+name: One-shot Shivnath observation check (live, read-only)
+
+# Read-only: Shivnath Motors journeys, Excess discount list and insurance OD reports, against
+# the JBR observation summary (product owner 2026-12-14). Never writes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/shivnath-observation-check]
+    paths:
+      - '.github/workflows/one-shot-shivnath-observation-check.yml'
+      - 'tools/shivnath_observation_check.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-core-shivnath-observation-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      CHECK_TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
+      APP_ENV: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install --quiet .
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Reach the live database
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${RAILWAY_API_TOKEN:-}"
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          url="$(python - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  print(value)
+                  break
+          PY
+          )"
+          test -n "$url"
+          echo "::add-mask::$url"
+          echo "DATABASE_URL=$url" >> "$GITHUB_ENV"
+      - name: Read
+        run: python tools/shivnath_observation_check.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: shivnath-check
+          path: shivnath_check.json
+          retention-days: 3
