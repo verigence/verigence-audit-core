@@ -9,6 +9,8 @@ reports for every month a Shivnath dump exists).
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
 import sys
@@ -104,6 +106,9 @@ def main() -> int:
             "SELECT period_month, dealer_id, limit_kind, segment, tenure, model, pct FROM auditcore.p2_od_discount_limits "
             "WHERE tenant_id = :t ORDER BY period_month, limit_kind DESC, segment, tenure, model"), {"t": TENANT}).mappings()]
     json.dump(out, open("shivnath_check.json", "w"), default=str, indent=1)
+    blob = base64.b64encode(gzip.compress(json.dumps(out, default=str).encode())).decode()
+    for i in range(0, len(blob), 60000):
+        print(f"B64CHUNK {i // 60000:04d} {blob[i:i + 60000]}")
     ex = out["excess"]
     print(f"dealer {out['dealer']}; journeys {len(out['journeys'])}; tasks {len(tasks)}; "
           f"excess rows {len(ex['items'])} counts {ex['counts']} pending {ex['notYetCalculated']}; "
