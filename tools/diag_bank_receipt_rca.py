@@ -147,6 +147,62 @@ def main(url: str, tenant: str) -> int:
                 print(f"      verification: {v['verification_result']} at {v['created_at_utc']:%Y-%m-%d %H:%M}Z "
                       f"by={corr.split(':')[0]} statement={s(corr.split(':')[1]) if corr.count(':') >= 1 else '-'}")
 
+        # The named Journey's documents: is a receipt on file, read, and turned into a payment?
+        print("\nnamed journey's documents:")
+        for jid in journeys:
+            j = cx.execute(text("SELECT outlet_id, created_at_utc FROM auditcore.journeys "
+                                "WHERE tenant_id = :t AND CAST(journey_id AS text) = :j"), {"t": tenant, "j": jid}).mappings().first()
+            if j:
+                print(f"  journey {s(jid)} outlet={s(j['outlet_id'])} sameOutletAsStatement={str(j['outlet_id']) == str(hits[0]['s_outlet'])} "
+                      f"created={j['created_at_utc']:%Y-%m-%d %H:%M}Z")
+            docs = cx.execute(text("""
+                SELECT e.di_document_id, e.document_type_key, e.association_status, e.linked_at_utc
+                FROM auditcore.evidence e WHERE e.tenant_id = :t AND CAST(e.journey_id AS text) = :j
+                ORDER BY e.linked_at_utc
+            """), {"t": tenant, "j": jid}).mappings().all()
+            for d in docs:
+                n_pay = cx.execute(text("SELECT count(*) FROM auditcore.payments WHERE tenant_id = :t "
+                                        "AND source_di_document_id = :d"), {"t": tenant, "d": d["di_document_id"]}).scalar()
+                print(f"    doc {s(d['di_document_id'])} type={d['document_type_key']} {d['association_status']} "
+                      f"linked={d['linked_at_utc'] and d['linked_at_utc'].strftime('%Y-%m-%d %H:%M')}Z paymentsFromIt={n_pay}")
+                if "receipt" not in str(d["document_type_key"] or ""):
+                    continue
+                fields = {r["field_key"]: r["value"] for r in cx.execute(text("""
+                    SELECT field_key, effective_value #>> '{}' AS value FROM auditcore.journey_document_extracted_fields
+                    WHERE tenant_id = :t AND CAST(journey_id AS text) = :j AND di_document_id = :d
+                """), {"t": tenant, "j": jid, "d": d["di_document_id"]}).mappings()}
+                amt = None
+                for k in ("amount_paid", "receipt_amount", "amount"):
+                    if fields.get(k):
+                        try:
+                            amt = round(float(str(fields[k]).replace(",", "")), 2)
+                        except ValueError:
+                            pass
+                        break
+                rd = fields.get("receipt_date") or fields.get("payment_reference_date")
+                print(f"      fields read={len(fields)} amountEqualsCredit={amt == float(amount) if amt is not None else 'no amount'} "
+                      f"receipt_date={rd} customerNameHits={br.name_hit([fields.get('customer_name') or ''], narration)} "
+                      f"hasReference={bool(fields.get('payment_reference_no'))} mode={fields.get('payment_mode')}")
+
+        # A receipt of this amount near this date filed on any Journey of the dealership.
+        print("\nreceipts of the credit's amount dated within 10 days, any Journey of the dealership:")
+        for p in cx.execute(text("""
+            SELECT p.payment_id, p.journey_id, p.receipt_date, p.status_source, p.receipt_customer_name, c.legal_name,
+                   c.display_name, e.association_status, p.payment_reference
+            FROM auditcore.payments p
+            JOIN auditcore.journeys j ON j.tenant_id = p.tenant_id AND j.journey_id = p.journey_id
+            LEFT JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
+            LEFT JOIN auditcore.evidence e ON e.tenant_id = p.tenant_id AND e.journey_id = p.journey_id
+                 AND e.di_document_id = p.source_di_document_id
+            WHERE p.tenant_id = :t AND j.dealer_id = CAST(:d AS uuid) AND p.amount = :a
+              AND COALESCE(p.receipt_date, p.payment_reference_date) BETWEEN :f AND :l
+        """), {"t": tenant, "d": dealer, "a": amount, "f": credit_day - timedelta(days=10),
+               "l": credit_day + timedelta(days=10)}).mappings():
+            hit = br.name_hit([p["receipt_customer_name"] or "", p["legal_name"] or "", p["display_name"] or ""], narration)
+            print(f"  payment {s(p['payment_id'])} journey {s(p['journey_id'])} date={p['receipt_date']} "
+                  f"src={p['status_source']} evidence={p['association_status']} nameHits={hit} "
+                  f"hasReference={bool(p['payment_reference'])}")
+
         # The matcher, in memory, on live rows: each statement alone, then the ACTIVE ones together.
         print("\ndry-run of the matcher (nothing written):")
         target_keys = {str(p["payment_id"]) for p in pays if p["amount"] == amount}
