@@ -100,7 +100,7 @@ def main(url: str, tenant: str) -> int:
         print(f"\nreceipts tied now: {len(keys)}; journeys tied/named: {[s(j) for j in journeys]}")
         pays = cx.execute(text("""
             SELECT p.*, j.outlet_id AS j_outlet, j.created_at_utc AS j_created, c.legal_name, c.display_name,
-                   e.association_status, e.created_at_utc AS e_created
+                   e.association_status, e.linked_at_utc AS e_created
             FROM auditcore.payments p
             JOIN auditcore.journeys j ON j.tenant_id = p.tenant_id AND j.journey_id = p.journey_id
             LEFT JOIN auditcore.customers c ON c.tenant_id = j.tenant_id AND c.customer_id = j.customer_id
@@ -118,7 +118,7 @@ def main(url: str, tenant: str) -> int:
             receipt = br.Receipt(key="r", journey_id="j", outlet_id=None, amount=p["amount"] or 0, receipt_date=rdate,
                                  mode=p["payment_mode_code"], reference=p["payment_reference"], bank=p["receipt_bank_name"])
             print(f"  payment {s(p['payment_id'])} journey {s(p['journey_id'])} tiedNow={str(p['payment_id']) in keys} "
-                  f"sameAmount={p['amount'] == amount} receiptDate-creditDate={(rdate - credit_day).days if rdate else None}d "
+                  f"sameAmount={p['amount'] == amount} amountMinusCredit={(p['amount'] or 0) - amount} receiptDate-creditDate={(rdate - credit_day).days if rdate else None}d "
                   f"receipt_date_set={p['receipt_date'] is not None} mode={p['payment_mode_code']} "
                   f"method={p['payment_method_code']} status_source={p['status_source']} "
                   f"evidence={p['association_status']}")
