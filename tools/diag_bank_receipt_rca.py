@@ -150,6 +150,8 @@ def main(url: str, tenant: str) -> int:
         # The named Journey's documents: is a receipt on file, read, and turned into a payment?
         print("\nnamed journey's documents:")
         for jid in journeys:
+            print(f"  journey {s(jid)} exists=" + str(bool(cx.execute(text("SELECT 1 FROM auditcore.journeys WHERE tenant_id = :t "
+                  "AND CAST(journey_id AS text) = :j"), {"t": tenant, "j": jid}).first())))
             j = cx.execute(text("SELECT outlet_id, created_at_utc FROM auditcore.journeys "
                                 "WHERE tenant_id = :t AND CAST(journey_id AS text) = :j"), {"t": tenant, "j": jid}).mappings().first()
             if j:
@@ -186,6 +188,7 @@ def main(url: str, tenant: str) -> int:
 
         # A receipt of this amount near this date filed on any Journey of the dealership.
         print("\nreceipts of the credit's amount dated within 10 days, any Journey of the dealership:")
+        named_pays: list[str] = []
         for p in cx.execute(text("""
             SELECT p.payment_id, p.journey_id, p.receipt_date, p.status_source, p.receipt_customer_name, c.legal_name,
                    c.display_name, e.association_status, p.payment_reference
@@ -202,10 +205,34 @@ def main(url: str, tenant: str) -> int:
             print(f"  payment {s(p['payment_id'])} journey {s(p['journey_id'])} date={p['receipt_date']} "
                   f"src={p['status_source']} evidence={p['association_status']} nameHits={hit} "
                   f"hasReference={bool(p['payment_reference'])}")
+            if hit:
+                named_pays.append(str(p["payment_id"]))
+        for pid in named_pays:
+            q = cx.execute(text("""
+                SELECT p.*, j.outlet_id AS j_outlet, j.created_at_utc AS j_created, e.linked_at_utc AS e_linked
+                FROM auditcore.payments p
+                JOIN auditcore.journeys j ON j.tenant_id = p.tenant_id AND j.journey_id = p.journey_id
+                LEFT JOIN auditcore.evidence e ON e.tenant_id = p.tenant_id AND e.journey_id = p.journey_id
+                     AND e.di_document_id = p.source_di_document_id
+                WHERE p.tenant_id = :t AND CAST(p.payment_id AS text) = :p
+            """), {"t": tenant, "p": pid}).mappings().first()
+            receipt = br.Receipt(key="r", journey_id="j", outlet_id=None, amount=q["amount"], receipt_date=q["receipt_date"],
+                                 mode=q["payment_mode_code"], reference=q["payment_reference"], bank=q["receipt_bank_name"])
+            print(f"  named receipt {s(pid)}: journey created={q['j_created']:%Y-%m-%d %H:%M}Z "
+                  f"payment created={q['created_at_utc']:%Y-%m-%d %H:%M}Z "
+                  f"updated={q['updated_at_utc'] and q['updated_at_utc'].strftime('%Y-%m-%d %H:%M')}Z "
+                  f"evidence linked={q['e_linked'] and q['e_linked'].strftime('%Y-%m-%d %H:%M')}Z "
+                  f"journey outlet={s(q['j_outlet'])} sameOutletAsStatement={str(q['j_outlet']) == str(hits[0]['s_outlet'])} "
+                  f"referenceHits={br.reference_hit(receipt, credit)} mode={q['payment_mode_code']}")
+            for x in cx.execute(text("SELECT outcome, match_basis, is_current, reconciled_at_utc FROM "
+                                     "auditcore.p2_bank_receipt_matches WHERE tenant_id = :t AND CAST(payment_id AS text) = :p"),
+                                {"t": tenant, "p": pid}).mappings():
+                print(f"      match record: {x['outcome']} basis={x['match_basis']} current={x['is_current']} "
+                      f"at={x['reconciled_at_utc']:%Y-%m-%d %H:%M}Z")
 
         # The matcher, in memory, on live rows: each statement alone, then the ACTIVE ones together.
         print("\ndry-run of the matcher (nothing written):")
-        target_keys = {str(p["payment_id"]) for p in pays if p["amount"] == amount}
+        target_keys = {str(p["payment_id"]) for p in pays if p["amount"] == amount} | set(named_pays)
 
         def run(label: str, chosen: list[dict]) -> None:
             if not chosen:
