@@ -234,6 +234,25 @@ def test_pc_sees_own_outlet_and_tl_the_project(setup):
     assert s.client.get(s.url).json()["totals"] == {"journeys": 0, "documents": 0}
 
 
+def test_a_reviewer_sees_the_outlets_they_are_mapped_to(setup):
+    """Reports for the Reviewer (product owner 2026-12-17): their mapped outlets only."""
+    s = setup
+    other_outlet = _second_outlet(s)
+    mine = _journey(s, customer="Mapped Outlet Customer")
+    _pages(s, mine)
+    _task(s, mine, "Upload the RSA Invoice", "rsa_invoice")
+    theirs = _journey(s, outlet_id=other_outlet, customer="Unmapped Outlet Customer")
+    _pages(s, theirs)
+    _task(s, theirs, "Upload the Form 21", "form_21")
+
+    reviewer = f"reviewer-{uuid4().hex[:8]}"
+    _assign(s, reviewer, "REVIEWER", outlet_id=s.journey.outlet_id)
+    s.acting.update(subject=reviewer, role="REVIEWER")
+    view = s.client.get(s.url).json()
+    assert [r["customer"] for d in view["days"] for r in d["journeys"]] == ["Mapped Outlet Customer"]
+    assert [o["outletId"] for o in view["outlets"]] == [str(s.journey.outlet_id)]
+    assert s.client.get(s.url, params={"outletId": str(other_outlet)}).status_code == 404
+
 def _other_task(s, jny, *, status="READY"):
     """An open PC document task that is not a missing document (a page to upload again)."""
     with s.journey.engine.begin() as c:
