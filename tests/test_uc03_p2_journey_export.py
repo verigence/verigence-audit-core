@@ -201,3 +201,19 @@ def test_a_team_lead_exports_the_outlets_they_lead_and_no_other(journey, monkeyp
     run_pending_exports(journey.engine, [journey.tenant_id], "test-worker")
     [done] = client.get(base).json()["exports"]
     assert done["status"] == "READY" and done["rows"] == 1
+
+
+def test_a_reviewer_exports_the_outlets_they_are_mapped_to(journey, monkeypatch) -> None:
+    """Reports for the Reviewer (product owner 2026-12-17): their mapped outlets, no other."""
+    storage = _Storage()
+    monkeypatch.setattr("audit_core.uc03_p2_storage.get_p2_document_storage", lambda: storage)
+    base = f"/p2/v1/tenants/{journey.tenant_id}/reports/journey-exports"
+    _assign(journey, "reviewer-of-the-outlet", "REVIEWER", outlet=True)
+    client = _client("reviewer-of-the-outlet")
+    scope = client.get(f"{base}/scope").json()
+    assert scope["role"] == "REVIEWER" and len(scope["outlets"]) == 1
+    assert client.post(base, json={}).status_code == 202
+    assert client.post(base, json={"outletId": "00000000-0000-0000-0000-000000000001"}).status_code == 404
+    run_pending_exports(journey.engine, [journey.tenant_id], "test-worker")
+    [done] = client.get(base).json()["exports"]
+    assert done["status"] == "READY" and done["rows"] == 1

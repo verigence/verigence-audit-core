@@ -61,7 +61,8 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/p2/v1/tenants/{tenant_id}", tags=["uc03-phase2-journey-export"])
 
-EXPORT_ROLES = frozenset({"TL", "PM", "EXECUTIVE"})
+# Reviewers export too, their mapped outlets (product owner 2026-12-17).
+EXPORT_ROLES = frozenset({"TL", "PM", "EXECUTIVE", "REVIEWER"})
 MAX_RANGE_DAYS = 92
 _READ = "audit.journey.read"
 _LINK_SECONDS = 1800
@@ -573,7 +574,7 @@ class ExportRequest(BaseModel):
 
 
 def supervised_outlets(connection: Connection, *, tenant_id: str, actor_id: str) -> tuple[list[str], str | None]:
-    """The outlets the person holds TL, PM or Executive on (their business
+    """The outlets the person holds TL, PM, Executive or Reviewer on (their business
     assignments; a PM or Executive assigned without a dealership covers every
     outlet), and the highest of those roles -- the same rule as the supervisors'
     gate pass views."""
@@ -585,7 +586,7 @@ def supervised_outlets(connection: Connection, *, tenant_id: str, actor_id: str)
         if held:
             outlets.append(str(outlet["outlet_id"]))
             roles |= held
-    top = next((r for r in ("EXECUTIVE", "PM", "TL") if r in roles), None)
+    top = next((r for r in ("EXECUTIVE", "PM", "TL", "REVIEWER") if r in roles), None)
     return outlets, top
 
 
@@ -976,7 +977,7 @@ def _export_access(connection: Connection, tenant_id: str, principal: HumanPrinc
     actor_id = str(access.actor_id or principal.subject)
     outlets, role = supervised_outlets(connection, tenant_id=tenant_id, actor_id=actor_id)
     if role is None:
-        raise HTTPException(status_code=403, detail="The journey export is for Team Leads and above.")
+        raise HTTPException(status_code=403, detail="The journey export is for Reviewers, Team Leads and above.")
     return actor_id, role, outlets
 
 
