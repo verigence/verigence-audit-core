@@ -267,8 +267,14 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Commits GitHub runs no CI for (the bot's baseline records) deploy nothing.
-          newer="$(git log --format='%h %s' "$GITHUB_SHA"..origin/dev \
+          # Commits GitHub runs no CI for deploy nothing, so they never take over a deploy:
+          # [skip ci]-style commits, and every commit a workflow pushes with GITHUB_TOKEN
+          # (github-actions[bot]: the live baseline record, one-shot results). 17 Dec 2026:
+          # the baseline record landed while CI ran on #1084, took its deploy, and ran no
+          # CI of its own, so nothing deployed.
+          newer="$(git log --format='%ce|%h %s' "$GITHUB_SHA"..origin/dev \
+            | grep -vE '^[^|]*github-actions\[bot\]@users\.noreply\.github\.com\|' \
+            | cut -d'|' -f2- \
             | grep -viE '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]' || true)"
           if [[ -n "$newer" ]]; then
             echo "::notice title=deploy skipped::a newer commit on dev deploys instead: ${newer%%$'\n'*}"
