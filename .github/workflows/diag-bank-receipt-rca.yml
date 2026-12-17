@@ -54,4 +54,4 @@ jobs:
           echo "::add-mask::$url"
           echo "DIAG_DATABASE_URL=$url" >> "$GITHUB_ENV"
       - name: RCA
-        run: python tools/diag_bank_receipt_rca.py
+        run: python tools/diag_bank_outlets.py
