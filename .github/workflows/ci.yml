@@ -267,9 +267,13 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Commits GitHub runs no CI for (the bot's baseline records) deploy nothing.
+          # Commits GitHub runs no CI for deploy nothing. The bot's baseline record
+          # ("chore(dev): record Audit Core live baseline [skip live-baseline]") is one: it
+          # is pushed with the workflow token, so no CI runs for it. Not skipping it here left
+          # every merge from 12 to 18 Dec 2026 undeployed (#1084, #1086): each merge saw the
+          # baseline commit as newer and left the deploy to a run that never came.
           newer="$(git log --format='%h %s' "$GITHUB_SHA"..origin/dev \
-            | grep -viE '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]' || true)"
+            | grep -viE '\[(skip ci|ci skip|no ci|skip actions|actions skip|skip live-baseline)\]' || true)"
           if [[ -n "$newer" ]]; then
             echo "::notice title=deploy skipped::a newer commit on dev deploys instead: ${newer%%$'\n'*}"
             echo "deploy=false" >> "$GITHUB_OUTPUT"
