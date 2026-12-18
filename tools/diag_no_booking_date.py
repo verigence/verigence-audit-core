@@ -141,4 +141,8 @@ def main(url: str, tenant: str) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(os.environ["DIAG_DATABASE_URL"], os.environ["DIAG_TENANT"]))
+    target = os.environ["DIAG_DATABASE_URL"]
+    for prefix in ("postgresql://", "postgres://"):
+        if target.startswith(prefix):
+            target = "postgresql+psycopg://" + target[len(prefix):]
+    sys.exit(main(target, os.environ["DIAG_TENANT"]))
