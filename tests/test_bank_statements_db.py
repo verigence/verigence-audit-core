@@ -374,13 +374,22 @@ def test_the_report_lists_the_journeys_partly_and_fully_verified(dealer):
     found in the bank -- some of them (partly) or all of them (fully)."""
     _upload(dealer)
     with dealer.engine.begin() as c:
-        # A second receipt on Asha's Journey, after the statement was reconciled: not yet checked.
+        # A second receipt on Asha's Journey, its own document, after the statement was
+        # reconciled: not yet checked.
+        document = uuid4()
+        c.execute(text("""INSERT INTO auditcore.evidence (tenant_id, journey_id, customer_id, di_subject_id,
+                di_document_id, document_type_key, evidence_purpose, process_area, association_status)
+                SELECT tenant_id, journey_id, customer_id, :s, :d, document_type_key, evidence_purpose, process_area,
+                       'ACTIVE'
+                FROM auditcore.evidence e WHERE e.tenant_id = :t AND e.di_document_id = (
+                  SELECT source_di_document_id FROM auditcore.payments
+                  WHERE tenant_id = :t AND payment_id = CAST(:p AS uuid))"""),
+                  {"t": dealer.tenant_id, "p": dealer.payments["ASHA KUMARI RATH"], "s": uuid4(), "d": document})
         c.execute(text("""INSERT INTO auditcore.payments (tenant_id, journey_id, amount, payment_stage, status_source,
                 source_di_document_id, receipt_number, receipt_date, payment_mode_code)
-                SELECT tenant_id, journey_id, 12345, 'BOOKING', 'EVIDENCE', source_di_document_id, 'R-ASHA-2',
-                       DATE '2026-11-05', 'NEFT'
+                SELECT tenant_id, journey_id, 12345, 'BOOKING', 'EVIDENCE', :d, 'R-ASHA-2', DATE '2026-11-05', 'NEFT'
                 FROM auditcore.payments WHERE tenant_id = :t AND payment_id = CAST(:p AS uuid)"""),
-                  {"t": dealer.tenant_id, "p": dealer.payments["ASHA KUMARI RATH"]})
+                  {"t": dealer.tenant_id, "p": dealer.payments["ASHA KUMARI RATH"], "d": document})
     with dealer.engine.begin() as c:
         _as_runtime(c, dealer.tenant_id)
         report = bs.not_verified(c, tenant_id=dealer.tenant_id,
