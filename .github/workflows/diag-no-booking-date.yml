@@ -1,0 +1,57 @@
+name: Diagnostic - no booking date (Aditya Cuttack) (live, read only)
+
+# Why four journeys show "No booking date yet" (product owner 2026-12-18).
+# Runs only on the diag/no-booking-date branch: no CI, no deploy. Reads only
+# (tools/diag_no_booking_date.py, a READ ONLY transaction). The log carries short ids,
+# dates, statuses and yes/no only -- never a name, amount or UTR.
+on:
+  push:
+    branches: [diag/no-booking-date]
+
+permissions:
+  contents: read
+
+jobs:
+  rca:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
+      AUDIT_SERVICE: verigence-audit-core
+      # Mahindra Orissa, the live Project.
+      DIAG_TENANT: afa9e32b-e62f-4cbc-be2b-7ab7ad5ef572
+      APP_ENV: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Audit Core and tooling
+        run: |
+          python -m pip install --quiet .
+          for attempt in 1 2 3 4 5; do npm install --global @railway/cli@5.70.0 && railway --version && break; [ "$attempt" = 5 ] && exit 1; sleep $((attempt * 20)); done
+      - name: Reach the live database
+        shell: bash
+        run: |
+          set -euo pipefail
+          railway link --project "$PLATFORM_PROJECT_ID" --environment dev --service "$AUDIT_SERVICE" --json >/dev/null
+          railway variable list --service "$AUDIT_SERVICE" --json > /tmp/vars.json
+          url="$(python - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          v = json.load(open('/tmp/vars.json'))
+          for key in ('DATABASE_PUBLIC_URL', 'DATABASE_URL'):
+              value = (v.get(key) or '').replace('postgresql+psycopg://', 'postgresql://', 1)
+              host = (urlparse(value).hostname or '').lower()
+              if value and host and not host.endswith('.railway.internal'):
+                  print(value)
+                  break
+          PY
+          )"
+          rm -f /tmp/vars.json
+          test -n "$url"
+          echo "::add-mask::$url"
+          echo "DIAG_DATABASE_URL=$url" >> "$GITHUB_ENV"
+      - name: RCA
+        run: python tools/diag_no_booking_date.py
