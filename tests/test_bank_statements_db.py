@@ -365,4 +365,37 @@ def test_the_not_verified_report_lists_the_journeys_and_receipts_of_the_dates(de
     book = bs.build_not_verified_workbook(report)
     from openpyxl import load_workbook
     assert load_workbook(io.BytesIO(book)).sheetnames == [
-        "Summary", "Journeys not verified", "Receipts not verified", "Bank credits not identified"]
+        "Summary", "Journeys not verified", "Journeys partly verified", "Journeys fully verified",
+        "Receipts not verified", "Bank credits not identified"]
+
+
+def test_the_report_lists_the_journeys_partly_and_fully_verified(dealer):
+    """Product owner 2026-12-18: beside the Journeys not verified, the Journeys with receipts
+    found in the bank -- some of them (partly) or all of them (fully)."""
+    _upload(dealer)
+    with dealer.engine.begin() as c:
+        # A second receipt on Asha's Journey, after the statement was reconciled: not yet checked.
+        c.execute(text("""INSERT INTO auditcore.payments (tenant_id, journey_id, amount, payment_stage, status_source,
+                source_di_document_id, receipt_number, receipt_date, payment_mode_code)
+                SELECT tenant_id, journey_id, 12345, 'BOOKING', 'EVIDENCE', source_di_document_id, 'R-ASHA-2',
+                       DATE '2026-11-05', 'NEFT'
+                FROM auditcore.payments WHERE tenant_id = :t AND payment_id = CAST(:p AS uuid)"""),
+                  {"t": dealer.tenant_id, "p": dealer.payments["ASHA KUMARI RATH"]})
+    with dealer.engine.begin() as c:
+        _as_runtime(c, dealer.tenant_id)
+        report = bs.not_verified(c, tenant_id=dealer.tenant_id,
+                                 dealers=[{"dealerId": str(dealer.dealer_id), "dealerName": "Test Dealer"}],
+                                 first=date(2026, 11, 1), last=date(2026, 11, 30))
+    partly = {j["journeyId"]: j for j in report["journeysPartlyVerified"]}
+    fully = {j["journeyId"] for j in report["journeysFullyVerified"]}
+    asha = partly[dealer.journeys["ASHA KUMARI RATH"]]
+    assert (asha["receipts"], asha["verifiedReceipts"]) == (2, 1)
+    assert (asha["verified"], asha["notVerified"]) == (Decimal("674000.00"), Decimal("12345.00"))
+    assert dealer.journeys["BIKASH MOHANTY"] in fully
+    assert dealer.journeys["ASHA KUMARI RATH"] not in fully
+    assert dealer.journeys["NOT IN BANK"] not in fully | set(partly)
+    assert report["summary"][0]["journeysPartlyVerified"] == 1
+    from openpyxl import load_workbook
+    book = load_workbook(io.BytesIO(bs.build_not_verified_workbook(report)))
+    assert book["Journeys partly verified"].max_row == 2
+    assert book["Journeys fully verified"].max_row == 1 + len(fully)
