@@ -1627,15 +1627,36 @@ def not_verified(connection: Connection, *, tenant_id: str, dealers: list[dict[s
             "outcomes": {k: {"count": v[0], "amount": v[1]} for k, v in tally.items()},
             "journeys": len(by_journey),
             "journeysVerified": sum(1 for rs in by_journey.values() if all(x["outcome"] == br.MATCHED for x in rs)),
+            "journeysPartlyVerified": sum(1 for rs in by_journey.values()
+                                          if any(x["outcome"] == br.MATCHED for x in rs)
+                                          and not all(x["outcome"] == br.MATCHED for x in rs)),
             "creditsNotIdentified": len(credits), "creditsNotIdentifiedAmount": sum(
                 (c["amount"] for c in credits), Decimal(0)),
         })
     journeys_out: list[dict[str, Any]] = []
+    # Journeys with receipts found in the bank (product owner 2026-12-18): some of their
+    # receipts dated within the dates verified, or all of them.
+    partly_out: list[dict[str, Any]] = []
+    fully_out: list[dict[str, Any]] = []
     grouped: dict[str, list[dict[str, Any]]] = {}
     for x in receipts_out:
         grouped.setdefault(x["journeyId"], []).append(x)
     for rs in grouped.values():
         left = [x for x in rs if x["outcome"] != br.MATCHED]
+        found = [x for x in rs if x["outcome"] == br.MATCHED]
+        if found:
+            first_row = rs[0]
+            row = {
+                "dealerName": first_row["dealerName"], "outletName": first_row["outletName"],
+                "journeyId": first_row["journeyId"], "journeyReference": first_row["journeyReference"],
+                "customerName": first_row["customerName"], "receipts": len(rs),
+                "amount": sum((x["amount"] for x in rs), Decimal(0)),
+                "verifiedReceipts": len(found), "verified": sum((x["amount"] for x in found), Decimal(0)),
+                "notVerified": sum((x["amount"] for x in left), Decimal(0)),
+                "firstDate": min((x["receiptDate"] for x in rs if x["receiptDate"]), default=None),
+                "lastDate": max((x["receiptDate"] for x in rs if x["receiptDate"]), default=None),
+            }
+            (partly_out if left else fully_out).append(row)
         if not left:
             continue
         first_row = rs[0]
@@ -1652,7 +1673,10 @@ def not_verified(connection: Connection, *, tenant_id: str, dealers: list[dict[s
             "why": "; ".join(f"{k} ({v})" for k, v in sorted(why.items())),
         })
     journeys_out.sort(key=lambda x: (x["dealerName"] or "", -x["notVerified"]))
+    for rows in (partly_out, fully_out):
+        rows.sort(key=lambda x: (x["dealerName"] or "", x["outletName"] or "", x["journeyReference"] or ""))
     return {"from": first, "to": last, "summary": summary, "journeys": journeys_out,
+            "journeysPartlyVerified": partly_out, "journeysFullyVerified": fully_out,
             "receipts": sorted([x for x in receipts_out if x["outcome"] != br.MATCHED],
                                key=lambda x: (x["dealerName"] or "", x["receiptDate"] or first, x["journeyReference"] or "")),
             "creditsNotIdentified": credits_out}
@@ -1680,17 +1704,29 @@ def build_not_verified_workbook(report: dict[str, Any]) -> bytes:
 
     order = [br.MATCHED, br.NOT_FOUND, br.CARD, br.CASH, br.AMBIGUOUS, br.OUTSIDE_DATES, NO_STATEMENT]
     sheet("Summary", ["Dealership", "Receipts dated", "Amount"] + [f"{_WHY[o]} (receipts)" for o in order]
-          + [f"{_WHY[o]} (Rs)" for o in order] + ["Journeys", "Journeys fully verified", "Journeys not verified",
-                                                   "Bank credits not identified", "Their amount (Rs)"],
+          + [f"{_WHY[o]} (Rs)" for o in order] + ["Journeys", "Journeys fully verified", "Journeys partly verified",
+                                                   "Journeys not verified", "Bank credits not identified",
+                                                   "Their amount (Rs)"],
           [[s["dealerName"], s["receipts"], s["amount"]]
            + [s["outcomes"].get(o, {}).get("count", 0) for o in order]
            + [s["outcomes"].get(o, {}).get("amount", 0) for o in order]
-           + [s["journeys"], s["journeysVerified"], s["journeys"] - s["journeysVerified"], s["creditsNotIdentified"],
+           + [s["journeys"], s["journeysVerified"], s.get("journeysPartlyVerified", 0),
+              s["journeys"] - s["journeysVerified"], s["creditsNotIdentified"],
               s["creditsNotIdentifiedAmount"]] for s in report["summary"]], first=True)
     sheet("Journeys not verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipts dated", "Amount (Rs)",
                                     "Verified (Rs)", "Not verified (Rs)", "Receipts not verified", "Why"],
           [[j["dealerName"], j["outletName"], j["journeyReference"], j["customerName"], j["receipts"], j["amount"],
             j["verified"], j["notVerified"], j["notVerifiedReceipts"], j["why"]] for j in report["journeys"]])
+    sheet("Journeys partly verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipts dated",
+                                       "Receipts verified", "Amount (Rs)", "Verified (Rs)", "Not verified (Rs)",
+                                       "First receipt", "Last receipt"],
+          [[j["dealerName"], j["outletName"], j["journeyReference"], j["customerName"], j["receipts"],
+            j["verifiedReceipts"], j["amount"], j["verified"], j["notVerified"], j["firstDate"], j["lastDate"]]
+           for j in report.get("journeysPartlyVerified", [])])
+    sheet("Journeys fully verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipts dated",
+                                      "Verified (Rs)", "First receipt", "Last receipt"],
+          [[j["dealerName"], j["outletName"], j["journeyReference"], j["customerName"], j["receipts"],
+            j["verified"], j["firstDate"], j["lastDate"]] for j in report.get("journeysFullyVerified", [])])
     sheet("Receipts not verified", ["Dealership", "Outlet", "Journey", "Customer", "Receipt no.", "Receipt date",
                                     "Amount (Rs)", "Mode", "Reference / UTR", "Why", "Note"],
           [[r["dealerName"], r["outletName"], r["journeyReference"], r["customerName"], r["receiptNumber"],
@@ -1715,7 +1751,7 @@ def export_not_verified(
     dealerId: UUID | None = None,
 ) -> StreamingResponse:
     """Excel: the Journeys whose receipts dated within the dates are not all found in the bank,
-    every such receipt with why, and the bank credits of those dates no receipt explains -- all
+    the Journeys partly and fully verified, every receipt not found with why, and the bank credits of those dates no receipt explains -- all
     statements on file together."""
     held = _access(connection, tenant_id, principal, client)
     if to < from_:
