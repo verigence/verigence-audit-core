@@ -1,4 +1,4 @@
-name: Diagnostic - bank 0 verified (Aditya Oct) (live, read only)
+name: Diagnostic - Aditya bank reconcile re-run (one job queued) and counts
 
 # Why the Oct statements show 0 verified (product owner 2026-12-18).
 # Runs only on the diag/bank-zero-verified branch: no CI, no deploy. Reads only
@@ -14,7 +14,7 @@ permissions:
 jobs:
   rca:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       PLATFORM_PROJECT_ID: cf00a1cd-623e-4c72-8836-db95652c63db
@@ -54,4 +54,4 @@ jobs:
           echo "::add-mask::$url"
           echo "DIAG_DATABASE_URL=$url" >> "$GITHUB_ENV"
       - name: RCA
-        run: python tools/diag_bank_zero_verified.py
+        run: python tools/diag_bank_rerun_aditya.py
