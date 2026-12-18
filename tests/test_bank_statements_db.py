@@ -159,6 +159,16 @@ def test_upload_reconciles_and_updates_statuses(dealer):
     assert dealer.payments["NOT IN BANK"] not in verified
 
 
+def test_reconcile_may_wait_past_the_pool_idle_limit(dealer):
+    """The matching runs in Python between statements: the pool's 60 s idle-in-transaction
+    limit ended Aditya Motors' reconcile every time from 15 Dec 2026."""
+    with dealer.engine.begin() as c:
+        _as_runtime(c, dealer.tenant_id)
+        c.execute(text("SET LOCAL idle_in_transaction_session_timeout = '60s'"))
+        bs.reconcile_dealer(c, tenant_id=dealer.tenant_id, dealer_id=str(dealer.dealer_id))
+        assert c.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one() == "10min"
+
+
 def test_second_upload_rematches_detail_and_report(dealer):
     first = _upload(dealer)
     second = _upload(dealer)  # the same account and period again: the first is superseded, upserts update

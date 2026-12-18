@@ -426,6 +426,12 @@ def _through_gateway(link: _GatewayLink, results: list[br.ReceiptResult],
 
 def reconcile_dealer(connection: Connection, *, tenant_id: str, dealer_id: str) -> dict[str, Any]:
     """Re-decide every receipt of the dealership that a current statement covers."""
+    # Matching is Python work between the statements of this one transaction. Past the pool's
+    # 60 s idle-in-transaction limit (dependencies.py) Postgres ends the session: every
+    # Aditya Motors reconcile failed so from 15 Dec 2026 (IdleInTransactionSessionTimeout,
+    # seen as PendingRollbackError), and its statements uploaded since showed 0 receipts,
+    # 0 / 0 verified. This transaction alone may wait longer, as the DMS dump match does.
+    connection.execute(text("SET LOCAL idle_in_transaction_session_timeout = '10min'"))
     statements = _active_statements(connection, tenant_id, dealer_id)
     connection.execute(
         text("UPDATE auditcore.p2_bank_receipt_matches SET is_current = false "
