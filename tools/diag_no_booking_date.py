@@ -65,11 +65,11 @@ def main(url: str, tenant: str) -> int:
                       f"receipt_total>0={'yes' if tot else 'no'} reaches_minimum={reached} manual_pending={rt['manual_verification_pending_count']}")
             else:
                 print("  runtime: none")
-            ev = cx.execute(text("""SELECT e.di_document_id, e.document_type_key, e.association_status, e.created_at_utc
+            ev = cx.execute(text("""SELECT e.di_document_id, e.document_type_key, e.association_status
                                     FROM auditcore.evidence e WHERE e.tenant_id=:t AND e.journey_id=:j
-                                    ORDER BY e.created_at_utc"""), p).mappings().all()
+                                    ORDER BY e.document_type_key"""), p).mappings().all()
             for e in ev:
-                print(f"  doc {sid(e['di_document_id'])} type={e['document_type_key']} assoc={e['association_status']} at={e['created_at_utc']:%Y-%m-%d %H:%M}")
+                print(f"  doc {sid(e['di_document_id'])} type={e['document_type_key']} assoc={e['association_status']}")
             fields = cx.execute(text("""SELECT f.di_document_id, f.field_key, f.effective_value #>> '{}' AS v
                                         FROM auditcore.journey_document_extracted_fields f
                                         WHERE f.tenant_id=:t AND f.journey_id=:j
