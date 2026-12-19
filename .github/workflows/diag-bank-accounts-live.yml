@@ -1,4 +1,4 @@
-name: Diagnostic - bank accounts on file (live, read only)
+name: One-shot - bank data kept from 1 Sep 2026, Utkal unnamed statements retired
 
 # Why the Oct statements show 0 verified (product owner 2026-12-18).
 # Runs only on the diag/bank-accounts-live branch: no CI, no deploy. Reads only
@@ -54,4 +54,4 @@ jobs:
           echo "::add-mask::$url"
           echo "DIAG_DATABASE_URL=$url" >> "$GITHUB_ENV"
       - name: RCA
-        run: python tools/diag_bank_accounts_live.py
+        run: python tools/oneshot_bank_keep_from_sep.py
