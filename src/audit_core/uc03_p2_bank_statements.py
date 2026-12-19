@@ -51,6 +51,7 @@ from audit_core.bank_statement_parsers import (
     ScannedPdf,
     Statement,
     StatementUnreadable,
+    account_key,
     read_statements,
     without_page_footer,
 )
@@ -818,9 +819,13 @@ def upload_bank_statement(
     file: Annotated[UploadFile, File()],
     dealerId: Annotated[UUID, Form()],
     outletId: Annotated[UUID | None, Form()] = None,
+    bankName: Annotated[str | None, Form()] = None,
+    accountNumber: Annotated[str | None, Form()] = None,
 ) -> dict[str, Any]:
     """One account statement of a dealership (or of one of its outlets): PDF, Excel or CSV,
-    any bank. Read, stored, and the dealership's receipts reconciled at once."""
+    any bank. Read, stored, and the dealership's receipts reconciled at once. Every statement
+    names its account (printed, the file's or sheet's name, or ``accountNumber``), so a
+    dealership's several accounts at one bank stay apart (2026-12-19)."""
     held = _access(connection, tenant_id, principal, client)
     admin = "ADMIN" in held
     if str(dealerId) not in {d["dealerId"] for d in _dealers(connection, tenant_id, principal.subject, admin)}:
@@ -833,7 +838,8 @@ def upload_bank_statement(
         raise HTTPException(status_code=422, detail="The file is larger than 20 MB.")
     name = (file.filename or "statement")[:300]
     try:
-        statements = read_statements(data, name, since=_reconcilable_from(connection, tenant_id, str(dealerId)))
+        statements = read_statements(data, name, since=_kept_from(connection, tenant_id, str(dealerId)),
+                                     today=_today(connection, tenant_id))
     except ScannedPdf as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except StatementUnreadable as exc:
@@ -841,6 +847,24 @@ def upload_bank_statement(
     statements = [st for st in statements if st.transactions and st.period_from and st.period_to]
     if not statements:
         raise HTTPException(status_code=422, detail="No dated transactions were found in this statement.")
+    typed_bank = (bankName or "").strip()[:120] or None
+    typed_account = account_key((accountNumber or "").strip()[:40] or None)
+    for statement in statements:
+        if typed_bank and not statement.bank_name:
+            statement.bank_name = typed_bank
+        if typed_account and len(statements) == 1:
+            printed = account_key(statement.account_number) if statement.account_number and \
+                statement.account_number.isdigit() else None
+            if printed and not (printed.endswith(typed_account) or typed_account.endswith(printed)):
+                raise HTTPException(status_code=422, detail=(
+                    f"The statement prints account {printed}, not {accountNumber}."))
+            if not printed:
+                statement.account_number = typed_account
+        statement.account_number = _known_account(connection, tenant_id, str(dealerId), statement)
+        if not statement.account_number:
+            raise HTTPException(status_code=422, detail=(
+                "This statement does not print its account number. Enter the account number (or its last "
+                "digits) so that it is kept apart from the dealership's other accounts."))
     dealers = [dict(r) for r in connection.execute(
         text("SELECT CAST(dealer_id AS text) AS dealer_id, dealer_name FROM auditcore.dealers WHERE tenant_id = :t"),
         {"t": tenant_id}).mappings()]
@@ -869,6 +893,53 @@ def upload_bank_statement(
                            "credits": sum(1 for t in st.transactions if t.direction == CREDIT)}
                           for sid, st in zip(stored[1:], statements[1:])]
     return detail
+
+
+# Product owner 2026-12-19: no bank statement data before 1 Sep 2026 is kept (statements
+# exported from 2023 on carry years of rows no receipt can be).
+KEPT_FROM = date(2026, 9, 1)
+
+
+def _kept_from(connection: Connection, tenant_id: str, dealer_id: str) -> date:
+    """The first day a statement's rows are kept from: the day a credit can first be any
+    receipt's, and never before 1 Sep 2026."""
+    first = _reconcilable_from(connection, tenant_id, dealer_id)
+    return max(first, KEPT_FROM) if first else KEPT_FROM
+
+
+def _known_account(connection: Connection, tenant_id: str, dealer_id: str, statement: Statement) -> str | None:
+    """The account as the dealership's earlier statements of it name it, so that an account
+    uploaded once by its printed number (41318716554) and once by its file's name
+    ("SBI-6554") is one account, not two: the name on file of the same bank whose digits end
+    the other's (three digits at least)."""
+    account = statement.account_number
+    if not account:
+        return None
+    known = connection.execute(
+        text("""
+            SELECT DISTINCT account_number FROM auditcore.p2_bank_statements
+            WHERE tenant_id = :t AND dealer_id = CAST(:d AS uuid) AND account_number IS NOT NULL
+              AND (CAST(:b AS text) IS NULL OR bank_name IS NULL OR bank_name = CAST(:b AS text))
+        """),
+        {"t": tenant_id, "d": dealer_id, "b": statement.bank_name},
+    ).scalars().all()
+    return same_account(account, list(known))
+
+
+def same_account(account: str, known: list[str]) -> str:
+    """``account`` as named on file: itself when on file; else the one name on file whose
+    digits end its digits or whose digits its own end (at least three digits); else itself."""
+    if account in known:
+        return account
+    digits = re.sub(r"[^0-9]", "", account)
+    if len(digits) < 3:
+        return account
+    hits = []
+    for name in known:
+        other = re.sub(r"[^0-9]", "", name)
+        if len(other) >= 3 and (other.endswith(digits) or digits.endswith(other)):
+            hits.append(name)
+    return hits[0] if len(hits) == 1 else account
 
 
 def _reconcilable_from(connection: Connection, tenant_id: str, dealer_id: str) -> date | None:
