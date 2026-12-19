@@ -517,7 +517,7 @@ def test_a_workbook_of_accounts_reads_a_statement_a_sheet_from_the_day_receipts_
     assert [t.txn_date for t in first.transactions] == [date(2026, 10, 3), date(2026, 10, 25), date(2026, 11, 11),
                                                         date(2026, 11, 28)]
     assert (first.period_from, first.period_to) == (date(2026, 10, 3), date(2026, 11, 28))
-    assert any("exchanged put right" in n for n in first.notes)
+    assert any("put right" in n for n in first.notes)
 
 
 def test_exchanged_dates_are_put_right_only_between_their_neighbours() -> None:
@@ -527,3 +527,90 @@ def test_exchanged_dates_are_put_right_only_between_their_neighbours() -> None:
     # a date that fits where it stands stays, exchanged or not
     assert repaired_dates([date(2026, 10, 20), date(2026, 10, 5), date(2026, 10, 25)]) == [
         date(2026, 10, 20), date(2026, 10, 5), date(2026, 10, 25)]
+
+
+# ---- thirteen Utkal exports (product owner 2026-12-19): every format, every account apart
+
+SBI_HEADER = ["Txn Date", "Value Date", "Description", "Ref No./Cheque No.", "Branch Code", "Debit", "Credit", "Balance"]
+
+
+def test_a_sheet_with_no_header_row_is_read_by_its_balances() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    rows = [  # an SBI export with its header row cut off: date, value date, narration, ref, branch, dr, cr, balance
+        ["29-09-2026", "29-09-2026", "BY TRANSFER-UPI/CR/1/RAMESH", "TRANSFER FROM 1", 3944, None, 10000, 110000.0],
+        ["30-09-2026", "30-09-2026", "WITHDRAWAL TRANSFER---", "TRANSFER TO 2", 63834, 4000, None, 106000.0],
+        [date(2026, 1, 10), date(2026, 1, 10), "BY TRANSFER-UPI/CR/3/SUNITA", "TRANSFER FROM 3", 3944, None,
+         21000, 127000.0],  # 1 Oct, day and month exchanged by Excel
+        [date(2026, 2, 10), date(2026, 2, 10), "CASH DEPOSIT-CASH", "/", 3944, None, 50000, 177000.0],
+        ["13-10-2026", "13-10-2026", "TO TRANSFER-INB--", "TRANSFER TO 4", 99922, 7000, None, 170000.0],
+        ["14-10-2026", "14-10-2026", "BY TRANSFER-NEFT*SBIN/5/ANIL", "TRANSFER FROM 5", 4430, None, 3000, 173000.0],
+    ]
+    [statement] = read_statements(_workbook({"NGR-7592": rows}), "NGR-7592.xlsx", since=date(2026, 9, 1),
+                                  today=date(2026, 12, 19))
+    assert [(t.txn_date, t.direction, t.amount) for t in statement.transactions] == [
+        (date(2026, 9, 29), "CR", Decimal(10000)), (date(2026, 9, 30), "DR", Decimal(4000)),
+        (date(2026, 10, 1), "CR", Decimal(21000)), (date(2026, 10, 2), "CR", Decimal(50000)),
+        (date(2026, 10, 13), "DR", Decimal(7000)), (date(2026, 10, 14), "CR", Decimal(3000))]
+    assert statement.transactions[0].narration.startswith("BY TRANSFER-UPI")
+    assert statement.account_number == "NGR-7592"
+
+
+def test_a_layout_that_changes_part_way_reads_the_cr_dr_mark() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    header = [None, "Tran Date", "CHQNO", "PARTICULARS", "DR", "CR", "BAL"]
+    rows = [header,
+            [None, "28-09-2026", "-", "NEFT/N1/UTKAL", None, 350000.0, 500000.0],
+            [None, "29-09-2026", "-", "INB/IFT/Krishna", 9320.0, None, 490680.0],
+            # Axis's newer export: amount, then a CR / DR mark, in the same two columns
+            [None, "16/10/2026", "16/10/2026", "NEFT/HDFCH01/UTKA", "29,98,994.64", "CR", "34,89,674.64"],
+            [None, "17/10/2026", "17/10/2026", "INB/1005378480/ODISHA", "30000", "DR", "34,59,674.64"]]
+    [statement] = read_statements(_workbook({"Sheet1": rows}), "AXIS-707.xlsx", since=date(2026, 9, 1),
+                                  today=date(2026, 12, 19))
+    assert [(t.txn_date, t.direction, t.amount) for t in statement.transactions] == [
+        (date(2026, 9, 28), "CR", Decimal(350000)), (date(2026, 9, 29), "DR", Decimal(9320)),
+        (date(2026, 10, 16), "CR", Decimal("2998994.64")), (date(2026, 10, 17), "DR", Decimal(30000))]
+    assert (statement.bank_name, statement.account_number) == ("Axis Bank", "AXIS-707")
+
+
+def test_a_year_typed_wrong_and_old_rows_and_blank_rows() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    rows = [["", "_00000041318716554"], ["Start Date :", date(2023, 4, 1)], SBI_HEADER,
+            [date(2023, 1, 4), date(2023, 1, 4), "OLD ROW", "/", 1, 12500, None, 993573.41],  # 1 Apr 2023
+            ["12-10-2026", "12-10-2026", "BY TRANSFER-UPI/CR/1/A", "/", 1, None, 100, 993673.41]]
+    rows += [[None] * 8] * 2000  # a sheet formatted down to its last row
+    rows += [["13-10-2027", "13-10-2027", "BY TRANSFER-UPI/CR/2/B", "/", 1, None, 4642, 998315.41],  # 13 Oct 2026
+             ["14-10-2026", "14-10-2026", "BY TRANSFER-UPI/CR/3/C", "/", 1, None, 50, 998365.41]]
+    [statement] = read_statements(_workbook({"SBI-6554": rows}), "SBI-6554.xlsx", since=date(2026, 9, 1),
+                                  today=date(2026, 12, 19))
+    assert [t.txn_date for t in statement.transactions] == [date(2026, 10, 12), date(2026, 10, 13),
+                                                            date(2026, 10, 14)]
+    assert statement.account_number == "41318716554"  # printed, leading zeros dropped
+    assert (statement.period_from, statement.period_to) == (date(2026, 10, 12), date(2026, 10, 14))
+    assert any("before 01 Sep 2026" in n for n in statement.notes)
+
+
+def test_newest_first_statements_are_read_the_other_way_round() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    rows = [SBI_HEADER,
+            ["14-10-2026", "14-10-2026", "C", "/", 1, None, 50, 300.0],
+            [date(2026, 3, 10), date(2026, 3, 10), "B", "/", 1, None, 100, 250.0],  # 10 Mar or 3 Oct
+            ["25-09-2026", "25-09-2026", "A", "/", 1, None, 150, 150.0]]
+    [statement] = read_statements(_workbook({"x": rows}), "SBI-1234.xlsx", today=date(2026, 12, 19))
+    assert [t.txn_date for t in statement.transactions] == [date(2026, 10, 14), date(2026, 10, 3), date(2026, 9, 25)]
+
+
+def test_an_account_is_named_by_its_file_or_left_for_the_uploader() -> None:
+    from audit_core.bank_statement_parsers import read_statements
+    rows = [SBI_HEADER, ["14-10-2026", "14-10-2026", "C", "/", 1, None, 50, 300.0]]
+    data = _workbook({"x": rows})
+    assert read_statements(data, "HDFC-44.xlsx")[0].account_number == "HDFC-44"
+    assert read_statements(data, "utkal_SBI-6050.xlsx")[0].bank_name == "State Bank of India"
+    assert read_statements(data, "statement.xlsx")[0].account_number is None
+
+
+def test_one_account_named_two_ways_is_one_account() -> None:
+    from audit_core.uc03_p2_bank_statements import same_account
+    assert same_account("SBI-6554", ["41318716554", "41318387493"]) == "41318716554"
+    assert same_account("41318716554", ["SBI-6554", "SBI-7493"]) == "SBI-6554"
+    assert same_account("SBI-788", ["41318716554"]) == "SBI-788"
+    assert same_account("SBI-44", ["HDFC-44"]) == "SBI-44"  # two digits do not tie accounts

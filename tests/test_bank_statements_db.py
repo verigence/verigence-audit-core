@@ -121,14 +121,15 @@ def _as_runtime(c, tenant_id):
     c.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
 
 
-def _upload(d, data: bytes = STATEMENT, name: str = "statement.csv"):
+def _upload(d, data: bytes = STATEMENT, name: str = "statement.csv", account: str | None = None):
     with d.engine.begin() as c, \
             mock.patch.object(bs, "_access", return_value={"ADMIN"}), \
             mock.patch.object(bs, "_dealers", return_value=[{"dealerId": str(d.dealer_id)}]), \
             mock.patch.object(bs, "_name_of", return_value="Tester"):
         _as_runtime(c, d.tenant_id)
         read = bs.upload_bank_statement(d.tenant_id, SimpleNamespace(subject="user-1"), None, c,
-                                        UploadFile(io.BytesIO(data), filename=name), d.dealer_id, None)
+                                        UploadFile(io.BytesIO(data), filename=name), d.dealer_id, None,
+                                        None, account)
         assert read["checking"] is True
         # the worker's BANK_RECONCILE job, queued by the upload, done here
         assert c.execute(text("SELECT count(*) FROM auditcore.p2_worker_jobs WHERE job_kind = 'BANK_RECONCILE' "
@@ -408,3 +409,26 @@ def test_the_report_lists_the_journeys_partly_and_fully_verified(dealer):
     book = load_workbook(io.BytesIO(bs.build_not_verified_workbook(report)))
     assert book["Journeys partly verified"].max_row == 2
     assert book["Journeys fully verified"].max_row == 1 + len(fully)
+
+
+UNPRINTED = b"""Txn Date,Value Date,Description,Ref No,Debit,Credit,Balance
+03/11/2026,03/11/2026,BY TRANSFER-UPI/CR/630700000009/SOMEONE,,,"1,000.00","1,000.00"
+"""
+
+
+def test_a_statement_that_names_no_account_is_refused_until_one_is_given(dealer):
+    """Product owner 2026-12-19: a dealership has three to five SBI accounts; a statement
+    with no account would replace another account's statement of the same period."""
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as refused:
+        _upload(dealer, UNPRINTED, "statement.csv")
+    assert "account number" in refused.value.detail
+    first = _upload(dealer, UNPRINTED, "statement.csv", account="7493")
+    second = _upload(dealer, UNPRINTED, "SBI-788.csv")  # another account, the same period
+    assert (first["accountNumber"], second["accountNumber"]) == ("7493", "SBI-788")
+    with dealer.engine.begin() as c:
+        _as_runtime(c, dealer.tenant_id)
+        active = c.execute(text("""SELECT account_number FROM auditcore.p2_bank_statements
+                                   WHERE tenant_id = :t AND dealer_id = :d AND status = 'ACTIVE'"""),
+                           {"t": dealer.tenant_id, "d": dealer.dealer_id}).scalars().all()
+    assert sorted(active) == ["7493", "SBI-788"]

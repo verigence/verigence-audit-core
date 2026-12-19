@@ -211,7 +211,8 @@ def bank_from_text(text: str, file_name: str = "") -> tuple[str | None, str | No
     if "OPTRANSACTIONHISTORY" in file_name.upper().replace(" ", ""):
         return "ICICI Bank", ifsc  # ICICI Corporate Internet Banking's export name
     # a workbook sheet named for its account ("SBI-788", "AXIS-707", "indusind-8130...")
-    short = re.match(r"\s*(SBI|AXIS|HDFC|ICICI|INDUSIND|KOTAK|PNB|BOB|CANARA|UCO|IDFC|YES)\b", file_name.upper())
+    short = re.search(r"(?<![A-Z])(SBI|AXIS|HDFC|ICICI|INDUSIND|KOTAK|PNB|BOB|CANARA|UCO|IDFC|YES)(?![A-Z])",
+                      file_name.upper())
     if short:
         return {"SBI": "State Bank of India", "AXIS": "Axis Bank", "HDFC": "HDFC Bank", "ICICI": "ICICI Bank",
                 "INDUSIND": "IndusInd Bank", "KOTAK": "Kotak Mahindra Bank", "PNB": "Punjab National Bank",
@@ -274,14 +275,19 @@ def references_in(narration: str) -> list[str]:
     return [r for r in out if not (r in seen or seen.add(r))]
 
 
-def statement_from_rows(file_format: str, rows: list[list[Any]], file_name: str) -> Statement:
-    """A tabular statement (Excel, CSV, HTML table): find the header, read the rows."""
+def statement_from_rows(file_format: str, rows: list[list[Any]], file_name: str,
+                        limit: int | None = MAX_TRANSACTIONS) -> Statement:
+    """A tabular statement (Excel, CSV, HTML table): find the header, read the rows. A
+    sheet with no header row (a dealership's own copy of the bank's export, 2026-12-19) has
+    its columns worked out from the rows themselves (``infer_columns``)."""
     header_at, columns = _find_header(rows)
+    if header_at is None:
+        header_at, columns = infer_columns(rows)
     if header_at is None:
         raise StatementUnreadable(
             "No transaction table was found: a bank statement has a header row naming the date, the narration "
             "(description / particulars) and the amounts (debit / credit, or an amount with Cr/Dr).")
-    preamble = [" ".join(str(c) for c in r if c not in (None, "")) for r in rows[:header_at]]
+    preamble = [" ".join(str(c) for c in r if c not in (None, "")) for r in rows[:max(header_at, 0)]]
     head_text = "\n".join(preamble)
     bank, ifsc = bank_from_text(head_text, file_name)
     period = period_from_text(head_text)
@@ -290,12 +296,17 @@ def statement_from_rows(file_format: str, rows: list[list[Any]], file_name: str)
         account_holder=holder_from_lines(preamble), ifsc=ifsc, period_from=period[0], period_to=period[1],
         opening_balance=None, closing_balance=None,
     )
+    undated = 0
     for r in rows[header_at + 1:]:
-        if len(statement.transactions) >= MAX_TRANSACTIONS:
+        if limit is not None and len(statement.transactions) >= limit:
             break
         txn = _txn_from_row(r, columns)
         if txn is not None:
             statement.transactions.append(txn)
+        elif _undated_amount_row(r, columns):
+            undated += 1
+    if undated:
+        statement.notes.append(f"{undated} row{'s' if undated > 1 else ''} with an amount but no date left out")
     _finish(statement)
     return statement
 
@@ -349,18 +360,44 @@ def _cell(row: list[Any], columns: dict[str, int], key: str) -> Any:
     return row[i] if i is not None and i < len(row) else None
 
 
+def _date_kind(value: Any) -> str | None:
+    """CELL: Excel stored a date (day and month may be exchanged, see resolve_dates);
+    TEXT: a date typed as text, read day first."""
+    if isinstance(value, (datetime, date)):
+        return "CELL"
+    return "TEXT" if parse_date(value) is not None else None
+
+
+_SIDE_MARKS = {"CR": CREDIT, "C": CREDIT, "CREDIT": CREDIT, "DR": DEBIT, "D": DEBIT, "DEBIT": DEBIT}
+
+
 def _txn_from_row(row: list[Any], columns: dict[str, int]) -> Transaction | None:
-    txn_date = parse_date(_cell(row, columns, "txn_date"))
-    value_date = parse_date(_cell(row, columns, "value_date"))
+    date_cell = _cell(row, columns, "txn_date")
+    txn_date = parse_date(date_cell)
+    value_cell = _cell(row, columns, "value_date")
+    value_date = parse_date(value_cell)
     if txn_date is None and value_date is None:
-        return None
+        # A sheet whose layout moves part way (Axis: the dates one column on after a change of
+        # export, 2026-12-19): the row's own date, in its first cells.
+        for cell in row[:4]:
+            if _date_kind(cell) is not None:
+                date_cell, txn_date = cell, parse_date(cell)
+                break
+        if txn_date is None:
+            return None
     narration = re.sub(r"\s+", " ", str(_cell(row, columns, "narration") or "")).strip()
     if re.search(r"OPENING BALANCE|CLOSING BALANCE|BROUGHT FORWARD|CARRIED FORWARD", narration.upper()):
         return None
-    debit, _ = parse_money(_cell(row, columns, "debit"))
-    credit, _ = parse_money(_cell(row, columns, "credit"))
+    debit_cell, credit_cell = _cell(row, columns, "debit"), _cell(row, columns, "credit")
+    debit, _ = parse_money(debit_cell)
+    credit, _ = parse_money(credit_cell)
     amount, side = None, None
-    if credit:
+    # Debit / Credit columns holding an amount and a CR / DR mark instead (Axis, after a change
+    # of export part way through the sheet, 2026-12-19): the mark says the side.
+    marks = {_SIDE_MARKS.get(_norm(debit_cell)), _SIDE_MARKS.get(_norm(credit_cell))} - {None}
+    if len(marks) == 1 and (debit or credit) and not (debit and credit):
+        amount, side = (debit or credit), marks.pop()
+    elif credit:
         amount, side = credit, CREDIT
     elif debit:
         amount, side = debit, DEBIT
@@ -379,7 +416,86 @@ def _txn_from_row(row: list[Any], columns: dict[str, int]) -> Transaction | None
         txn_date=txn_date or value_date, value_date=value_date or txn_date, narration=narration[:1000],
         reference=reference, cheque_number=cheque, amount=amount, direction=side, balance=balance,
         bank_txn_id=_clean_ref(_cell(row, columns, "bank_txn_id")),
+        raw={"date_kind": _date_kind(date_cell if txn_date is not None else value_cell),
+             "value_kind": _date_kind(value_cell)},
     )
+
+
+def _undated_amount_row(row: list[Any], columns: dict[str, int]) -> bool:
+    """A row carrying money but no date (a row shifted a column by the bank's export): it is
+    left out and counted, never guessed."""
+    if any(_date_kind(c) is not None for c in row[:4]):
+        return False
+    money = [c for c in row if isinstance(c, (int, float, Decimal)) and not isinstance(c, bool) and c]
+    narration = _cell(row, columns, "narration")
+    return len(money) >= 2 and bool(narration) and not re.search(
+        r"OPENING BALANCE|CLOSING BALANCE|TOTAL|BROUGHT FORWARD|CARRIED FORWARD", _norm(narration))
+
+
+def _number(value: Any) -> Decimal | None:
+    if value is None or value == "" or isinstance(value, (bool, datetime, date)):
+        return None
+    if isinstance(value, str) and _date_kind(value) is not None:
+        return None
+    amount, side = parse_money(value)
+    if amount is None:
+        return None
+    return -amount if side == DEBIT and isinstance(value, (int, float, Decimal)) else amount
+
+
+def infer_columns(rows: list[list[Any]]) -> tuple[int | None, dict[str, int]]:
+    """The columns of a table that has no header row, worked out from its rows (2026-12-19:
+    an SBI export with its header row cut off): the date is the first column holding dates,
+    the narration the column of longest text, and the debit, credit and balance the three
+    money columns whose figures add up row after row -- previous balance - debit + credit =
+    balance (or + debit - credit, an overdraft or loan account printed the other way). Only
+    taken when the balances add up on at least four rows in five."""
+    dated = [r for r in rows[:400] if any(_date_kind(c) is not None for c in r[:3])]
+    if len(dated) < 5:
+        return None, {}
+    width = max(len(r) for r in dated)
+    date_cols = [i for i in range(min(width, 4))
+                 if sum(1 for r in dated if i < len(r) and _date_kind(r[i]) is not None) >= len(dated) * 0.8]
+    if not date_cols:
+        return None, {}
+    money_cols = [i for i in range(width) if i not in date_cols
+                  and sum(1 for r in dated if i < len(r) and _number(r[i]) is not None) >= len(dated) * 0.2]
+    best: tuple[float, dict[str, int]] = (0.0, {})
+    for bal in money_cols:
+        for dr in money_cols:
+            for cr in money_cols:
+                if len({bal, dr, cr}) < 3:
+                    continue
+                for sign in (1, -1):
+                    good = total = 0
+                    previous = None
+                    for r in dated:
+                        b = _number(r[bal]) if bal < len(r) else None
+                        if b is None:
+                            continue
+                        d = (_number(r[dr]) if dr < len(r) else None) or Decimal(0)
+                        c = (_number(r[cr]) if cr < len(r) else None) or Decimal(0)
+                        if previous is not None and (d or c):
+                            total += 1
+                            good += abs(previous + sign * (c - abs(d)) - b) < Decimal("0.02")
+                        previous = b
+                    if total >= 4 and good / total > best[0]:
+                        best = (good / total, {"debit": dr, "credit": cr, "balance": bal})
+    if best[0] < 0.8:
+        return None, {}
+    columns = dict(best[1])
+    columns["txn_date"] = date_cols[0]
+    if len(date_cols) > 1:
+        columns["value_date"] = date_cols[1]
+    texts = [i for i in range(width) if i not in columns.values()]
+    lengths = {i: sum(len(str(r[i])) for r in dated if i < len(r) and isinstance(r[i], str)) for i in texts}
+    if not lengths or max(lengths.values()) == 0:
+        return None, {}
+    columns["narration"] = max(lengths, key=lambda i: lengths[i])
+    others = [i for i in texts if i != columns["narration"] and lengths.get(i)]
+    if others:
+        columns["reference"] = max(others, key=lambda i: lengths[i])
+    return -1, columns
 
 
 def _clean_ref(value: Any) -> str | None:
@@ -908,13 +1024,95 @@ def repaired_dates(dates: list[date | None]) -> list[date | None]:
     return out
 
 
-def _since(rows: list[list[Any]], since: date | None) -> list[list[Any]]:
-    """The rows of a sheet from ``since`` on, judged by their dates put right -- and every row
-    without a date (header, preamble, a narration carried to the next line)."""
-    if since is None:
-        return rows
-    dates = repaired_dates([_row_date(r) for r in rows])
-    return [row for row, day in zip(rows, dates) if day is None or day >= since]
+def _candidates(day: date, kind: str | None, today: date) -> list[tuple[date, int]]:
+    """The readings a row's date can have, each with its cost: as stored; day and month
+    exchanged when Excel stored it (a CELL date of day 12 or less); and, for a date after
+    today -- a year typed wrong ("13-10-2027" on an SBI export, 2026-12-19) -- the same day
+    and month in this year or the last."""
+    out: list[tuple[date, int]] = [(day, 0)]
+    if kind != "TEXT":
+        other = _swapped(day)
+        if other is not None:
+            out.append((other, 0))
+    late = today + timedelta(days=1)
+    for value, _ in list(out):
+        if value > late:
+            for year in (today.year, today.year - 1):
+                try:
+                    moved = value.replace(year=year)
+                except ValueError:
+                    continue
+                if moved <= late:
+                    out.append((moved, 50))
+    kept = [(v, c) for v, c in out if v <= late]
+    return kept or [(v, c + 10_000) for v, c in out]
+
+
+def _fit(cands: list[list[tuple[date, int]]]) -> tuple[float, list[date]]:
+    """The readings, one a row, that run in date order with the smoothest steps: a step back
+    costs a great deal, a step forward its square in days, up to a month (a statement moves
+    day by day)."""
+    INF = float("inf")
+    cost = [float(c) for _, c in cands[0]]
+    back: list[list[int]] = []
+    for i in range(1, len(cands)):
+        prev = cands[i - 1]
+        row_cost, row_back = [], []
+        for value, own in cands[i]:
+            best, arg = INF, 0
+            for j, (pv, _) in enumerate(prev):
+                gap = (value - pv).days
+                # A step forward costs its square up to a month: past that, a gap is a gap however
+                # long (an account quiet for weeks, or rows left from another year), and the short
+                # steps around it decide the reading.
+                step = min(gap, 31) ** 2 if gap >= 0 else 10_000_000 + min(-gap, 400) ** 2
+                total = cost[j] + step
+                if total < best:
+                    best, arg = total, j
+            row_cost.append(best + own)
+            row_back.append(arg)
+        cost = row_cost
+        back.append(row_back)
+    at = min(range(len(cost)), key=lambda k: cost[k])
+    total = cost[at]
+    picked = [at]
+    for row_back in reversed(back):
+        at = row_back[at]
+        picked.append(at)
+    picked.reverse()
+    return total, [cands[i][k][0] for i, k in enumerate(picked)]
+
+
+def resolve_dates(transactions: list[Transaction], today: date | None = None) -> int:
+    """Every row's date read right, over the whole sheet and before any cut-off (2026-12-19:
+    thirteen Utkal exports). Excel stores a day-first date it can read with day and month
+    exchanged (a date of day 12 or less) and leaves the others as text; sheets mix the two,
+    and some parts are stored right. A statement runs in date order (oldest first, or newest
+    first), so of a row's readings (``_candidates``) the one that keeps the run in order is
+    taken -- worked out for the whole sheet at once (``_fit``), both ways round. Returns how
+    many dates were changed."""
+    today = today or date.today()  # noqa: DTZ011 -- a calendar day; callers pass the tenant's
+    rows = [t for t in transactions if t.txn_date is not None]
+    if not rows:
+        return 0
+    cands = [_candidates(t.txn_date, t.raw.get("date_kind"), today) for t in rows]
+    forward = _fit(cands)
+    backward = _fit(cands[::-1])
+    picked = forward[1] if forward[0] <= backward[0] else backward[1][::-1]
+    changed = 0
+    for t, day in zip(rows, picked):
+        if day == t.txn_date:
+            continue
+        old = t.txn_date
+        if t.value_date is not None:
+            if t.value_date == old:
+                t.value_date = day
+            else:
+                readings = [v for v, _ in _candidates(t.value_date, t.raw.get("value_kind"), today)]
+                t.value_date = min(readings, key=lambda v: abs((v - day).days))
+        t.txn_date = day
+        changed += 1
+    return changed
 
 
 def repair_swapped_dates(transactions: list[Transaction]) -> int:
@@ -948,18 +1146,23 @@ def _excel_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
         for sheet in workbook.worksheets:
             rows = []
             for row in sheet.iter_rows(values_only=True):
+                # A sheet formatted to its last row (HDFC: a million rows, 2026-12-19) holds
+                # mostly blank rows: they are not rows of the statement.
+                if not any(c is not None and c != "" for c in row):
+                    continue
                 rows.append(list(row))
                 total += 1
                 if total > MAX_WORKBOOK_ROWS:
                     raise StatementUnreadable("The workbook has more than 4 lakh rows; upload the months needed.")
-            if _find_header(rows[:80])[0] is not None:
+            if _find_header(rows[:80])[0] is not None or infer_columns(rows)[0] is not None:
                 out.append((sheet.title, rows))
         return out
     finally:
         workbook.close()
 
 
-def read_statements(data: bytes, file_name: str, since: date | None = None) -> list[Statement]:
+def read_statements(data: bytes, file_name: str, since: date | None = None,
+                    today: date | None = None) -> list[Statement]:
     """Every account statement in the file. A workbook with a transaction table on several
     sheets (one sheet an account, as a dealership keeps its accounts) is one statement a sheet,
     the sheet's name its account when none is printed. With ``since``, rows dated before it are
@@ -967,6 +1170,7 @@ def read_statements(data: bytes, file_name: str, since: date | None = None) -> l
     if data[:5] == b"%PDF-" or file_name.lower().endswith(".pdf") or data[:2] != b"PK":
         statements = [read_statement(data, file_name)]
         named = False
+        title_of: dict[int, str] = {}
     else:
         sheets = _excel_sheets(data)
         if not sheets:
@@ -975,29 +1179,63 @@ def read_statements(data: bytes, file_name: str, since: date | None = None) -> l
                 "(description / particulars) and the amounts (debit / credit, or an amount with Cr/Dr).")
         named = len(sheets) > 1
         statements = []
+        title_of = {}
         for title, rows in sheets:
             try:
-                statement = statement_from_rows("XLSX", _since(rows, since),
-                                                f"{title} {file_name}" if named else file_name)
+                statement = statement_from_rows("XLSX", rows, f"{title} {file_name}" if named else file_name,
+                                                limit=None)
             except StatementUnreadable:
                 if named:
                     continue
                 raise
             if named:
                 statement.notes.append(f"Sheet {title}")
-                if not statement.account_number:
-                    statement.account_number = title.strip()[:40]
+                title_of[id(statement)] = title
             statements.append(statement)
     for statement in statements:
-        repaired = repair_swapped_dates(statement.transactions)
+        repaired = resolve_dates(statement.transactions, today)
+        left_out = 0
         if since is not None:
-            statement.transactions = [t for t in statement.transactions if t.txn_date is None or t.txn_date >= since]
-        if repaired or since is not None or named:
-            dates = [t.txn_date for t in statement.transactions if t.txn_date]
-            statement.period_from, statement.period_to = (min(dates), max(dates)) if dates else (None, None)
+            kept = [t for t in statement.transactions if t.txn_date is None or t.txn_date >= since]
+            left_out = len(statement.transactions) - len(kept)
+            statement.transactions = kept
+        if len(statement.transactions) > MAX_TRANSACTIONS:
+            raise StatementUnreadable(
+                f"The statement has {len(statement.transactions)} transactions from the first day it is checked "
+                f"from; upload it in parts of at most {MAX_TRANSACTIONS}.")
+        # The period is the transactions' own: a header's "Start Date" can be another export's.
+        dates = [t.txn_date for t in statement.transactions if t.txn_date]
+        statement.period_from, statement.period_to = (min(dates), max(dates)) if dates else (None, None)
         if repaired:
-            statement.notes.append(f"{repaired} dates with day and month exchanged put right")
+            statement.notes.append(f"{repaired} dates put right (day and month exchanged by Excel, or a year typed "
+                                   "wrong)")
+        if left_out:
+            statement.notes.append(f"{left_out} rows dated before {since:%d %b %Y} not kept")
+        _name_account(statement, title_of.get(id(statement)) if named else None, file_name)
     return [s for s in statements if s.transactions]
+
+
+def account_key(value: str | None) -> str | None:
+    """An account's printed number as one key: no spaces, no leading zeros (SBI prints
+    00000041318716554 for 41318716554)."""
+    if not value:
+        return None
+    text = re.sub(r"\s+", "", str(value)).upper()
+    return text.lstrip("0") or text if text.isdigit() else text
+
+
+def _name_account(statement: Statement, sheet_title: str | None, file_name: str) -> None:
+    """Every statement names its account, so that a dealership's several accounts at one bank
+    (SBI: three to five, 2026-12-19) are kept apart: the number the statement prints; else
+    the sheet's name in a workbook of accounts ("SBI-788"); else the file's own name when it
+    carries the account's digits ("SBI-6666.xlsx")."""
+    statement.account_number = account_key(statement.account_number)
+    if statement.account_number:
+        return
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", (sheet_title or file_name or "").strip())
+    if re.search(r"[0-9]{2,}", stem):
+        statement.account_number = re.sub(r"\s+", "-", stem.strip(" -_"))[:40]
+        statement.notes.append("Account named from the " + ("sheet" if sheet_title else "file") + " name")
 
 
 def read_statement(data: bytes, file_name: str) -> Statement:
@@ -1009,6 +1247,20 @@ def read_statement(data: bytes, file_name: str) -> Statement:
 
 
 __all__ = [
-    "CREDIT", "DEBIT", "ScannedPdf", "Statement", "StatementUnreadable", "Transaction", "bank_from_text",
-    "parse_date", "parse_money", "read_statement", "read_statements", "references_in", "repair_swapped_dates",
+    "CREDIT",
+    "DEBIT",
+    "ScannedPdf",
+    "Statement",
+    "StatementUnreadable",
+    "Transaction",
+    "account_key",
+    "bank_from_text",
+    "infer_columns",
+    "parse_date",
+    "parse_money",
+    "read_statement",
+    "read_statements",
+    "references_in",
+    "repair_swapped_dates",
+    "resolve_dates",
 ]
