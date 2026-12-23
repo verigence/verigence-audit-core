@@ -56,6 +56,10 @@ def head(report, b):
     if report == "insurance":
         n = b["network"]
         return {"basis": b["basis"], "network": n, "statementCheck": b["statementCheck"],
+                # PV / CV / EV (product owner 2026-12-23): the rows add up to the network's deliveries.
+                "categories": [(r["label"], r["deals"], r["inhouse"], r["inhousePercent"], r["outside"], r["noPolicy"], r["lostPremium"]) for r in b["categories"]],
+                "categoriesAddUp": sum(r["deals"] for r in b["categories"]) == n["deals"],
+                "dealerCategories": [(r["parent"], r["label"], r["deals"], r["inhouse"], r["inhousePercent"], r["outside"]) for r in b["dealerCategories"]],
                 "dealers": [(r["label"], r["deals"], r["inhousePercent"], r["expectedPercent"], r["gapPolicies"], r["lostPremium"]) for r in b["dealers"]],
                 "outlets worst gap": sorted(((r["label"], r["deals"], r["inhousePercent"], r["expectedPercent"], r["gapPolicies"]) for r in b["outlets"]), key=lambda x: x[4])[:5],
                 "models": [(r["label"], r["deals"], r["inhousePercent"], r["inhouseRate"], r["outsideRate"]) for r in b["models"][:8]],
@@ -192,6 +196,10 @@ for tenant_id, name in tenants:
                     out[f"{report}ConsultantSpread"] = None if not spread else [
                         len(spread), spread[0], spread[len(spread) // 2], spread[-1]]
                 if report == "insurance":
+                    # The dealership's insurance by category and model by model (product owner 2026-12-23).
+                    j(f"insurance by category and model {dealer['dealer']}", {
+                        "categories": [(r["label"], r["deals"], r["inhouse"], r["outside"], r["noPolicy"]) for r in body["categories"]],
+                        "models": [(r["label"], r["parent"], r["deals"], r["inhouse"], r["outside"], r["noPolicy"]) for r in body["models"]]})
                     out["outsideInsurers"] = [(i["insurer"], i["outside"]) for i in
                                               sorted(body["insurers"], key=lambda i: -i["outside"])[:4]]
                     out["statementCheck"] = body["statementCheck"]

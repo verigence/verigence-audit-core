@@ -66,6 +66,13 @@ Receipts (``uc03_p2_audit_rules``)
 Model
     the catalogue model of the resolved SKU; a Journey with no SKU is "Model not
     resolved" and stays in the totals.
+Vehicle category -- PV, CV or EV (product owner 2026-12-23: "for insurance need to show
+break up EV, CV, PV wise ... use the price masters which has that information")
+    the price masters' category of the Journey's own model (``journey_products.
+    vehicle_category``, kept in step with the SKU). A Journey with no SKU takes the
+    category of the model its DMS delivery / booking row names: the price-master model
+    of that name, else what that name is on the Journeys whose SKU is set. A Journey
+    neither names is "Category not set" and stays in the totals.
 District
     the district on the customer's address as read, spellings of one district folded
     together; a Journey with a PIN and no district takes the district its PIN's other
@@ -123,6 +130,15 @@ RTO_DOCUMENT = "rto_challan"
 
 # A group with fewer deals than this is shown, and marked as too small to read a rate from.
 THIN_SAMPLE = 10
+# The vehicle categories, in the order every report lists them, and the price masters' segment
+# each one is (auditcore.segments; migration 0148).
+CATEGORIES = ("PV", "CV", "EV")
+CATEGORY_NAMES = {"PV": "Passenger vehicles", "CV": "Commercial vehicles", "EV": "Electric vehicles"}
+CATEGORY_NOT_SET = "Category not set"
+_SEGMENT_CATEGORY = {"PASSENGER_VEHICLE": "PV", "COMMERCIAL": "CV", "BATTERY_ELECTRIC": "EV"}
+# A DMS model name no price-master model carries ("CAMPER", "NEW THAR") stands for the category
+# it is on the Journeys whose SKU is set: on this many of them at least, and this share of them.
+CATEGORY_SEEN_MIN, CATEGORY_SEEN_SHARE = 3, 0.9
 # Discount control: a deal is an outlier above either mark.
 OUTLIER_PERCENT = 5.0
 OUTLIER_AMOUNT = 200_000
@@ -443,6 +459,84 @@ def _rows(connection: Connection, sql: str, **params: Any) -> list[dict[str, Any
     return [dict(r) for r in connection.execute(text(sql), params).mappings().all()]
 
 
+# The price masters' models of the Project's make, each with its category.
+_MASTER_CATEGORIES_SQL = """
+    SELECT pm.model_name, seg.segment_code
+    FROM auditcore.product_models pm
+    JOIN auditcore.segments seg ON seg.segment_id = pm.segment_id
+    WHERE pm.oem_id IN (SELECT p.oem_id FROM auditcore.projects p WHERE p.tenant_id = :t)
+"""
+
+# The model the DMS names for a Journey: the delivery dump's row before the booking dump's
+# (product owner 2026-11-29: the DMS delivery dump is the final word on the model), the newest
+# dump first.
+_DMS_MODELS_SQL = """
+    SELECT DISTINCT ON (r.journey_id) r.journey_id, r.model
+    FROM auditcore.p2_dms_dump_rows r
+    JOIN auditcore.p2_dms_dumps u
+      ON u.tenant_id = r.tenant_id AND u.dump_id = r.dump_id AND u.status = 'ACTIVE'
+    WHERE r.tenant_id = :t AND r.journey_id IS NOT NULL AND NULLIF(btrim(r.model), '') IS NOT NULL
+    ORDER BY r.journey_id, (r.dump_kind = 'DELIVERY') DESC, u.business_date DESC, u.uploaded_at_utc DESC, r.row_no
+"""
+
+
+def _name_key(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def vehicle_category(fact: dict[str, Any]) -> str | None:
+    """PV, CV or EV: the Journey's own, else the one its DMS model gave (``resolve_categories``)."""
+    return fact.get("vehicleCategory") or fact.get("category")
+
+
+def category_group(fact: dict[str, Any]) -> tuple[str, str, None]:
+    """The (key, label, parent) of a Journey in a report's "by category" cut."""
+    category = vehicle_category(fact)
+    return category or "-", category or CATEGORY_NOT_SET, None
+
+
+def category_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A "by category" cut in the one order every report lists it: PV, CV, EV, then not set."""
+    order = {key: index for index, key in enumerate(CATEGORIES)}
+    return sorted(rows, key=lambda r: order.get(r["key"], len(order)))
+
+
+def resolve_categories(facts: list[dict[str, Any]], *, master: dict[str, str], dms_models: dict[str, str]) -> None:
+    """Sets ``vehicleCategory`` and ``vehicleCategoryFrom`` on every fact. A Journey with a SKU
+    keeps its own category (``SKU``). One without takes the category of the model its DMS row
+    names (``DMS``): the price-master model of that name (``master``: name key -> category), else
+    what that name is on the Journeys whose SKU is set, when they agree. Nothing is guessed from a
+    name that only resembles a model's (a "BOLERO PIK-UP" is not a Bolero)."""
+    seen: dict[str, Counter[str]] = defaultdict(Counter)
+    for fact in facts:
+        fact["vehicleCategory"], fact["vehicleCategoryFrom"] = fact.get("category"), ("SKU" if fact.get("category") else None)
+        key = _name_key(dms_models.get(fact["journeyId"]))
+        if key and fact.get("category"):
+            seen[key][fact["category"]] += 1
+    for fact in facts:
+        key = _name_key(dms_models.get(fact["journeyId"]))
+        if fact["vehicleCategory"] or not key:
+            continue
+        category = master.get(key)
+        if category is None and key in seen:
+            most, n = seen[key].most_common(1)[0]
+            total = sum(seen[key].values())
+            if total >= CATEGORY_SEEN_MIN and n >= CATEGORY_SEEN_SHARE * total:
+                category = most
+        if category:
+            fact["vehicleCategory"], fact["vehicleCategoryFrom"] = category, "DMS"
+
+
+def load_categories(connection: Connection, *, tenant_id: str, facts: list[dict[str, Any]]) -> None:
+    master: dict[str, str] = {}
+    for r in _rows(connection, _MASTER_CATEGORIES_SQL, t=tenant_id):
+        key, category = _name_key(r["model_name"]), _SEGMENT_CATEGORY.get(str(r["segment_code"] or ""))
+        if key and category:
+            master[key] = category
+    dms_models = {str(r["journey_id"]): r["model"] for r in _rows(connection, _DMS_MODELS_SQL, t=tenant_id)}
+    resolve_categories(facts, master=master, dms_models=dms_models)
+
+
 def load_facts(connection: Connection, *, tenant_id: str) -> list[dict[str, Any]]:
     """One fact per live Journey of the Project, everything the reports read."""
     floor = programme_date_floor() or date(1900, 1, 1)
@@ -611,6 +705,7 @@ def load_facts(connection: Connection, *, tenant_id: str) -> list[dict[str, Any]
             fact["policyEnd"] = parse_extracted_date(value)
 
     out = list(facts.values())
+    load_categories(connection, tenant_id=tenant_id, facts=out)
     _resolve_districts(out, pin_master(connection))
     # A delivery and its date as the Journey list has them (uc03_p2_delivery_facts, 2026-12-08):
     # the VIN / chassis rule and the gate pass's date, not the stage row and the recorded date.
@@ -1039,6 +1134,12 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
 
     agent_rows = outside_agents(deals, premium)
 
+    # PV, CV and EV apart (product owner 2026-12-23), for the network and inside each dealership.
+    by_dealer_category = grouped(lambda f: (
+        f"{f['dealerId'] or '-'}|{vehicle_category(f) or '-'}", vehicle_category(f) or CATEGORY_NOT_SET, f["dealer"]))
+    for row in by_dealer_category:
+        row["dealerId"], _, row["category"] = row["key"].rpartition("|")
+
     # The dealer's own code on the policy while the statement charges no premium: the
     # premium was collected somewhere other than the statement.
     off_statement = [f for f in deals if f["dealerCode"] and not (f["sheet"].get("insurance_amount") or 0) > 0]
@@ -1081,12 +1182,16 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
         "basis": {"liveJourneys": len(facts), "statementDeals": len(deals), "policiesOnFile": len(with_policy),
                   "policiesWithCovers": len(with_covers),
                   "renewalDatesRead": sum(1 for f in with_policy if f["policyEnd"] is not None),
+                  "categoryNotSet": sum(1 for f in deals if not vehicle_category(f)),
                   "thinBelow": THIN_SAMPLE},
         "channelLabels": PLACEMENT_LABELS,
+        "categoryNames": CATEGORY_NAMES,
         "network": channel_block(deals),
         "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
         "models": grouped(lambda f: (f["model"] or MODEL_NOT_RESOLVED, f["model"] or MODEL_NOT_RESOLVED, f["category"])),
+        "categories": category_rows(grouped(category_group)),
+        "dealerCategories": by_dealer_category,
         "outsideAgents": agent_rows,
         "dealerCodeOffStatement": {
             "policies": len(off_statement), "premium": _rupees(sum(premium(f) for f in off_statement)),
@@ -1103,6 +1208,9 @@ def insurance_report(facts: list[dict[str, Any]], *, today: date | None = None) 
             ("Outside agents lists every outside policy, grouped by the agent code "
             "printed on the policy (by the agent's name where no code was read)."),
             "Add-on covers are counted once per policy, on the policies where the cover list was read.",
+            ("PV, CV and EV are the price masters' category of the vehicle's model. A deal whose model is not "
+             "identified yet takes the category of the model its DMS row names; one neither names is listed "
+             "as \"Category not set\"."),
         ],
     }
 
@@ -1584,8 +1692,7 @@ def sales_report(facts: list[dict[str, Any]], *, today: date | None = None) -> d
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
         "models": grouped(
             lambda f: (f["model"] or MODEL_NOT_RESOLVED, f["model"] or MODEL_NOT_RESOLVED, f["category"])),
-        "categories": grouped(
-            lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
+        "categories": category_rows(grouped(category_group)),
         "notes": [
             ("A live Journey is a booking that is not cancelled, not a duplicate and not closed with no "
              "delivery. A delivery is a Journey with its own vehicle's VIN or chassis number on file, as the "

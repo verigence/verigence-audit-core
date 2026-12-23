@@ -463,6 +463,34 @@ def test_insurance_sets_inhouse_against_outside_and_prices_what_went_outside():
     assert [(c["label"], c["deals"]) for c in body["channels"]] == [("In-house", 7), ("Outside", 5)]
 
 
+def test_insurance_on_deliveries_is_broken_up_by_pv_cv_and_ev():
+    """Product owner 2026-12-23: "for insurance need to show break up EV, CV, PV wise"."""
+    inhouse = {"channel": insights.INHOUSE_STATEMENT, "charged": {"insurance_amount": 40000.0}}
+    outside = {"channel": insights.OUTSIDE_UNCONFIRMED}
+    b = {"dealer": "Dealer B", "dealerId": "d2", "outletId": "o2", "outlet": "Outlet 2"}
+    deliveries = (
+        [_fact(category="EV", model="E-SUV", **inhouse, policy=_policy(40000)) for _ in range(3)]
+        + [_fact(category="EV", model="E-SUV", **outside, policy=_policy(30000))]
+        + [_fact(category="CV", model="Truck", **b, **inhouse, policy=_policy(40000))]
+        + [_fact(category="CV", model="Truck", **b, **outside, policy=_policy(24000)) for _ in range(3)]
+        + [_fact(category="PV", **b, **inhouse, policy=_policy(40000)) for _ in range(2)]
+        # No SKU yet: the category its DMS model gave, and one nothing names.
+        + [_fact(category=None, model=None, vehicleCategory="CV", **outside, policy=_policy(24000)), _fact(category=None, model=None)]
+        + [_fact(category="PV", statement=False, **inhouse)]        # no NDC yet: not counted
+    )
+    body = principal.insurance_report(deliveries)
+    rows = body["categories"]
+    assert [(r["key"], r["label"], r["deals"], r["inhouse"], r["outside"]) for r in rows] == [
+        ("PV", "PV", 2, 2, 0), ("CV", "CV", 5, 1, 4), ("EV", "EV", 4, 3, 1), ("-", "Category not set", 1, 0, 1)]
+    assert [r["inhousePercent"] for r in rows] == [100.0, 20.0, 75.0, 0.0]
+    assert sum(r["deals"] for r in rows) == body["network"]["deals"] == 12 and body["basis"]["categoryNotSet"] == 1
+    assert body["categoryNames"]["EV"] == "Electric vehicles"
+    inside = {(r["parent"], r["category"]): (r["deals"], r["inhousePercent"]) for r in body["dealerCategories"]}
+    assert inside == {("Dealer A", "EV"): (4, 75.0), ("Dealer A", "CV"): (1, 0.0), ("Dealer A", "-"): (1, 0.0),
+                      ("Dealer B", "CV"): (4, 25.0), ("Dealer B", "PV"): (2, 100.0)}
+    _uniform_insurance(body)
+
+
 def test_insurance_lists_who_took_the_outside_policies():
     outside = {"channel": insights.OUTSIDE_UNCONFIRMED}
 

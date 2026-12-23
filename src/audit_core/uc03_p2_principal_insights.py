@@ -354,7 +354,7 @@ def register_segments(register: list[dict[str, Any]], facts: list[dict[str, Any]
     family: dict[str, Counter[str]] = defaultdict(Counter)
     for row in register:
         fact = by_id.get(row["journeyId"] or "")
-        row["segment"] = _SEGMENTS.get((fact or {}).get("category") or "")
+        row["segment"] = _SEGMENTS.get(ins.vehicle_category(fact or {}) or "")
         if row["segment"] and row["model"]:
             same[_model_key(row["model"])][row["segment"]] += 1
             family[_model_family(row["model"])][row["segment"]] += 1
@@ -504,7 +504,7 @@ def deliveries_report(deliveries: list[dict[str, Any]], bookings: list[dict[str,
         "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
         "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
-        "categories": grouped(lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
+        "categories": ins.category_rows(grouped(ins.category_group)),
         "notes": [
             ("A delivery is a Journey with its own vehicle's VIN or chassis number on file: the same count the "
              "Journey list shows. It is placed in a month by its delivery date: the gate pass's, else the "
@@ -1150,7 +1150,7 @@ def own_units(deliveries: list[dict[str, Any]], register: list[dict[str, Any]], 
     days: dict[str, Counter[tuple[str, date]]] = {"VERIGENCE": Counter(), "DMS": Counter()}
     for fact in deliveries:
         if fact["deliveryDate"] is not None:
-            segment = _SEGMENTS.get(fact["category"] or "") or "Other"
+            segment = _SEGMENTS.get(ins.vehicle_category(fact) or "") or "Other"
             counts["VERIGENCE"][(fact["dealer"], _month(fact["deliveryDate"]), segment)] += 1
             days["VERIGENCE"][(fact["dealer"], fact["deliveryDate"])] += 1
     for row in register:
@@ -1545,7 +1545,7 @@ def _cuts(deals: list[dict[str, Any]], block: Callable[[list[dict[str, Any]]], d
         "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
         "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
-        "categories": grouped(lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
+        "categories": ins.category_rows(grouped(ins.category_group)),
         "customerTypes": grouped(lambda f: ((f.get("customerType") or "NOT_SET"),
                                             (f.get("customerType") or "Not set").replace("_", " ").title(), None)),
         "priceBands": grouped(lambda f: (price_band(f, sound), price_band(f, sound), None)),
@@ -1621,13 +1621,26 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     compared = [(ins._value(f, "insurance"), f["policy"]["premium"]) for f in deals
                 if _inhouse(f) and f["policy"] and f["policy"].get("premium") and ins._value(f, "insurance")]
     higher = [a - b for a, b in compared if a - b > 100]
+    # PV, CV and EV inside each dealership (product owner 2026-12-23: "for insurance need to show
+    # break up EV, CV, PV wise").
+    in_dealer: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for fact in deals:
+        in_dealer[(fact["dealerId"] or "-", ins.vehicle_category(fact) or "-")].append(fact)
+    dealer_categories = [
+        {"key": f"{dealer}|{category}", "dealerId": dealer, "category": category,
+         "label": ins.CATEGORY_NOT_SET if category == "-" else category, "parent": members[0]["dealer"],
+         "thin": len(members) < ins.THIN_SAMPLE, **block(members)}
+        for (dealer, category), members in in_dealer.items()]
     return {
         "basis": {"deliveries": len(deliveries), "statementDeals": len(deals),
                   "withoutStatement": len(deliveries) - len(deals), "thinBelow": ins.THIN_SAMPLE,
                   "consultantDeals": CONSULTANT_DEALS, "coversReadInhouse": read["inhouse"],
-                  "coversReadOutside": read["outside"]},
+                  "coversReadOutside": read["outside"],
+                  "categoryNotSet": sum(1 for f in deals if not ins.vehicle_category(f))},
+        "categoryNames": ins.CATEGORY_NAMES,
         "network": block(deals),
         **_cuts(deals, block, sound),
+        "dealerCategories": sorted(dealer_categories, key=lambda r: (r["parent"], r["key"])),
         "channels": [{"key": key, "label": label, "deals": n, "inhouse": key == ins.PLACED_INHOUSE}
                      for key, label in ins.PLACEMENT_LABELS.items() if (n := ins.placement_counts(deals)[key])],
         "insurers": sorted(({**i, "premium": ins._rupees(i["premium"])} for i in insurers.values()),
@@ -1659,6 +1672,9 @@ def insurance_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
              "code printed on each. One agent whose code was read two ways is listed once, by name."),
             ("Covers are the add-ons printed on the policies whose add-ons were read; each is a share of those "
              f"policies. A consultant is listed from {CONSULTANT_DEALS} deliveries with a statement."),
+            ("PV, CV and EV are the price masters' category of the vehicle's model. A delivery whose model is "
+             "not identified yet takes the category of the model its DMS row names; one neither names is "
+             "listed as \"Category not set\"."),
         ],
     }
 
@@ -1869,9 +1885,9 @@ def buyers_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "deliveries": len(members), "sharePercent": ins._pct(len(members), len(aged)),
             "typicalAge": _median_or_none(f["age"] for f in members if f.get("age") is not None),
-            "passengerPercent": ins._pct(sum(1 for f in members if (f["category"] or "") in ("PV", "EV")), len(members)),
-            "commercialPercent": ins._pct(sum(1 for f in members if f["category"] == "CV"), len(members)),
-            "electricPercent": ins._pct(sum(1 for f in members if f["category"] == "EV"), len(members)),
+            "passengerPercent": ins._pct(sum(1 for f in members if ins.vehicle_category(f) in ("PV", "EV")), len(members)),
+            "commercialPercent": ins._pct(sum(1 for f in members if ins.vehicle_category(f) == "CV"), len(members)),
+            "electricPercent": ins._pct(sum(1 for f in members if ins.vehicle_category(f) == "EV"), len(members)),
             "typicalExShowroom": ins._rupees(ins._median(f["exShowroom"] for f in billed if sound(f) and f["exShowroom"])),
             "statementDeals": len(deals),
             "financedPercent": ins._pct(sum(1 for f in deals if ins._taken(f, "finance")), len(deals)),
@@ -1919,7 +1935,7 @@ def buyers_report(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
         "network": profile(aged),
         "groups": [{"group": label, **profile([f for f in aged if age_group(f["age"]) == label])} for label in labels],
         "models": grouped(lambda f: (_model(f), _model(f), f["category"])),
-        "categories": grouped(lambda f: (f["category"] or "-", f["category"] or "Category not set", None)),
+        "categories": ins.category_rows(grouped(ins.category_group)),
         "dealers": grouped(lambda f: (f["dealerId"] or "-", f["dealer"], None)),
         "outlets": grouped(lambda f: (f["outletId"] or "-", f["outlet"], f["dealer"])),
         "genders": [{"gender": name, **profile([f for f in known if f["gender"] == key])}
