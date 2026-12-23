@@ -83,7 +83,13 @@ jobs:
                                       for r in body["outlets"][:14]],
                           "models": [(r["label"], r["deals"]) for r in body["models"][:12]], "accessories": body["_acc"]}
               if report == "insurance":
+                  cut = lambda r: (r["label"], r["deals"], r["inhouse"], r["inhousePercent"], r["outside"], r["noPolicy"],
+                                   r["inhousePremium"], r["outsidePremium"])
                   return {"basis": body["basis"], "network": body["network"],
+                          # PV / CV / EV (product owner 2026-12-23): the rows add up to the network's deals.
+                          "categories": [cut(r) for r in body["categories"]],
+                          "categoriesAddUp": sum(r["deals"] for r in body["categories"]) == body["network"]["deals"],
+                          "dealerCategories": [(r["parent"], *cut(r)) for r in body["dealerCategories"]],
                           "agents": [(a["agent"][:30], a["code"], a["policies"], a["premium"]) for a in body["outsideAgents"][:8]],
                           "offStatement": {k: v for k, v in body["dealerCodeOffStatement"].items() if k != "journeys"},
                           "insurers": [(i["insurer"], i["policies"]) for i in body["insurers"][:8]],
@@ -155,6 +161,13 @@ jobs:
                               json.dump(body, handle, default=str)
                       line = json.dumps(headline(report, body), default=str, ensure_ascii=False)
                       print(f"===== {report} [{took:.2f}s, {len(json.dumps(body, default=str)) // 1024} KB]\n{line}")
+                  # Where each live Journey's PV / CV / EV came from: its SKU, its DMS model, or nowhere yet.
+                  from collections import Counter
+                  facts = insights.load_facts(connection, tenant_id=tenant_id)
+                  where = lambda rows: sorted(Counter(
+                      f"{f['vehicleCategory'] or 'not set'} from {f['vehicleCategoryFrom'] or '-'}" for f in rows).items())
+                  print(f"===== vehicle category\n" + json.dumps({
+                      "liveJourneys": where(facts), "statementDeals": where([f for f in facts if f["statement"]])}))
           with engine.connect() as connection:
               for key, content in connection.execute(text(
                       "SELECT boundary_key, content_gzip FROM auditcore.geo_boundary_master")).all():

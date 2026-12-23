@@ -205,6 +205,63 @@ def test_insurance_report_names_the_agents_outside_policies_went_through():
     assert [(r["month"], r["policies"]) for r in report["renewals"]] == [("2027-10", 2), ("2027-11", 1)]
 
 
+def test_insurance_is_broken_up_by_pv_cv_and_ev():
+    """Product owner 2026-12-23: "for insurance need to show break up EV, CV, PV wise"."""
+    def policy():
+        return {"insurer": "X", "policyNumber": uuid4().hex, "premium": 30000.0, "confirmed": None,
+                "agentName": "Agent", "agentCode": "A-1", "mispCode": None, "covers": []}
+
+    inhouse = {"channel": insights.INHOUSE_STATEMENT, "sheet": {"insurance_amount": 40000.0}}
+    outside = {"channel": insights.OUTSIDE_UNCONFIRMED, "policy": policy()}
+    facts = (
+        [_fact(category="EV", **inhouse) for _ in range(3)] + [_fact(category="EV", **outside)]
+        + [_fact(category="CV", **inhouse)] + [_fact(category="CV", **outside) for _ in range(3)]
+        + [_fact(category="PV", dealerId="d2", dealer="Dealer B", **inhouse) for _ in range(2)]
+        # No SKU yet: the category its DMS model gave, and one nothing names.
+        + [_fact(category=None, model=None, vehicleCategory="EV", **inhouse), _fact(category=None, model=None)]
+        + [_fact(category="PV", statement=False, **inhouse)]        # no statement: not a deal here
+    )
+    report = insights.insurance_report(facts, today=date(2026, 12, 23))
+    rows = report["categories"]
+    # Always PV, CV, EV, then what no master or DMS row names -- whichever has the most deals.
+    assert [(r["key"], r["label"]) for r in rows] == [("PV", "PV"), ("CV", "CV"), ("EV", "EV"), ("-", "Category not set")]
+    assert [(r["deals"], r["inhouse"], r["outside"], r["noPolicy"]) for r in rows] == [
+        (2, 2, 0, 0), (4, 1, 3, 0), (5, 4, 1, 0), (1, 0, 0, 1)]
+    assert [r["inhousePercent"] for r in rows] == [100.0, 25.0, 80.0, 0.0]
+    assert _row(rows, "EV")["inhousePremium"] == 160000 and _row(rows, "CV")["outsidePremium"] == 90000
+    assert sum(r["deals"] for r in rows) == report["network"]["deals"] == 12
+    assert report["basis"]["categoryNotSet"] == 1
+    assert report["categoryNames"] == {"PV": "Passenger vehicles", "CV": "Commercial vehicles", "EV": "Electric vehicles"}
+    # The same inside each dealership.
+    inside = {(r["parent"], r["category"]): r["deals"] for r in report["dealerCategories"]}
+    assert inside == {("Dealer A", "EV"): 5, ("Dealer A", "CV"): 4, ("Dealer A", "-"): 1, ("Dealer B", "PV"): 2}
+    assert {r["dealerId"] for r in report["dealerCategories"]} == {"d1", "d2"}
+
+
+def test_a_journey_with_no_sku_takes_the_category_of_the_model_its_dms_row_names():
+    facts = [
+        _fact(journeyId="own", category="CV"),                  # its own SKU's category stands
+        _fact(journeyId="named", category=None, model=None),    # a price-master model of that name
+        _fact(journeyId="seen", category=None, model=None),     # no such master: as on the Journeys with a SKU
+        _fact(journeyId="alike", category=None, model=None),    # only resembles a model's name: not guessed
+        _fact(journeyId="split", category=None, model=None),    # the Journeys with a SKU do not agree
+        _fact(journeyId="few", category=None, model=None),      # too few of them to go by
+        _fact(journeyId="none", category=None, model=None),     # no DMS row
+    ]
+    settled = ([_fact(journeyId=f"c{i}", category="CV") for i in range(3)]
+               + [_fact(journeyId=f"s{i}", category="PV" if i else "EV") for i in range(4)]
+               + [_fact(journeyId="f0", category="CV")])
+    dms = {"own": "XEV 9S", "named": "xev-9s", "seen": "Camper", "alike": "BOLERO PIK-UP", "split": "MIXED",
+           "few": "RARE", "f0": "Rare", **{f"c{i}": "CAMPER" for i in range(3)}, **{f"s{i}": "Mixed" for i in range(4)}}
+    insights.resolve_categories(facts + settled, master={"XEV9S": "EV", "BOLERO": "PV"}, dms_models=dms)
+    assert {f["journeyId"]: (f["vehicleCategory"], f["vehicleCategoryFrom"]) for f in facts} == {
+        "own": ("CV", "SKU"), "named": ("EV", "DMS"), "seen": ("CV", "DMS"), "alike": (None, None),
+        "split": (None, None), "few": (None, None), "none": (None, None)}
+    # The model's own category is not rewritten: it is the SKU's, as Journey 360 shows it.
+    assert [f["category"] for f in facts[1:]] == [None] * 6
+    assert insights.vehicle_category(facts[1]) == "EV" and insights.category_group(facts[3]) == ("-", "Category not set", None)
+
+
 def test_an_agent_whose_code_was_read_two_ways_is_one_agent():
     def outside(agent, code, premium, outlet="Outlet 1"):
         return _fact(channel=insights.OUTSIDE_UNCONFIRMED, outlet=outlet, policy={
@@ -689,6 +746,29 @@ def test_the_delivery_stage_row_alone_is_not_a_delivery(setup):
                         document_type="customer_invoice_dms")
     fact = _facts(s)[str(s.journey.journey_id)]
     assert fact["deliveryStarted"] and fact["deliveredOn"] is not None and fact["deliveryDateSource"] == "RECORDED"
+
+
+def test_a_journey_with_no_sku_reads_its_category_from_the_price_masters_by_its_dms_model(setup):
+    """Product owner 2026-12-23: "to find out the list for vehicles under EV, PV, CV, you can ... use
+    the price masters which has that information"."""
+    s = setup
+    fact = _facts(s)[str(s.journey.journey_id)]
+    assert fact["category"] is None and fact["vehicleCategory"] is None and fact["vehicleCategoryFrom"] is None
+    _exec(s, "INSERT INTO auditcore.product_models (oem_id, model_code, model_name, segment_id) "
+             "SELECT p.oem_id, :code, 'XEV 9S', seg.segment_id FROM auditcore.projects p, auditcore.segments seg "
+             "WHERE p.tenant_id = :t AND seg.segment_code = 'BATTERY_ELECTRIC'", code=f"XEV9S-{uuid4().hex[:8]}")
+    for kind, model, day in (("BOOKING", "BOLERO", 1), ("DELIVERY", "xev9s", 2)):
+        dump_id = str(uuid4())
+        _exec(s, "INSERT INTO auditcore.p2_dms_dumps (tenant_id, dump_id, dump_kind, dealer_id, business_date, "
+                 "period_month, file_name, file_format, row_count, uploaded_by) VALUES (:t, :id, :k, :d, "
+                 "CURRENT_DATE - CAST(:day AS int), date_trunc('month', CURRENT_DATE)::date, 'f.xlsx', 'X', 1, 'tester')",
+              id=dump_id, k=kind, d=s.journey.dealer_id, day=day)
+        _exec(s, "INSERT INTO auditcore.p2_dms_dump_rows (tenant_id, dump_id, row_no, dump_kind, dealer_id, model, "
+                 "journey_id, raw) VALUES (:t, :id, 1, :k, :d, :m, :j, '{}'::jsonb)",
+              id=dump_id, k=kind, d=s.journey.dealer_id, m=model)
+    fact = _facts(s)[str(s.journey.journey_id)]
+    # The delivery dump's model before the booking dump's; the Journey's own category stays unset.
+    assert (fact["category"], fact["vehicleCategory"], fact["vehicleCategoryFrom"]) == (None, "EV", "DMS")
 
 
 def test_the_facts_are_read_from_the_documents_on_file(setup):
