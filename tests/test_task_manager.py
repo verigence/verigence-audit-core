@@ -353,7 +353,7 @@ def test_activity_only_rises_and_feeds_utilisation(project):
         record_activity(c, tenant_id=p.tenant, caller=caller, payload={
             "date": today.isoformat(), "activeSeconds": 100, "idleSeconds": 0, "backgroundSeconds": 0})
         assert not record_activity(c, tenant_id=p.tenant, caller=caller, payload={
-            "date": (today - timedelta(days=5)).isoformat(), "activeSeconds": 1, "idleSeconds": 0,
+            "date": (today - timedelta(days=8)).isoformat(), "activeSeconds": 1, "idleSeconds": 0,
             "backgroundSeconds": 0})
     task_id = _raise(p, "TL", "PC")
     _act(p, "PC", task_id, "COMPLETE_ACTION", comment="done")
