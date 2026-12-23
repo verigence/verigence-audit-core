@@ -666,3 +666,28 @@ def test_a_refused_sheet_is_not_taken_and_a_taken_one_keeps_its_rows_to_correct(
     listed = s.client.get(f"{s.base}/dms-dumps").json()["items"]
     assert [d["sheetIssues"] for d in listed] == [2]
     assert s.client.get(f"{s.base}/dms-dumps/{body['dumpId']}").json()["sheetIssueRows"] == body["sheetIssueRows"]
+
+
+def test_a_row_with_no_name_shows_the_one_its_dealership_s_other_dumps_give(setup) -> None:
+    """2026-12-23: unnamed rows with no Journey showed "Name not read", the placeholder of shown_name."""
+    s = setup
+    _dump(s, m.BOOKING, [{"booking_number": "B-20261201", "name": "Fleet One", "mobile": "9000000031"},
+                         {"booking_number": "B-20261202", "name": "Shared A", "mobile": "9000000032"},
+                         {"booking_number": "B-20261203", "name": "Shared B", "mobile": "9000000032"}])
+    _dump(s, m.DELIVERY, [{"chassis": "T5L00011", "mobile": "9000000031"},
+                          {"chassis": "T5L00012", "mobile": "9000000032"},
+                          {"chassis": "T5L00013", "mobile": "9000000033"},
+                          {"chassis": "T5L00014", "name": "Own Name", "mobile": "9000000031"}])
+
+    def seen(**params) -> dict:
+        got = s.client.get(f"{s.base}/dms-intimations", params={"kind": "DELIVERY", "view": "month", **params})
+        assert got.status_code == 200, got.text
+        return {i["chassis"]: (i["customerName"], i["customerNameFrom"]) for i in got.json()["items"]}
+
+    # T5L00011's mobile now has two names (Fleet One, Own Name); T5L00012's is shared; T5L00013 is unknown.
+    assert seen() == {"T5L00011": (None, None), "T5L00012": (None, None), "T5L00013": (None, None),
+                      "T5L00014": ("Own Name", None)}
+    _dump(s, m.DELIVERY, [{"chassis": "T5L00021", "mobile": "9000000041"}])
+    _dump(s, m.BOOKING, [{"booking_number": "B-20261204", "name": "Fleet Two", "mobile": "9000000041"}])
+    latest = seen(q="fleet two")
+    assert latest == {"T5L00021": ("Fleet Two", "MOBILE")}

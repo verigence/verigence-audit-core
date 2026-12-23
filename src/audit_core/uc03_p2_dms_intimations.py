@@ -195,7 +195,7 @@ _ROWS_SQL = """
            r.dms_booking_number, r.customer_name, r.mobile, r.chassis, r.invoice_number, r.registration_number,
            r.model, r.variant, r.stage, r.consultant, r.outcome, r.match_basis, r.deal_type, r.deal_type_basis,
            CASE WHEN COALESCE(btrim(r.customer_name), '') = '' THEN r.raw END AS raw_unnamed,
-           auditcore.shown_name(jc.legal_name, jc.display_name) AS journey_customer_name,
+           NULLIF(auditcore.shown_name(jc.legal_name, jc.display_name), 'Name not read') AS journey_customer_name,
            CAST(r.journey_id AS text) AS journey_id, j.journey_reference, CAST(j.outlet_id AS text) AS journey_outlet_id,
            jo.outlet_name AS journey_outlet_name, j.created_by_display_name AS journey_uploaded_by
     FROM auditcore.p2_dms_dump_rows r
@@ -210,7 +210,7 @@ _ROWS_SQL = """
 def name_to_show(row: dict[str, Any]) -> str | None:
     """The customer's name for the screen (product owner 2026-12-23: rows showed "\u2014" for the name): the
     dump's; when it was not read, the one the uploaded row carries under any of the name headings; else the name
-    of the Journey the row is matched to. The row's identity (row_key) stays on what the dump gave."""
+    of the Journey the row is matched to; else the one the dealership's other dump rows give (fill_names). The row's identity (row_key) stays on what the dump gave."""
     if name := str(row.get("customer_name") or "").strip():
         return name
     raw = row.get("raw_unnamed") or {}
@@ -220,7 +220,40 @@ def name_to_show(row: dict[str, Any]) -> str | None:
         value = str(raw.get(heading) or "").strip()
         if value and not _is_phone(value):
             return value[:300]
-    return str(row.get("journey_customer_name") or "").strip() or None
+    return str(row.get("journey_customer_name") or "").strip() or row.get("other_dump_name") or None
+
+
+def fill_names(connection: Connection, tenant_id: str, dealer_id: str, rows: list[dict[str, Any]]) -> None:
+    """For the rows with no name of their own: the name the dealership's other dump rows (booking or delivery) give
+    the same chassis, else the same mobile. Only when they all give one name: a mobile shared by two customers
+    names nobody."""
+    nameless = [r for r in rows if not name_to_show(r)]
+    chassis = sorted({c for r in nameless if len(c := _alnum(r.get("chassis"))) >= 6})
+    mobiles = sorted({m for r in nameless if len(m := _digits(r.get("mobile"))) == 10})
+    if not chassis and not mobiles:
+        return
+    names: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+    for c, m, name in connection.execute(
+        text("""
+            SELECT DISTINCT c, m, name FROM (
+              SELECT upper(regexp_replace(COALESCE(chassis, ''), '[^A-Za-z0-9]', '', 'g')) AS c,
+                     right(regexp_replace(COALESCE(mobile, ''), '[^0-9]', '', 'g'), 10) AS m,
+                     btrim(customer_name) AS name
+              FROM auditcore.p2_dms_dump_rows
+              WHERE tenant_id = :t AND dealer_id = CAST(:d AS uuid) AND COALESCE(btrim(customer_name), '') <> ''
+            ) x WHERE c = ANY(:cs) OR m = ANY(:ms)
+        """),
+        {"t": tenant_id, "d": dealer_id, "cs": chassis, "ms": mobiles},
+    ).all():
+        if not _is_phone(name):
+            names["chassis", c][_alnum(name)] = name
+            names["mobile", m][_alnum(name)] = name
+    for r in nameless:
+        for key in (("chassis", _alnum(r.get("chassis"))), ("mobile", _digits(r.get("mobile")))):
+            if key[1] and len(found := names.get(key, {})) == 1:
+                r["other_dump_name"] = next(iter(found.values()))
+                r["other_dump_by"] = key[0]
+                break
 
 
 def dump_rows(connection: Connection, tenant_id: str, dump_id: Any) -> list[dict[str, Any]]:
@@ -372,6 +405,8 @@ def _item(row: dict[str, Any], mark: dict[str, Any] | None, me: str, openable: s
         "canOpenJourney": bool(row["journey_id"]) and (openable is None or row.get("journey_outlet_id") in openable),
         "dumpId": str(row["dump_id"]), "rowNo": row["row_no"], "kind": row["dump_kind"],
         "eventDate": row["event_date"].isoformat() if row["event_date"] else None,
+        # CHASSIS / MOBILE: not this row's own name but the one another dump row gives it.
+        "customerNameFrom": str(row["other_dump_by"]).upper() if row.get("other_dump_by") else None,
         "customerName": name_to_show(row), "mobile": row["mobile"], "otf": row["dms_booking_number"],
         "bookingNumber": row["booking_number"], "chassis": row["chassis"], "invoiceNumber": row["invoice_number"],
         "registrationNumber": row["registration_number"], "model": row["model"], "variant": row["variant"],
@@ -426,6 +461,7 @@ def list_intimations(
         rematch_on_demand(connection, tenant_id, latest["dump_id"])
         latest, previous = dump_pair(connection, tenant_id, did, kind)
     rows = _in_scope(dump_rows(connection, tenant_id, latest["dump_id"]), outlets, anchors)
+    fill_names(connection, tenant_id, did, rows)
     openable = ({str(o["outlet_id"]) for o in _pc_outlets(connection, tenant_id, principal.subject)} if is_pc
                 else None)
     marks = live_marks(connection, tenant_id, [did], kind)
