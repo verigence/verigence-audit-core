@@ -66,9 +66,12 @@ from audit_core.task_manager_reports import (
     utilisation_allowed,
 )
 from audit_core.uc03_p2_access import check_p2_permission
+from audit_core.usage_minutes import OUTSIDE_PROJECT
 
 router = APIRouter(prefix="/p2/v1/tenants/{tenant_id}", tags=["task-manager"])
 admin_router = APIRouter(prefix="/v1/admin/tenants/{tenant_id}/task-manager", tags=["task-manager-admin"])
+
+me_router = APIRouter(prefix="/p2/v1/me", tags=["task-manager"])
 
 _READ_PERMISSION = "audit.journey.read"
 _STATUS_ROLES = frozenset({"TL", "PM", "EXECUTIVE"})
@@ -87,14 +90,15 @@ def _project_caller(
     return Caller(actor_id=principal.subject, role=role, display_name=names.get(principal.subject))
 
 
-def _admin_caller(connection: Connection, *, tenant_id: str, admin: HumanAdminRequest) -> Caller:
+def _admin_caller(connection: Connection, *, tenant_id: str, admin: HumanAdminRequest,
+                  outside_project: bool = False) -> Caller:
     if not admin.admin_context.is_super_admin:
         raise AuthorizationError(error_code="VAC-AUTH-002", status_code=403, title="Permission denied")
     set_tenant_context(connection, tenant_id)
     exists = connection.execute(
         text("SELECT 1 FROM auditcore.projects WHERE tenant_id = :t"), {"t": tenant_id},
     ).scalar_one_or_none()
-    if exists is None:
+    if exists is None and not (outside_project and tenant_id == OUTSIDE_PROJECT):
         raise HTTPException(status_code=404, detail="Project not found.")
     names = known_names(connection, tenant_id=tenant_id)
     return Caller(actor_id=admin.user_id, role=SUPER_ADMIN, display_name=names.get(admin.user_id))
@@ -376,12 +380,27 @@ def activity(tenant_id: str, command: ActivityCommand, principal: Principal, cli
     with engine.begin() as connection:
         caller = _project_caller(connection, tenant_id=tenant_id, principal=principal, client=client,
                                  require_role=False)
-        if caller.role is None:
-            return {"recorded": False, "readingWindowMinutes": reading_window_minutes(connection, tenant_id)}
+        # No assignment in the Project (role None) is recorded too, with no role: until 23 Dec 2026 it was
+        # dropped without a word, and the person showed as never using Verigence.
         recorded = _run(lambda: record_activity(connection, tenant_id=tenant_id, caller=caller,
                                                 payload=command.model_dump()))
         # The app picks up a changed reading window from its next send (product owner 2026-11-09).
         return {"recorded": recorded, "readingWindowMinutes": reading_window_minutes(connection, tenant_id)}
+
+
+@me_router.post("/activity", status_code=202)
+def activity_outside_project(command: ActivityCommand, principal: Principal,
+                             engine: Annotated[Engine, Depends(get_engine)]) -> dict[str, Any]:
+    """Time with no Project open: myHR, administration, a Super Admin's screens (product owner 2026-12-23).
+    Kept under OUTSIDE_PROJECT; only the caller's own row, so a valid sign-in is all it needs."""
+    if activity_at_night.left_for_later(command.lastActiveAt):
+        return {"recorded": False}
+    with engine.begin() as connection:
+        set_tenant_context(connection, OUTSIDE_PROJECT)
+        recorded = _run(lambda: record_activity(connection, tenant_id=OUTSIDE_PROJECT,
+                                                caller=Caller(actor_id=principal.subject, role=None),
+                                                payload=command.model_dump()))
+        return {"recorded": recorded, "readingWindowMinutes": reading_window_minutes(connection, OUTSIDE_PROJECT)}
 
 
 @router.get("/activity/settings")
@@ -490,14 +509,14 @@ def admin_utilisation(tenant_id: str, admin: Admin, connection: Db,
 @admin_router.get("/engagement")
 def admin_engagement(tenant_id: str, admin: Admin, connection: Db, start: From = None, end: To = None,
                      period: Period = "day") -> dict[str, Any]:
-    caller = _admin_caller(connection, tenant_id=tenant_id, admin=admin)
+    caller = _admin_caller(connection, tenant_id=tenant_id, admin=admin, outside_project=True)
     return _engagement(connection, tenant_id=tenant_id, caller=caller, start=start, end=end, period=period)
 
 
 @admin_router.get("/engagement/person-day")
 def admin_engagement_person_day(tenant_id: str, admin: Admin, connection: Db, actor_id: ActorId,
                                 day: Day = None) -> dict[str, Any]:
-    caller = _admin_caller(connection, tenant_id=tenant_id, admin=admin)
+    caller = _admin_caller(connection, tenant_id=tenant_id, admin=admin, outside_project=True)
     return _person_day(connection, tenant_id=tenant_id, caller=caller, actor_id=actor_id, day=day)
 
 

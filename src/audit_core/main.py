@@ -58,6 +58,7 @@ from audit_core.system_health_api import router as system_health_router
 from audit_core.system_health_cloud import router as system_health_cloud_router
 from audit_core.system_health_trends import router as system_health_trends_router
 from audit_core.task_manager_api import admin_router as task_manager_admin_router
+from audit_core.task_manager_api import me_router as task_manager_me_router
 from audit_core.task_manager_api import router as task_manager_router
 from audit_core.tasks_api import router as task_router
 from audit_core.uc02_project_admin_stabilization import (
@@ -450,6 +451,7 @@ def create_app() -> FastAPI:
     application.include_router(uc03_p2_principal_insights_router)
     application.include_router(uc03_p2_missing_documents_router)
     application.include_router(task_manager_router)
+    application.include_router(task_manager_me_router)
     application.include_router(task_manager_admin_router)
     application.include_router(daily_duties_router)
     application.include_router(daily_duties_admin_router)

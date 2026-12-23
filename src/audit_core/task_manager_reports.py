@@ -25,6 +25,8 @@ from audit_core.task_manager import (
     project_people,
 )
 from audit_core.uc03_p2_object_keys import IST
+from audit_core.usage_minutes import LATE_DAYS, count, day_usage
+from audit_core.usage_minutes import hourly as minutes_by_hour
 
 MAX_UTILISATION_DAYS = 31
 _FLAG_LIMIT = 300
@@ -191,15 +193,16 @@ CLIENT_KINDS = ("WEB", "MOBILE_WEB", "ANDROID", "IOS")
 def record_activity(connection: Connection, *, tenant_id: str, caller: Caller, payload: dict[str, Any],
                     now: datetime | None = None) -> bool:
     """Raise the day's counters of the caller to what the browser reports.
-    Only the caller's own row; only today or yesterday (IST); counters never
-    go down, so a repeated or late send changes nothing."""
+    Only the caller's own row; today or up to LATE_DAYS back (IST; until 23 Dec 2026 only yesterday, so what a
+    closed laptop had not sent was lost); minutes never go down, so a repeated or late send changes nothing.
+    A send may carry only the screens opened since the last one: they are added to the day's."""
     now = now or datetime.now(UTC)
     try:
         day = date.fromisoformat(str(payload.get("date")))
     except ValueError as exc:
         raise TaskManagerError("Unknown date.") from exc
     today = now.astimezone(IST).date()
-    if day not in (today, today - timedelta(days=1)):
+    if not today - timedelta(days=LATE_DAYS) <= day <= today:
         return False
     client = str(payload.get("clientKind") or "WEB").upper()
     if client not in CLIENT_KINDS:
@@ -227,6 +230,12 @@ def record_activity(connection: Connection, *, tenant_id: str, caller: Caller, p
     sessions = clean_sessions(payload.get("sessions"), day=day, now=now)
     stored = _stored_day(connection, tenant_id=tenant_id, actor_id=caller.actor_id, day=day, client=client)
     minutes = merge_minute_states(stored["minute_states"], clean_minute_states(payload.get("minuteStates")))
+    active, idle, background = (seconds(k) for k in ("activeSeconds", "idleSeconds", "backgroundSeconds"))
+    if minutes:
+        # The counters follow the merged minutes, so two devices of one kind add up instead of the longer winning.
+        active = max(active, 60 * count(minutes, "AK"))
+        idle, background = 60 * count(minutes, "IS"), 60 * count(minutes, "B")
+        hourly = [max(a, b) for a, b in zip(hourly, minutes_by_hour(minutes), strict=True)]
     visits = merge_visits(stored["screen_visits"], clean_visits(payload.get("visits"), day=day, now=now))
     connection.execute(
         text("""
@@ -242,9 +251,10 @@ def record_activity(connection: Connection, *, tenant_id: str, caller: Caller, p
               role_code = COALESCE(EXCLUDED.role_code, auditcore.p2_user_activity_daily.role_code),
               display_name = COALESCE(EXCLUDED.display_name, auditcore.p2_user_activity_daily.display_name),
               active_seconds = GREATEST(auditcore.p2_user_activity_daily.active_seconds, EXCLUDED.active_seconds),
-              idle_seconds = GREATEST(auditcore.p2_user_activity_daily.idle_seconds, EXCLUDED.idle_seconds),
-              background_seconds = GREATEST(auditcore.p2_user_activity_daily.background_seconds,
-                                            EXCLUDED.background_seconds),
+              idle_seconds = CASE WHEN :minutes IS NOT NULL THEN EXCLUDED.idle_seconds
+                ELSE GREATEST(auditcore.p2_user_activity_daily.idle_seconds, EXCLUDED.idle_seconds) END,
+              background_seconds = CASE WHEN :minutes IS NOT NULL THEN EXCLUDED.background_seconds
+                ELSE GREATEST(auditcore.p2_user_activity_daily.background_seconds, EXCLUDED.background_seconds) END,
               hourly_active_minutes = ARRAY(
                 SELECT GREATEST(o, n)::smallint
                 FROM unnest(auditcore.p2_user_activity_daily.hourly_active_minutes,
@@ -260,8 +270,7 @@ def record_activity(connection: Connection, *, tenant_id: str, caller: Caller, p
         """),
         {"t": tenant_id, "a": caller.actor_id, "d": day, "client": client, "role": caller.role,
          "name": (str(payload.get("displayName") or "").strip()[:200] or caller.display_name or None),
-         "active": seconds("activeSeconds"), "idle": seconds("idleSeconds"),
-         "background": seconds("backgroundSeconds"), "hourly": hourly,
+         "active": active, "idle": idle, "background": background, "hourly": hourly,
          "first": stamp("firstActiveAt"), "last": stamp("lastActiveAt"),
          "sessions": json.dumps(sessions),
          "merged": json.dumps(merge_sessions(stored["sessions"], sessions)),
@@ -472,22 +481,23 @@ def build_utilisation(connection: Connection, *, tenant_id: str, start_day: date
           AND action_completed_at_utc >= :s AND action_completed_at_utc < :e
     """), params).mappings().all():
         cell(row["actor"], row["day"])["_completeMinutes"].append(float(row["minutes"] or 0))
+    used: dict[tuple[str, date], list[dict[str, Any]]] = defaultdict(list)
     for row in connection.execute(text("""
-        SELECT actor_id, activity_date, role_code, active_seconds, idle_seconds, background_seconds,
-               hourly_active_minutes, first_active_at_utc, last_active_at_utc
+        SELECT actor_id, activity_date, client_kind, role_code, active_seconds, idle_seconds, background_seconds,
+               hourly_active_minutes, first_active_at_utc, last_active_at_utc, minute_states
         FROM auditcore.p2_user_activity_daily
         WHERE tenant_id = :t AND activity_date BETWEEN :sd AND :ed
     """), {"t": tenant_id, "sd": start_day, "ed": end_day}).mappings().all():
         c = cell(row["actor_id"], row["activity_date"])
-        c["activeMinutes"] += round(int(row["active_seconds"]) / 60)
-        c["idleMinutes"] += round(int(row["idle_seconds"]) / 60)
-        c["backgroundMinutes"] += round(int(row["background_seconds"]) / 60)
-        hourly = list(row["hourly_active_minutes"] or [])
-        c["hourlyActiveMinutes"] = [min(60, a + int(b or 0)) for a, b in zip(c["hourlyActiveMinutes"], hourly + [0] * 24)]
+        used[str(row["actor_id"]), row["activity_date"]].append(dict(row))
         for key, pick in (("firstActiveAtUtc", min), ("lastActiveAtUtc", max)):
             value = row["first_active_at_utc" if key == "firstActiveAtUtc" else "last_active_at_utc"]
             if value is not None:
                 c[key] = value if c[key] is None else pick(c[key], value)
+    for (actor, d), rows in used.items():
+        usage = day_usage(rows)
+        for key in ("activeMinutes", "idleMinutes", "backgroundMinutes", "hourlyActiveMinutes"):
+            cell(actor, d)[key] = usage[key]
     overdue_now = dict(connection.execute(text("""
         SELECT assigned_actor_id, COUNT(*) FROM auditcore.p2_tasks
         WHERE tenant_id = :t AND assigned_actor_id IS NOT NULL

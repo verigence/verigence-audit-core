@@ -40,6 +40,7 @@ from audit_core.task_manager import (
     project_people,
 )
 from audit_core.uc03_p2_object_keys import IST
+from audit_core.usage_minutes import day_usage
 
 MAX_DAYS = 93
 PERIODS = ("day", "week", "month")
@@ -259,6 +260,7 @@ def build_engagement(connection: Connection, *, tenant_id: str, start_day: date,
     for row in tasks_closed_rows(connection, tenant_id=tenant_id, start=start, end=end, tz="Asia/Kolkata"):
         cell(row["actor"], row["day"])["tasksClosed"] += int(row["n"])
     minute_rows: dict[tuple[str, date], list[dict[str, Any]]] = defaultdict(list)
+    used: dict[tuple[str, date], list[dict[str, Any]]] = defaultdict(list)
     for row in connection.execute(text("""
         SELECT actor_id, activity_date, client_kind, active_seconds, idle_seconds, background_seconds,
                hourly_active_minutes, first_active_at_utc, last_active_at_utc, sessions, minute_states
@@ -268,26 +270,17 @@ def build_engagement(connection: Connection, *, tenant_id: str, start_day: date,
         c = cell(row["actor_id"], row["activity_date"])
         if row["minute_states"]:
             minute_rows[(str(row["actor_id"]), row["activity_date"])].append(dict(row))
-        c["activeMinutes"] += round(int(row["active_seconds"]) / 60)
-        source = str(row["client_kind"] or "WEB")
-        c["activeMinutesBySource"][source] = (c["activeMinutesBySource"].get(source, 0)
-                                              + round(int(row["active_seconds"]) / 60))
-        c["idleMinutes"] += round(int(row["idle_seconds"]) / 60)
-        c["backgroundMinutes"] += round(int(row["background_seconds"]) / 60)
-        hourly = [int(v or 0) for v in list(row["hourly_active_minutes"] or [])] + [0] * 24
-        c["hourlyActiveMinutes"] = [min(60, a + b) for a, b in zip(c["hourlyActiveMinutes"], hourly[:24], strict=True)]
+        used[str(row["actor_id"]), row["activity_date"]].append(dict(row))
         for key, column, pick in (("firstActiveAtUtc", "first_active_at_utc", min),
                                   ("lastActiveAtUtc", "last_active_at_utc", max)):
             if row[column] is not None:
                 c[key] = row[column] if c[key] is None else pick(c[key], row[column])
-        for session in row["sessions"] or []:
-            try:
-                s_at = datetime.fromisoformat(str(session["start"]))
-                e_at = datetime.fromisoformat(str(session["end"]))
-            except (KeyError, ValueError):
-                continue
-            c["sessions"] += 1
-            c["_sessionMinutes"].append(max(0.0, (e_at - s_at).total_seconds() / 60))
+    for (actor_key, d), rows in used.items():
+        usage, c = day_usage(rows), cell(actor_key, d)
+        for key in ("activeMinutes", "idleMinutes", "backgroundMinutes", "activeMinutesBySource", "hourlyActiveMinutes"):
+            c[key] = usage[key]
+        c["sessions"] = len(usage["sessions"])
+        c["_sessionMinutes"] = [max(0.0, (e_at - s_at).total_seconds() / 60) for s_at, e_at in usage["sessions"]]
 
     # A day counts as active once there is any interaction or any work.
     for per_day in cells.values():
@@ -333,6 +326,7 @@ def build_engagement(connection: Connection, *, tenant_id: str, start_day: date,
         c["productiveMinutes"] += analysis["productiveMinutes"]
         c["activeNoOutputMinutes"] += analysis["activeNoOutputMinutes"]
         c["clickingAroundBlocks"] += analysis["blockCounts"]["CLICKING_AROUND"]
+    gaps = recording_gaps(cells, by_day, day_detail)
     out_people = []
     exits = exit_dates(connection)
     for actor in sorted(set(people) | set(cells)):
@@ -359,6 +353,7 @@ def build_engagement(connection: Connection, *, tenant_id: str, start_day: date,
             "outlets": [o["outletName"] for o in (person or {}).get("outlets", []) if o.get("outletName")],
             "totals": _finish(total, work_days=working_days(start_day, end_day)),
             "periods": series,
+            "recordingGaps": gaps.get(actor, []),
             # Each day with time on Verigence: when the person started and
             # stopped, for "who was in first / out last" (product owner 2026-10-27).
             "days": [{"day": d.isoformat(), "activeMinutes": per_day[d]["activeMinutes"],
@@ -387,10 +382,37 @@ def build_engagement(connection: Connection, *, tenant_id: str, start_day: date,
              "Manager tasks done; tasks closed: the tasks the person closed, as on the Project Tracker."),
             ("Efficacy figures are plain ratios: files and tasks per active hour, tasks closed on time, the share "
              "of uploaded pages refused as bad scans, days active out of working days (Monday to Saturday)."),
-            ("Time measures interaction, not work: read it next to the output. Minutes since the last send are "
-             "lost if the browser is closed abruptly (an undercount, never an overcount)."),
+            ("Time measures interaction, not work: read it next to the output. Each real minute counts "
+             "once, whatever the number of devices. The app sends every 15 minutes and when it is closed, and "
+             "keeps what was not sent for up to 7 days."),
         ],
     }
+
+
+# Work saved this long after the last recorded minute: the recording stopped, the person did not.
+GAP_MINUTES = 30
+_WORK_KEYS = ("filesUploaded", "journeysStarted", "taskActions", "tasksCompleted", "reviewsDone", "tasksClosed")
+
+
+def recording_gaps(cells: dict[str, dict[date, dict[str, Any]]], output_minutes: dict[tuple[str, date], list[int]],
+                   detail: dict[tuple[str, date], dict[str, Any] | None]) -> dict[str, list[dict[str, Any]]]:
+    """The days on which the time on Verigence cannot be right, per person (product owner 2026-12-23: "you are not
+    able to capture some people usage"): work was saved with no time at all (NO_TIME), or went on being saved
+    more than 30 minutes after the last recorded minute (STOPPED_EARLY). Never judged on time for those days."""
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for actor, per_day in cells.items():
+        for d in sorted(per_day):
+            c = per_day[d]
+            work = output_minutes.get((actor, d), [])
+            last = (detail.get((actor, d)) or {}).get("lastActive")
+            if not c["activeMinutes"]:
+                if any(c[k] for k in _WORK_KEYS):
+                    out[actor].append({"day": d.isoformat(), "kind": "NO_TIME", "lastActive": None,
+                                       "lastWork": _hhmm(max(work)) if work else None})
+            elif work and last and max(work) > int(last[:2]) * 60 + int(last[3:5]) + GAP_MINUTES:
+                out[actor].append({"day": d.isoformat(), "kind": "STOPPED_EARLY", "lastActive": last,
+                                   "lastWork": _hhmm(max(work))})
+    return out
 
 
 def _day_summary(analysis: dict[str, Any] | None) -> dict[str, Any]:
@@ -633,7 +655,8 @@ def person_day(connection: Connection, *, tenant_id: str, actor_id: str, day: da
     person = people.get(actor_id)
     role = (person or {}).get("roleCode")
     rows = [dict(r) for r in connection.execute(text("""
-        SELECT client_kind, active_seconds, idle_seconds, background_seconds, minute_states, screen_visits,
+        SELECT client_kind, active_seconds, idle_seconds, background_seconds, hourly_active_minutes, sessions,
+               minute_states, screen_visits,
                first_active_at_utc, last_active_at_utc
         FROM auditcore.p2_user_activity_daily
         WHERE tenant_id = :t AND actor_id = :a AND activity_date = :d
@@ -641,7 +664,8 @@ def person_day(connection: Connection, *, tenant_id: str, actor_id: str, day: da
     work = sorted(outputs(connection, tenant_id=tenant_id, start=start, end=end, actor_id=actor_id),
                   key=lambda o: o["at"])
     counted = [o for o in work if counts_as_output(o["kind"], role)]
-    minutes = merged_minutes(rows)
+    usage = day_usage(rows)
+    minutes = usage["minuteStates"]
 
     visits = sorted((v for r in rows for v in (r.get("screen_visits") or []) if isinstance(v, dict)),
                     key=lambda v: str(v.get("at")))
@@ -680,9 +704,8 @@ def person_day(connection: Connection, *, tenant_id: str, actor_id: str, day: da
         "outputWindowMinutes": settings["outputWindowMinutes"], "hopScreenChanges": settings["hopScreenChanges"],
         "scrollOnlyMinutes": minutes.count("S") if minutes else 0,
         "day": day.isoformat(),
-        "activeMinutes": round(sum(int(r["active_seconds"]) for r in rows) / 60),
-        "idleMinutes": round(sum(int(r["idle_seconds"]) for r in rows) / 60),
-        "hiddenMinutes": round(sum(int(r["background_seconds"]) for r in rows) / 60),
+        "activeMinutes": usage["activeMinutes"], "idleMinutes": usage["idleMinutes"],
+        "hiddenMinutes": usage["backgroundMinutes"],
         "minuteDetail": minutes is not None,
         "analysis": analysis,
         "outputs": [{"at": o["at"].isoformat(), "time": o["at"].astimezone(IST).strftime("%H:%M"), "kind": o["kind"],

@@ -75,6 +75,7 @@ from audit_core.uc03_p2_project_tracker import (
     period_bounds,
 )
 from audit_core.uc03_p2_tasks_closed import tasks_closed_rows
+from audit_core.usage_minutes import active_minutes_by_day
 
 router = APIRouter(prefix="/p2/v1/tenants/{tenant_id}", tags=["uc03-phase2-performance"])
 
@@ -260,12 +261,7 @@ def _aggregate(connection: Connection, *, tenant_id: str, first: date, last: dat
             if f.get("outletId"):
                 cell = by_outlet[str(f["outletId"])]["deliveryFilesClosed"]
                 cell[day] = cell.get(day, 0) + 1
-    put(connection.execute(text("""
-        SELECT actor_id AS actor, activity_date AS day, round(sum(active_seconds) / 60.0) AS n
-        FROM auditcore.p2_user_activity_daily
-        WHERE tenant_id = :t AND activity_date BETWEEN :first AND :last
-        GROUP BY 1, 2
-    """), {"t": tenant_id, "first": first, "last": last}).mappings().all(), "activeMinutes")
+    put(active_minutes_by_day(connection, tenant_id=tenant_id, first=first, last=last), "activeMinutes")
 
     # Duties: every occurrence of every recurring schedule in the window, by state.
     duties: dict[str, dict[str, dict[str, dict[str, int]]]] = defaultdict(lambda: defaultdict(dict))
