@@ -406,3 +406,159 @@ def test_a_booking_the_dms_already_settled_is_not_queued_or_read_again(journey) 
     later = _dms_row(c, day="CURRENT_DATE - 1")
     assert queue_for_dump(c, tenant_id=c.tenant_id, dump_id=later, journey_ids=[str(c.journey_id)]) is False
     assert c.execute(text(_CANDIDATES_SQL), {"t": c.tenant_id, "all": True, "only": []}).all() == []
+
+
+# ── step 6: the SKU a vehicle invoice and the DMS both name (product owner 2026-12-23) ───────
+def _invoice_named(sku: str, *, check: str = "DIFFERS"):
+    row = {"product_sku_id": sku, "sku_code": sku, "master_ex_showroom": Decimal(1400000)}
+    result = WordResult(status="IDENTIFIED", row=row, candidates=[row], detail={})
+    return {"fallback": {"reading": {"source": "INVOICE"}, "result": result, "check": check}}
+
+
+def test_an_invoice_and_a_dms_row_naming_the_same_sku_are_two_records_of_it():
+    """Product owner 2026-12-23: "fix for which you have more than 1 proof"."""
+    found = mr._delivered_sku({"dms": [_named("LX"), _named("LX", kind="DELIVERY")]}, _invoice_named("LX"))
+    assert found["result"].row["sku_code"] == "LX" and found["check"] == "DIFFERS"
+    assert found["dms"]["dumpKind"] == "DELIVERY"  # the vehicle delivered is the row recorded
+
+
+def test_one_record_alone_is_not_two():
+    ambiguous = ({"dumpKind": "DELIVERY", "nameAgrees": True},
+                 WordResult(status="AMBIGUOUS", row=None, candidates=[], detail={}))
+    assert mr._delivered_sku({"dms": [_named("LX")]}, {"fallback": None}) is None           # no invoice names a SKU
+    assert mr._delivered_sku({"dms": []}, _invoice_named("LX")) is None                     # no DMS row
+    assert mr._delivered_sku({"dms": [_named("AX")]}, _invoice_named("LX")) is None         # the DMS names another
+    assert mr._delivered_sku({"dms": [ambiguous]}, _invoice_named("LX")) is None            # the DMS names no one SKU
+    assert mr._delivered_sku({"dms": [_named("LX", name=False)]}, _invoice_named("LX")) is None  # another customer's row
+
+
+def _invoice(c, variant: str, ex_showroom: int) -> None:
+    from test_uc03_model_resolution import _set_invoice_field, _set_invoice_price
+
+    _set_invoice_field(c, "model_name_raw", "THAR")
+    _set_invoice_field(c, "variant_raw", variant)
+    _set_invoice_field(c, "invoice_number", f"INV-{variant}")
+    _set_invoice_price(c, ex_showroom)
+
+
+def _open_price_tasks(c) -> int:
+    return c.execute(
+        text("SELECT count(*) FROM auditcore.p2_tasks WHERE tenant_id=:t AND journey_id=:j "
+             "AND task_type='SKU_PRICE_MISMATCH' AND task_status IN ('READY','IN_PROGRESS','RETURNED')"),
+        {"t": c.tenant_id, "j": c.journey_id}).scalar_one()
+
+
+def test_the_sku_an_invoice_and_the_dms_both_name_replaces_what_the_booking_form_named(journey):
+    """Live 23 Dec 2026, ADI-BM-261114-008: the docket read "XUV 700 / AX7L Diesel AT AWD", the
+    invoice, the insurance and the DMS an XEV 9E (a Cineluxe, at a price no master row carries).
+    The docket's SKU stayed: the invoice's price was not its SKU's master price."""
+    c = journey
+    lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "AX", "ex_showroom_price": "1350000"})
+    _sync(c)
+    assert _vehicle(c)["product_sku_id"] == ax and _vehicle(c)["match_basis"] == "AUTO_PRICE_MISMATCH"
+
+    _invoice(c, "LX", 1360000)  # the invoice names the LX, at a price that is not the LX's 14,00,000
+    _sync(c)
+    assert _vehicle(c)["product_sku_id"] == ax  # one record: the booking form's SKU stays, as before
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+    _dms_row(c, kind="DELIVERY", basis="CHASSIS")  # THAR / LX: the second record
+    decision = mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id)
+    assert decision["sku"] and decision["wasBasis"] == "AUTO_PRICE_MISMATCH" and decision["dump"] == "DELIVERY"
+    assert decision["invoice"] == "THAR / LX" and decision["bookingForm"] == "THAR / AX"
+    result = _sync(c)
+    v = _vehicle(c)
+    assert result.get("changed") and result["source"] == "INVOICE" and result["skuCode"] == decision["sku"], result
+    assert v["product_sku_id"] == lx and v["match_basis"] == "AUTO_PRICE_MISMATCH"
+    assert v["selection_status"] == "TENTATIVE" and v["selection_method"] == "MODEL_RESOLUTION_INVOICE_V2"
+    evidence = v["match_evidence"]
+    assert evidence["source"] == "INVOICE" and evidence["priceCheck"] == "DIFFERS"
+    assert evidence["dms"]["dumpKind"] == "DELIVERY" and evidence["dmsRead"] == "THAR / LX"
+    assert evidence["replaced"]["basis"] == "AUTO_PRICE_MISMATCH"
+    # The invoice's "master X vs invoice Y" question stays open; the booking form's is closed.
+    assert _open_price_tasks(c) == 1
+
+    again = _sync(c)  # settled: it is not given back to the booking form's words
+    assert not again.get("changed") and _vehicle(c)["product_sku_id"] == lx
+    assert _vehicle(c)["match_basis"] == "AUTO_PRICE_MISMATCH"
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+
+def test_an_invoice_and_a_dms_row_naming_different_skus_change_nothing(journey):
+    c = journey
+    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "AX", "ex_showroom_price": "1350000"})
+    _sync(c)
+    _invoice(c, "LX", 1360000)
+    _dms_row(c, kind="DELIVERY", model="BOLERO", variant="B6", basis="CHASSIS")
+    _sync(c)
+    assert _vehicle(c)["product_sku_id"] == ax and _vehicle(c)["match_basis"] == "AUTO_PRICE_MISMATCH"
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+
+def test_a_sku_the_forms_words_and_price_agree_on_is_not_replaced_by_the_two_records(journey):
+    """Product owner 2026-11-29: what is running right must not be impacted."""
+    c = journey
+    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "AX", "ex_showroom_price": "1300000"})
+    _sync(c)
+    assert _vehicle(c)["match_basis"] == "AUTO_MATCHED"
+    _invoice(c, "LX", 1360000)
+    _dms_row(c, kind="DELIVERY", basis="CHASSIS")
+    _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == ax and v["match_basis"] == "AUTO_MATCHED"
+
+
+def test_a_sku_a_person_set_is_not_replaced_by_the_two_records(journey):
+    c = journey
+    _lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1350000"})
+    mr._pin_human(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=ax,
+                  method="MODEL_RESOLUTION_PC_PICK_V1", basis="PC_CONFIRMED", evidence={})
+    _invoice(c, "LX", 1360000)
+    _dms_row(c, kind="DELIVERY", basis="CHASSIS")
+    _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == ax and v["match_basis"] == "PC_CONFIRMED"
+
+
+def test_with_no_sku_the_two_records_set_it_over_the_booking_forms_words(journey):
+    c = journey
+    lx, _ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "AX", "ex_showroom_price": "1350000"})
+    _invoice(c, "LX", 1360000)
+    _dms_row(c, kind="DELIVERY", basis="CHASSIS")
+    result = _sync(c)
+    v = _vehicle(c)
+    assert v["product_sku_id"] == lx and v["match_basis"] == "AUTO_PRICE_MISMATCH", result
+    assert not result.get("changed")  # nothing stood before it
+
+
+def test_the_job_also_reads_a_sku_the_invoices_price_confirms_and_the_dms_names(journey):
+    """SHI-SW-261116-004, 23 Dec 2026: once "XUV 9S" reads as the XEV 9S the invoice's words and
+    price name the SKU the DMS delivery row names; the job that re-reads a booking sets it."""
+    c = journey
+    lx, ax, _b6 = _seed_price_list(c, _LIST)
+    _booking_form(c, {"vehicle_model": "THAR", "vehicle_variant": "ZX9", "ex_showroom_price": "1350000"})
+    mr._pin_sku(c, tenant_id=c.tenant_id, journey_id=c.journey_id, product_sku_id=ax,
+                method="MODEL_RESOLUTION_WORDS_V2", basis="AUTO_UNCONFIRMED", evidence={})
+    _invoice(c, "LX", 1400000)  # the LX at its master price
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None  # no DMS row yet
+    _dms_row(c, kind="DELIVERY", basis="CHASSIS")
+    decision = mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id)
+    assert decision["priceCheck"] == "MATCH" and decision["wasBasis"] == "AUTO_UNCONFIRMED"
+    result = _sync(c)
+    v = _vehicle(c)
+    assert result["source"] == "INVOICE" and result["skuCode"] == decision["sku"], result
+    assert v["product_sku_id"] == lx and v["match_basis"] == "AUTO_INVOICE_MATCHED"
+    assert mr.dms_discovery_decision(c, tenant_id=c.tenant_id, journey_id=c.journey_id) is None
+
+
+def test_xuv_9s_and_xuv_9e_on_a_customers_paper_are_the_xev(journey):
+    """Migration 0278: Mahindra sells no "XUV 9S" or "XUV 9E"."""
+    rows = dict(journey.execute(text(
+        "SELECT alias_text, canonical_model_name FROM auditcore.oem_model_aliases "
+        "WHERE oem_code='MAHINDRA' AND applies_to='DOCUMENTS' AND alias_text LIKE 'XUV%9_'")).all())
+    assert rows == {"XUV 9S": "XEV9S", "XUV9S": "XEV9S", "XUV 9E": "XEV 9E", "XUV9E": "XEV 9E"}
