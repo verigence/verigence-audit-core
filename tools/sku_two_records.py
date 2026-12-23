@@ -89,9 +89,15 @@ def _read_one(connection, journey_id: UUID) -> dict[str, Any]:
                            "bookingForm": _words(ev.get("booking"))}
     target = inv.get("target")
     if target is not None:
+        # The invoice's words and price name a SKU: the ladder sets it whenever it runs. The job
+        # that re-reads a booking does so where a DMS row names it too.
         new = target["result"].row
-        out.update(group="INVOICE_WORDS_AND_PRICE" if str(new["product_sku_id"]) != str(state.get("product_sku_id"))
-                   else "ALREADY_THE_INVOICES", sku=new["sku_code"], invoice=_words(target["reading"]))
+        naming = getattr(mr, "_dms_row_naming", None)
+        dms_row = naming(ev, new["product_sku_id"]) if naming is not None else None
+        differs = str(new["product_sku_id"]) != str(state.get("product_sku_id"))
+        out.update(group="ALREADY_THE_INVOICES" if not differs else "INVOICE_PRICE_AND_DMS" if dms_row is not None
+                   else "INVOICE_WORDS_AND_PRICE", sku=new["sku_code"], model=new.get("model_name"),
+                   invoice=_words(target["reading"]), dms=_words(dms_row))
         return out
     found = _two_records(ev, inv)
     if found is None:
@@ -132,7 +138,7 @@ def preview(engine) -> list[str]:
         except Exception as error:  # noqa: BLE001 -- one booking never stops the rest
             item = {"group": "ERROR", "error": f"{type(error).__name__}: {str(error)[:200]}"}
         groups[item["group"]] = groups.get(item["group"], 0) + 1
-        if item["group"] in ("TWO_RECORDS", "INVOICE_WORDS_AND_PRICE"):
+        if item["group"] in ("TWO_RECORDS", "INVOICE_PRICE_AND_DMS"):
             change.append(reference)
         if item["group"] not in ("PERSON_SET", "ALREADY_THE_INVOICES"):
             print(f"ITEM {reference} " + json.dumps(item, default=str, sort_keys=True), flush=True)

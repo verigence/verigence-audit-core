@@ -108,7 +108,9 @@ def run_dms_sku_discovery(engine: Engine, tag: str, reports: list[str]) -> dict[
                 if commit:
                     result = sync_model_resolution_with_escalation(
                         connection, tenant_id=tenant_id, journey_id=journey_id, correlation_id=f"{JOB}:{tag}"[:120])
-                    item["written"] = bool(result.get("resolved") and result.get("source") == "DMS")
+                    # The DMS set it, or (ladder step 6) it is the SKU an invoice and the DMS both name.
+                    item["written"] = bool(result.get("resolved") and result.get("skuCode") == decision["sku"]
+                                           and result.get("source") in ("DMS", "INVOICE"))
                     if result.get("error"):
                         item["error"] = f"{result.get('errorType')}: {result.get('errorMessage')}"
                     counts[("corrected" if decision.get("was") else "set") if item["written"] else "failed"] += 1

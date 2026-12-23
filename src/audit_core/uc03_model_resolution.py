@@ -47,6 +47,23 @@ one document with a variant or price from another):
      and price agree on, one a vehicle invoice set and one a person set are
      never replaced by the DMS.
 
+  6. Two records of the vehicle (product owner 2026-12-23: "fix for which you
+     have more than 1 proof"): a vehicle invoice's words name one SKU, at a
+     price that is not its master price, and the DMS dump row matched to the
+     Journey names the same SKU by its own words. Step 4 alone left the SKU
+     the booking form's words named in place -- a wrong one needs no price
+     to stay, the invoice's needed its price to replace it. Live, 23 Dec
+     2026: four deliveries billed, insured and in the DMS as an XEV 9E or a
+     Maxx HD stood as the XUV 7XO or Thar Roxx their booking docket was read
+     as (ADI-BM-261114-008: docket "XUV 700 / AX7L Diesel AT AWD" at
+     Rs 30,10,000, invoice "XEV 9e THREE CL B79 R19 C11" at Rs 30,10,000).
+     The SKU the two records name is set (AUTO_PRICE_MISMATCH: no paper
+     confirms it by its price, and the PC's price task stays open). It
+     replaces an automatic SKU no paper confirms by its price, or sets one
+     where there is none; a SKU the booking form's words and price agree on,
+     one an invoice's price set and one a person set are not touched
+     (``_delivered_sku``).
+
 Price (2026-11-29, replacing "price never picks a variant"): when a
 document's words fit several SKUs, its own ex-showroom picks the one of them
 at that price (``_pick_by_price``). Two at the price, or none: nothing is
@@ -823,6 +840,35 @@ def _dms_target(
     reading, res = min(allowed, key=lambda item: item[0].get("dumpKind") != "DELIVERY")
     return {"reading": reading, "result": res, "check": "MATCH",
             "why": "its words name one SKU and the booking form's ex-showroom is that SKU's master price"}
+
+
+def _delivered_sku(ev: dict[str, Any], inv: dict[str, Any]) -> dict[str, Any] | None:
+    """The SKU two records of the vehicle name, or None (ladder step 6): the
+    vehicle invoices' words name exactly one SKU -- at a price that is not its
+    master price, else the invoice sets it on its own (step 4) -- and a DMS
+    dump row matched to the Journey names the same SKU by its own words.
+
+    The DMS row is read only where the DMS may decide (``_evaluate``): no SKU
+    on the Journey, or an automatic one no paper confirms by its price. A row
+    whose customer name is not the Journey's is not read. Its words must name
+    the one SKU outright: a row a price pick would have to settle (the DMS
+    prints no price) or one that fits several SKUs is no second record. The
+    delivery row is the one recorded when both name it."""
+    fallback = inv.get("fallback")
+    if fallback is None:
+        return None
+    dms = _dms_row_naming(ev, fallback["result"].row["product_sku_id"])
+    return None if dms is None else {**fallback, "dms": dms}
+
+
+def _dms_row_naming(ev: dict[str, Any], product_sku_id: Any) -> dict[str, Any] | None:
+    """The DMS row matched to the Journey whose own words name this SKU (the
+    delivery row when both do), or None. A row of another customer's name,
+    or one whose words fit several SKUs, names nothing."""
+    agreeing = [reading for reading, res in ev.get("dms") or []
+                if reading.get("nameAgrees") is not False and res.identified
+                and str(res.row["product_sku_id"]) == str(product_sku_id)]
+    return min(agreeing, key=lambda reading: reading.get("dumpKind") != "DELIVERY") if agreeing else None
 
 
 def _resolution_inputs(
@@ -2176,6 +2222,11 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
       Journey does, at the booking form's price (``_dms_target``,
       2026-11-29): pinned AUTO_DMS_MATCHED; a
       SKU the DMS set earlier follows what the DMS names now;
+    DELIVERED_PIN -- a vehicle invoice's words and the DMS dump row's words
+      name the same one SKU, at a price that is not its master price
+      (``_delivered_sku``, 2026-12-23): pinned AUTO_PRICE_MISMATCH in place of
+      what the booking form's words named, or of an automatic SKU the
+      documents do not name;
     NOT_IDENTIFIED -- no SKU and none named: MODEL_NOT_IDENTIFIED;
     SKIP -- nothing to resolve."""
     has_sku = state.get("product_sku_id") is not None
@@ -2193,6 +2244,14 @@ def _decide(ev: dict[str, Any], state: dict[str, Any], *, recheck_legacy: bool) 
         return {**plan, "action": "KEEP_HUMAN"}
     if inv["target"] is not None:
         return {**plan, "action": "INVOICE_SET", "target": inv["target"]}
+    delivered = _delivered_sku(ev, inv)
+    if delivered is not None:
+        # Two records of the vehicle name this SKU (step 6): it is not given
+        # back to what the booking form's words name on the next run.
+        if has_sku and str(delivered["result"].row["product_sku_id"]) == str(state["product_sku_id"]):
+            return {**plan, "action": "KEEP", "named": True,
+                    "keepReason": "a vehicle invoice's words and the DMS dump name it"}
+        return {**plan, "action": "DELIVERED_PIN", "delivered": delivered}
     res = ev["bookingResult"]
     if (res is not None and res.identified and not ev.get("bookingDisagree")
             and not _pick_against_settled(state, res)):
@@ -2257,6 +2316,9 @@ def _proposal(ev: dict[str, Any], state: dict[str, Any], plan: dict[str, Any]) -
     elif action == "DMS_PIN":
         target = plan["dms"]
         reading, row, basis, check = target["reading"], target["result"].row, BASIS_AUTO_DMS, target["check"]
+    elif action == "DELIVERED_PIN":
+        found = plan["delivered"]
+        reading, row, basis, check = found["reading"], found["result"].row, BASIS_AUTO_PRICE_MISMATCH, found["check"]
     elif action == "UNCONFIRMED":
         basis = BASIS_AUTO_UNCONFIRMED
     elif action == "CONTRADICTED":
@@ -2379,6 +2441,7 @@ def _document_tasks(
         plan["target"]["result"].row["product_sku_id"] if plan["action"] == "INVOICE_SET"
         else ev["bookingResult"].row["product_sku_id"] if plan["action"] == "BOOKING_PIN"
         else plan["dms"]["result"].row["product_sku_id"] if plan["action"] == "DMS_PIN"
+        else plan["delivered"]["result"].row["product_sku_id"] if plan["action"] == "DELIVERED_PIN"
         else state.get("product_sku_id")
     )
     if inv.get("disagree"):
@@ -2794,6 +2857,60 @@ def _apply_dms(
             "matchStage": "DMS_WORDS", "basis": BASIS_AUTO_DMS, "priceCheck": check,
             "crossChecked": bool(ev["invoices"]),
             "mismatchFlagged": bool(info.get("invoicesDisagree") or info.get("invoicePriceDiffers"))}
+
+
+def _apply_delivered(
+    connection: Connection, *, tenant_id: str, journey_id: UUID, correlation_id: str, raise_findings: bool,
+    ev: dict[str, Any], state: dict[str, Any], delivered: dict[str, Any], info: dict[str, Any],
+) -> dict[str, Any]:
+    """A vehicle invoice's words and the DMS dump row's words name the same
+    one SKU (ladder step 6, 2026-12-23). It goes on the Journey in place of
+    what the booking form's words named -- as AUTO_PRICE_MISMATCH, since the
+    invoice's price is not the SKU's master price, and the PC's "master X vs
+    invoice Y" task (raised with the invoice's tasks) stays open. The
+    evidence keeps the invoice, the DMS row and the SKU it replaced; the
+    Team Lead is told the vehicle changed."""
+    from audit_core.uc03_sku_tasks import (
+        raise_model_changed_observation,
+        resolve_not_confirmed_task,
+        resolve_price_mismatch_tasks,
+    )
+
+    inv, res, check, dms = delivered["reading"], delivered["result"], delivered["check"], delivered["dms"]
+    row = res.row
+    why = "A vehicle invoice's words and the DMS dump row matched to the Journey name it"
+    evidence = {
+        **_evidence(inv, res, check=check, plan=ev["plan"], on=ev["on"]),
+        "dms": {k: dms.get(k) for k in ("dumpKind", "dumpId", "rowNo", "businessDate", "fileName", "matchBasis",
+                                         "nameAgrees", "sure")},
+        "dmsRead": " / ".join(str(v) for v in (dms.get("model"), dms.get("variant")) if v) or None,
+        "deliveredWhy": why,
+    }
+    before = _vehicle_snapshot(connection, tenant_id=tenant_id, journey_id=journey_id)
+    previous = state.get("product_sku_id")
+    changed = previous is not None and str(previous) != str(row["product_sku_id"])
+    if changed:
+        evidence["replaced"] = {"sku": state.get("sku_code"), "basis": state.get("match_basis")}
+    _pin_sku(connection, tenant_id=tenant_id, journey_id=journey_id, product_sku_id=row["product_sku_id"],
+             method=_INVOICE_SELECTION_METHOD, basis=BASIS_AUTO_PRICE_MISMATCH, evidence=evidence)
+    if inv.get("retail"):
+        _apply_invoice_colour(connection, tenant_id=tenant_id, journey_id=journey_id, colour=inv.get("colour"))
+    resolve_price_mismatch_tasks(connection, tenant_id=tenant_id, journey_id=journey_id, source="BOOKING",
+                                 keep=set(), reason="The vehicle invoice and the DMS dump name another SKU")
+    resolve_not_confirmed_task(connection, tenant_id=tenant_id, journey_id=journey_id,
+                               reason="The vehicle invoice and the DMS dump name the SKU")
+    _resolve_open_flag(connection, tenant_id=tenant_id, journey_id=journey_id, correlation_id=correlation_id)
+    _run_deal_reconciliation(connection, tenant_id=tenant_id, journey_id=journey_id, correlation_id=correlation_id,
+                             raise_findings=raise_findings)
+    if changed:
+        after = _vehicle_snapshot(connection, tenant_id=tenant_id, journey_id=journey_id)
+        raise_model_changed_observation(connection, tenant_id=tenant_id, journey_id=journey_id,
+                                        before=before, after=after)
+        _note_change(connection, tenant_id=tenant_id, journey_id=journey_id, state=state, new_sku=row["sku_code"],
+                     basis=BASIS_AUTO_PRICE_MISMATCH, why=why, correlation_id=correlation_id)
+    return {"resolved": True, "changed": changed, "source": "INVOICE", "skuCode": row["sku_code"],
+            "matchStage": "INVOICE_AND_DMS_WORDS", "basis": BASIS_AUTO_PRICE_MISMATCH, "priceCheck": check,
+            "crossChecked": True, "mismatchFlagged": True}
 
 
 def _clear_automatic_pin(
@@ -3532,6 +3649,31 @@ def dms_discovery_decision(connection: Connection, *, tenant_id: str, journey_id
     state = _pin_state(connection, tenant_id=tenant_id, journey_id=journey_id)
     ev = _evaluate(connection, tenant_id=tenant_id, journey_id=journey_id, state=state)
     plan = _decide(ev, state, recheck_legacy=False)
+    booking = ev.get("booking") or {}
+    found = plan.get("delivered") if plan.get("action") == "DELIVERED_PIN" else None
+    if plan.get("action") == "INVOICE_SET":
+        # A vehicle invoice's words and price name a SKU that is not the
+        # Journey's yet (the ladder has not run since it could be read), and
+        # the DMS row names it too: the same two records, the price agreeing.
+        target = plan["target"]
+        named = _dms_row_naming(ev, target["result"].row["product_sku_id"])
+        if named is not None and str(target["result"].row["product_sku_id"]) != str(state.get("product_sku_id")):
+            found = {**target, "check": "MATCH", "dms": named}
+    if found is not None:
+        # Step 6 (2026-12-23): the DMS row is the second record of the SKU a
+        # vehicle invoice's words name.
+        reading, row = found["dms"], found["result"].row
+        invoice = found["reading"]
+        return {
+            "sku": row["sku_code"], "model": row.get("model_name"), "variant": row.get("variant_name"),
+            "was": state.get("sku_code"), "wasBasis": state.get("match_basis"),
+            "dms": " / ".join(str(v) for v in (reading.get("model"), reading.get("variant")) if v),
+            "dump": reading.get("dumpKind"), "dumpDate": reading.get("businessDate"),
+            "match": reading.get("matchBasis"),
+            "why": "a vehicle invoice's words and its own words name the same SKU", "priceCheck": found["check"],
+            "invoice": " / ".join(str(v) for v in (invoice.get("model"), invoice.get("variant")) if v) or None,
+            "bookingForm": " / ".join(str(v) for v in (booking.get("model"), booking.get("variant")) if v) or None,
+        }
     if plan.get("action") != "DMS_PIN":
         return None
     target = plan["dms"]
@@ -3539,7 +3681,6 @@ def dms_discovery_decision(connection: Connection, *, tenant_id: str, journey_id
     if (state.get("match_basis") == BASIS_AUTO_DMS
             and str(row["product_sku_id"]) == str(state.get("product_sku_id"))):
         return None  # already the DMS's SKU
-    booking = ev.get("booking") or {}
     return {
         "sku": row["sku_code"], "model": row.get("model_name"), "variant": row.get("variant_name"),
         "was": state.get("sku_code"), "wasBasis": state.get("match_basis"),
@@ -3674,6 +3815,8 @@ def _sync_model_resolution_unguarded(
             return _apply_invoice_words_only(connection, ev=ev, fallback=plan["fallback"], info=info, **common)
         if action == "DMS_PIN":
             return _apply_dms(connection, ev=ev, state=state, target=plan["dms"], info=info, **common)
+        if action == "DELIVERED_PIN":
+            return _apply_delivered(connection, ev=ev, state=state, delivered=plan["delivered"], info=info, **common)
         return _raise_not_identified(connection, tenant_id=tenant_id, journey_id=journey_id,
                                      correlation_id=correlation_id, ev=ev, info=info)
     except Exception as exc:
