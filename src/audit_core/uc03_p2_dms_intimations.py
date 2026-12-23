@@ -75,10 +75,12 @@ from audit_core.uc03_p2_dms_dumps import (
     CANCELLED,
     DELIVERY,
     MATCHED,
+    NAME_HEADINGS,
     NOT_IN_TOOL,
     OUT_OF_PERIOD,
     _access,
     _dealers,
+    _is_phone,
     _name_of,
     _today,
 )
@@ -192,14 +194,33 @@ _ROWS_SQL = """
     SELECT r.dump_id, r.row_no, r.dump_kind, r.dealer_id, r.outlet_label, r.event_date, r.booking_number,
            r.dms_booking_number, r.customer_name, r.mobile, r.chassis, r.invoice_number, r.registration_number,
            r.model, r.variant, r.stage, r.consultant, r.outcome, r.match_basis, r.deal_type, r.deal_type_basis,
+           CASE WHEN COALESCE(btrim(r.customer_name), '') = '' THEN r.raw END AS raw_unnamed,
+           auditcore.shown_name(jc.legal_name, jc.display_name) AS journey_customer_name,
            CAST(r.journey_id AS text) AS journey_id, j.journey_reference, CAST(j.outlet_id AS text) AS journey_outlet_id,
            jo.outlet_name AS journey_outlet_name, j.created_by_display_name AS journey_uploaded_by
     FROM auditcore.p2_dms_dump_rows r
     LEFT JOIN auditcore.journeys j ON j.tenant_id = r.tenant_id AND j.journey_id = r.journey_id
+    LEFT JOIN auditcore.customers jc ON jc.tenant_id = j.tenant_id AND jc.customer_id = j.customer_id
     LEFT JOIN auditcore.dealer_outlets jo ON jo.tenant_id = j.tenant_id AND jo.outlet_id = j.outlet_id
     WHERE r.tenant_id = :t AND r.dump_id = CAST(:id AS uuid) AND r.outcome NOT IN (:oop, :cancelled, 'EXCLUDED', 'DUPLICATE')
     ORDER BY r.event_date DESC NULLS LAST, r.row_no
 """
+
+
+def name_to_show(row: dict[str, Any]) -> str | None:
+    """The customer's name for the screen (product owner 2026-12-23: rows showed "\u2014" for the name): the
+    dump's; when it was not read, the one the uploaded row carries under any of the name headings; else the name
+    of the Journey the row is matched to. The row's identity (row_key) stays on what the dump gave."""
+    if name := str(row.get("customer_name") or "").strip():
+        return name
+    raw = row.get("raw_unnamed") or {}
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    for heading in NAME_HEADINGS:
+        value = str(raw.get(heading) or "").strip()
+        if value and not _is_phone(value):
+            return value[:300]
+    return str(row.get("journey_customer_name") or "").strip() or None
 
 
 def dump_rows(connection: Connection, tenant_id: str, dump_id: Any) -> list[dict[str, Any]]:
@@ -329,8 +350,8 @@ def intimation_setup(
 
 def _matches(row: dict[str, Any], q: str) -> bool:
     words = [w for w in re.split(r"\s+", q.strip().upper()) if w]
-    hay = " ".join(str(row.get(k) or "") for k in ("customer_name", "dms_booking_number", "booking_number",
-                                                     "chassis", "invoice_number", "registration_number")).upper()
+    hay = " ".join([name_to_show(row) or "", *(str(row.get(k) or "") for k in (
+        "dms_booking_number", "booking_number", "chassis", "invoice_number", "registration_number"))]).upper()
     digits = _digits(q)
     if len(digits) >= 4 and digits in re.sub(r"\D", "", str(row.get("mobile") or "")):
         return True
@@ -351,7 +372,7 @@ def _item(row: dict[str, Any], mark: dict[str, Any] | None, me: str, openable: s
         "canOpenJourney": bool(row["journey_id"]) and (openable is None or row.get("journey_outlet_id") in openable),
         "dumpId": str(row["dump_id"]), "rowNo": row["row_no"], "kind": row["dump_kind"],
         "eventDate": row["event_date"].isoformat() if row["event_date"] else None,
-        "customerName": row["customer_name"], "mobile": row["mobile"], "otf": row["dms_booking_number"],
+        "customerName": name_to_show(row), "mobile": row["mobile"], "otf": row["dms_booking_number"],
         "bookingNumber": row["booking_number"], "chassis": row["chassis"], "invoiceNumber": row["invoice_number"],
         "registrationNumber": row["registration_number"], "model": row["model"], "variant": row["variant"],
         "stage": row["stage"], "consultant": row["consultant"], "location": row.get("location"),

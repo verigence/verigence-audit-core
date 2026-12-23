@@ -117,13 +117,18 @@ def _norm_header(value: Any) -> str:
     return text_.strip(" :.-_")
 
 
+# The headings a dealership's sheet gives the customer's name (normalised).
+NAME_HEADINGS = ("CUSTOMER NAME", "CX NAME", "NAME OF CUSTOMER", "NAME OF THE CUSTOMER", "CUSTOMER'S NAME",
+                 "CUSTOMERS NAME", "CUST NAME", "CUST. NAME", "CUSTOMER FULL NAME", "CUSTOMER", "PARTY NAME",
+                 "NAME OF PARTY", "BUYER NAME")
+
 # canonical -> the header names it goes by (normalised)
 _BOOKING_COLUMNS: dict[str, tuple[str, ...]] = {
     "booking_number": ("BOOKING NUMBER", "BOOKING NO", "BOOKING NO."),
     "dms_booking_number": ("DMS BOOKING NUMBER", "OTF NUMBER", "OTF NO"),
     "event_date": ("CREATED DATE", "BOOKING DATE"),
     "stage": ("BOOKING STAGE",),
-    "customer_name": ("CUSTOMER NAME", "CX NAME"),
+    "customer_name": NAME_HEADINGS,
     "mobile": ("CUSTOMER MOBILE PHONE", "MOBILE", "MOBILE NO", "PHONE NO", "CONTACT NO", "CONT NO"),
     "outlet_label": ("DEALER LOCATION", "BRANCH", "LOCATION"),
     "model": ("PRODUCT FAMILY", "MODEL"),
@@ -133,7 +138,7 @@ _BOOKING_COLUMNS: dict[str, tuple[str, ...]] = {
 _DELIVERY_COLUMNS: dict[str, tuple[str, ...]] = {
     "event_date": ("DATE OF DELIVERY", "DELIVERY DATE", "DATE"),
     "chassis": ("CHASSIS NO", "CHASSIS NUMBER", "CHASSIS", "VIN", "VIN NO"),
-    "customer_name": ("CUSTOMER NAME", "CX NAME"),
+    "customer_name": NAME_HEADINGS,
     "mobile": ("PHONE NO", "MOBILE", "MOBILE NO", "CONT NO", "CONTACT NO", "CUSTOMER MOBILE PHONE"),
     "outlet_label": ("BRANCH", "LOCATION", "DEALER LOCATION"),
     "model": ("MODEL",),
